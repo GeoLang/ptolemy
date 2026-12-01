@@ -15,7 +15,7 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "v5"] }
 time = { workspace = true }
 geozero = { version = "0.14", default-features = false, features = ["with-wkb", "with-geojson"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

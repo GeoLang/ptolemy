@@ -250,6 +250,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-01: **building ptolemy needs Rust 1.94**, up from 1.88, the version
+  sqlx 0.9 requires. GeoPackage files are read and written with SQLite 3.54,
+  which fixes RUSTSEC-2026-0459.
 - 2026-11-04: **the release workflow calls `rust-release.yml` in
   `GeoLang/.github`**. The `ptolemy-<target>.tar.gz` archives are unchanged.
 - 2026-11-03: **the webhook delivery worker backs off when the queue is

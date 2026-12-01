@@ -88,8 +88,6 @@ async fn oidc_login() -> Response {
     }
 
     // Build authorization URL
-    // In production this would use openidconnect crate's discovery,
-    // but we construct it from the well-known endpoint pattern.
     let auth_url = format!(
         "{}/protocol/openid-connect/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20profile%20email",
         config.issuer_url,

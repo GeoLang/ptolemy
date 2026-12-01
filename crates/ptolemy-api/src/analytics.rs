@@ -49,14 +49,14 @@ async fn buffer_analysis(
     Path(branch_id): Path<Uuid>,
     Query(q): Query<BufferQuery>,
 ) -> Result<Json<BufferResult>, AnalyticsError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT
             ST_AsGeoJSON(ST_Buffer(geometry::geography, $2)::geometry)::jsonb as geojson,
             ST_Area(ST_Buffer(geometry::geography, $2)) as area
          FROM {} f
          WHERE f.id = $3 AND f.geometry IS NOT NULL",
         branch_features_subquery("$1")
-    ))
+    )))
     .bind(branch_id)
     .bind(q.distance)
     .bind(q.feature_id)

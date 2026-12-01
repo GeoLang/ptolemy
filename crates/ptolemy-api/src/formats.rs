@@ -62,14 +62,14 @@ async fn export_geojson(
     let offset = q.offset.unwrap_or(0);
 
     let (external, source) = store.features_source(branch_id).await?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, properties,
                 ST_AsGeoJSON(ST_Transform(geometry, $4))::jsonb as geojson
          FROM {source} f
          WHERE branch_id = $1
          ORDER BY id
          LIMIT $2 OFFSET $3"
-    ))
+    )))
     .bind(branch_id)
     .bind(limit)
     .bind(offset)
@@ -124,11 +124,11 @@ async fn export_csv(
     let offset = q.offset.unwrap_or(0);
 
     let (external, source) = store.features_source(branch_id).await?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, ST_X(ST_Centroid(geometry)) as lng, ST_Y(ST_Centroid(geometry)) as lat,
                 properties::text as props
          FROM {source} f WHERE branch_id = $1 ORDER BY id LIMIT $2 OFFSET $3"
-    ))
+    )))
     .bind(branch_id)
     .bind(limit)
     .bind(offset)
@@ -205,14 +205,14 @@ async fn export_flatgeobuf(
         .unwrap_or(MAX_FEATURE_PAGE)
         .clamp(1, MAX_FEATURE_PAGE);
     let (external, source) = store.features_source(branch_id).await?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_AsGeoJSON(geometry)::text as geojson_geom,
                 properties
          FROM {source} f
          WHERE branch_id = $1 AND geometry IS NOT NULL
          ORDER BY id
          LIMIT $2"
-    ))
+    )))
     .bind(branch_id)
     .bind(limit)
     .fetch_all(store.source_pool(external.as_ref()).await?)

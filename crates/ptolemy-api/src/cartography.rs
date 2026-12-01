@@ -262,9 +262,9 @@ async fn dataset_style(
 ) -> Result<Json<serde_json::Value>, CartoError> {
     let reader = actor.reader();
     let visible = ptolemy_storage::visible_datasets_sql("d", 2, 3);
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.name, d.geometry_type FROM datasets d WHERE d.id = $1 AND {visible}"
-    ))
+    )))
     .bind(dataset_id)
     .bind(reader.bypass)
     .bind(reader.id.as_deref())

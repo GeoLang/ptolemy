@@ -106,7 +106,7 @@ fn millis_of(column: &str) -> String {
 /// sends it back, so an attachment uploaded after the last commit still moves the
 /// cursor past itself.
 async fn event_clock(store: &AppState, branch_id: Uuid) -> Result<i64, EsriError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT GREATEST(
              COALESCE((SELECT {head} FROM changesets c
                          JOIN branches b ON b.head = c.id
@@ -117,7 +117,7 @@ async fn event_clock(store: &AppState, branch_id: Uuid) -> Result<i64, EsriError
         head = millis_of("c.created_at"),
         created = millis_of("created_at"),
         deleted = millis_of("deleted_at"),
-    ))
+    )))
     .bind(branch_id)
     .fetch_one(store.read_pool())
     .await?;
@@ -140,7 +140,7 @@ struct Chain(Vec<Commit>);
 
 impl Chain {
     async fn of(store: &AppState, branch_id: Uuid) -> Result<Chain, EsriError> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE chain AS (
                  SELECT c.id, c.parent_id, c.created_at, 0 AS behind
                    FROM changesets c
@@ -153,7 +153,7 @@ impl Chain {
              )
              SELECT id, {at} AS at FROM chain ORDER BY behind",
             at = millis_of("created_at"),
-        ))
+        )))
         .bind(branch_id)
         .fetch_all(store.read_pool())
         .await?;
@@ -722,7 +722,7 @@ async fn attachment_edits(
     let to = held.job.at;
     // the window's lower end narrows the read and every row is then classified in
     // Rust, so the two sections cannot drift apart: see `section`
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, feature_id, name, content_type, size_bytes,
                 {created} AS created_gen, {deleted} AS deleted_gen
            FROM attachments
@@ -731,7 +731,7 @@ async fn attachment_edits(
           ORDER BY created_at, id",
         created = millis_of("created_at"),
         deleted = millis_of("deleted_at"),
-    ))
+    )))
     .bind(held.layer.branch_id)
     .bind(from)
     .fetch_all(store.read_pool())

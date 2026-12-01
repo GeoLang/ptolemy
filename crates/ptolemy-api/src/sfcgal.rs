@@ -62,10 +62,10 @@ async fn extrude_3d(
 ) -> Result<Json<serde_json::Value>, SfcgalError> {
     require_sfcgal(&store).await?;
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_AsGeoJSON(ST_Extrude(ST_Force3D(geometry), 0, 0, $3))::jsonb as geojson
          FROM {source} f WHERE f.id = $1"
-    ))
+    )))
     .bind(req.feature_id)
     .bind(branch_id)
     .bind(req.height)
@@ -88,10 +88,10 @@ async fn compute_volume(
 ) -> Result<Json<serde_json::Value>, SfcgalError> {
     require_sfcgal(&store).await?;
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_3DArea(geometry) as surface_area, ST_Volume(geometry) as volume
          FROM {source} f WHERE f.id = $1"
-    ))
+    )))
     .bind(req.feature_id)
     .bind(branch_id)
     .fetch_optional(store.source_pool(external.as_ref()).await?)
@@ -118,11 +118,11 @@ async fn intersection_3d(
     require_sfcgal(&store).await?;
     // both sides are the same branch, so the same scoped source twice
     let (external, source) = store.features_source_at(branch_id, "$3").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_AsGeoJSON(ST_3DIntersection(a.geometry, b.geometry))::jsonb as geojson
          FROM {source} a, {source} b
          WHERE a.id = $1 AND b.id = $2"
-    ))
+    )))
     .bind(req.feature_a)
     .bind(req.feature_b)
     .bind(branch_id)
@@ -145,10 +145,10 @@ async fn straight_skeleton(
 ) -> Result<Json<serde_json::Value>, SfcgalError> {
     require_sfcgal(&store).await?;
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_AsGeoJSON(ST_StraightSkeleton(geometry))::jsonb as geojson
          FROM {source} f WHERE f.id = $1"
-    ))
+    )))
     .bind(req.feature_id)
     .bind(branch_id)
     .fetch_optional(store.source_pool(external.as_ref()).await?)
@@ -173,10 +173,10 @@ async fn minkowski_sum(
     let wkb = hex::decode(&req.buffer_geometry_wkb_hex)
         .map_err(|_| SfcgalError::Bad("invalid hex".into()))?;
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_AsGeoJSON(ST_MinkowskiSum(geometry, ST_GeomFromWKB($3, 4326)))::jsonb as geojson
          FROM {source} f WHERE f.id = $1"
-    ))
+    )))
     .bind(req.feature_id)
     .bind(branch_id)
     .bind(&wkb)
@@ -215,10 +215,10 @@ async fn tesselate(
 ) -> Result<Json<serde_json::Value>, SfcgalError> {
     require_sfcgal(&store).await?;
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_AsGeoJSON(ST_Tesselate(geometry))::jsonb as geojson
          FROM {source} f WHERE f.id = $1"
-    ))
+    )))
     .bind(req.feature_id)
     .bind(branch_id)
     .fetch_optional(store.source_pool(external.as_ref()).await?)
@@ -243,7 +243,7 @@ async fn visibility(
 ) -> Result<Json<serde_json::Value>, SfcgalError> {
     require_sfcgal(&store).await?;
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_3DDistance(
             geometry,
             ST_SetSRID(ST_MakePoint($3, $4, $5), 4326)
@@ -256,7 +256,7 @@ async fn visibility(
             )
          ) as line_of_sight
          FROM {source} f WHERE f.id = $1"
-    ))
+    )))
     .bind(req.feature_id)
     .bind(branch_id)
     .bind(req.observer_x)

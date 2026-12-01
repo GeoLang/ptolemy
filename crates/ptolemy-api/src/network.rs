@@ -461,7 +461,7 @@ async fn shortest_path(
              directed := false)",
         expr = pgr_edges_expr(false)
     );
-    let rows = sqlx::query(&path_sql(&call))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(path_sql(&call)))
         .bind(network_id)
         .bind(req.from_junction)
         .bind(req.to_junction)
@@ -492,7 +492,7 @@ async fn astar_path(
              directed := false)",
         expr = pgr_edges_expr(true)
     );
-    let rows = sqlx::query(&path_sql(&call))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(path_sql(&call)))
         .bind(network_id)
         .bind(req.from_junction)
         .bind(req.to_junction)
@@ -535,7 +535,7 @@ async fn driving_distance(
              $3, directed := false)",
         expr = pgr_edges_expr(false)
     );
-    let rows = sqlx::query(&path_sql(&call))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(path_sql(&call)))
         .bind(network_id)
         .bind(req.start_junction)
         .bind(req.max_cost)
@@ -612,7 +612,7 @@ async fn tsp_tour(
         n = node_rank("$1"),
         expr = pgr_edges_expr(false)
     );
-    let rows = sqlx::query(&sql)
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(network_id)
         .bind(&req.junction_ids)
         .bind(req.start_junction)
@@ -657,11 +657,11 @@ async fn check_connectivity(
     .fetch_one(store.read_pool())
     .await?;
 
-    let components: Option<i64> = sqlx::query_scalar(&format!(
+    let components: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(DISTINCT component)
          FROM pgr_connectedComponents({expr})",
         expr = pgr_edges_expr(false)
-    ))
+    )))
     .bind(network_id)
     .fetch_optional(store.read_pool())
     .await?;

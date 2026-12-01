@@ -25,7 +25,6 @@ platform-webhook.workspace = true
 lettre = { version = "0.11.23", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1", "tokio1-rustls-tls"] }
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
-openidconnect.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

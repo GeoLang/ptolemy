@@ -17,7 +17,7 @@ axum.workspace = true
 clap.workspace = true
 geozero.workspace = true
 hex = "0.4"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json.workspace = true
 sha2.workspace = true
 shapefile = "0.6"

@@ -67,7 +67,7 @@ async fn search_datasets(
     // caller may actually see
     let rows = if let Some(tag) = &q.tag {
         let visible = ptolemy_storage::visible_datasets_sql("d", 4, 5);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT d.id, d.name, COALESCE(m.description, '') as description,
                     ARRAY(SELECT tag FROM dataset_tags WHERE dataset_id = d.id) as tags
              FROM datasets d
@@ -76,7 +76,7 @@ async fn search_datasets(
              WHERE ($2 = '' OR d.name ILIKE '%' || $2 || '%' OR COALESCE(m.description, '') ILIKE '%' || $2 || '%')
                AND {visible}
              LIMIT $3"
-        ))
+        )))
         .bind(tag)
         .bind(&q.q)
         .bind(q.limit)
@@ -86,7 +86,7 @@ async fn search_datasets(
         .await?
     } else {
         let visible = ptolemy_storage::visible_datasets_sql("d", 3, 4);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT d.id, d.name, COALESCE(m.description, '') as description,
                     ARRAY(SELECT tag FROM dataset_tags WHERE dataset_id = d.id) as tags
              FROM datasets d
@@ -94,7 +94,7 @@ async fn search_datasets(
              WHERE ($1 = '' OR d.name ILIKE '%' || $1 || '%' OR COALESCE(m.description, '') ILIKE '%' || $1 || '%')
                AND {visible}
              LIMIT $2"
-        ))
+        )))
         .bind(&q.q)
         .bind(q.limit)
         .bind(reader.bypass)

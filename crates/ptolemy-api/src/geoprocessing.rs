@@ -98,14 +98,14 @@ async fn clip(
     let clip_geojson = serde_json::to_string(&req.clip_geometry)
         .map_err(|_| GeoprocessingError::BadRequest("invalid clip geometry".into()))?;
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              feature_id,
              ST_AsGeoJSON(ST_Intersection(geometry, ST_GeomFromGeoJSON($2)))::jsonb as geojson
          FROM live
          WHERE ST_Intersects(geometry, ST_GeomFromGeoJSON($2))"
-    ))
+    )))
     .bind(branch_id)
     .bind(&clip_geojson)
     .fetch_all(store.read_pool())
@@ -146,7 +146,7 @@ async fn intersect(
     let overlay = serde_json::to_string(&req.overlay_geometry)
         .map_err(|_| GeoprocessingError::BadRequest("invalid overlay geometry".into()))?;
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              feature_id,
@@ -155,7 +155,7 @@ async fn intersect(
          FROM live
          WHERE ST_Intersects(geometry, ST_GeomFromGeoJSON($2))
            AND NOT ST_IsEmpty(ST_Intersection(geometry, ST_GeomFromGeoJSON($2)))"
-    ))
+    )))
     .bind(branch_id)
     .bind(&overlay)
     .fetch_all(store.read_pool())
@@ -196,7 +196,7 @@ async fn difference(
     let subtract = serde_json::to_string(&req.subtract_geometry)
         .map_err(|_| GeoprocessingError::BadRequest("invalid subtract geometry".into()))?;
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              feature_id,
@@ -204,7 +204,7 @@ async fn difference(
          FROM live
          WHERE ST_Intersects(geometry, ST_GeomFromGeoJSON($2))
            AND NOT ST_IsEmpty(ST_Difference(geometry, ST_GeomFromGeoJSON($2)))"
-    ))
+    )))
     .bind(branch_id)
     .bind(&subtract)
     .fetch_all(store.read_pool())
@@ -266,7 +266,7 @@ async fn dissolve(
         ));
     }
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              properties->>$2 as group_key,
@@ -276,7 +276,7 @@ async fn dissolve(
          FROM live
          WHERE properties->>$2 IS NOT NULL
          GROUP BY properties->>$2"
-    ))
+    )))
     .bind(branch_id)
     .bind(&req.group_by)
     .fetch_all(store.read_pool())
@@ -340,7 +340,7 @@ async fn spatial_join(
 
     let target_ids: Vec<String> = req.target_ids.iter().map(|id| id.to_string()).collect();
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              t.feature_id as target_id,
@@ -350,7 +350,7 @@ async fn spatial_join(
          JOIN live s ON {predicate_fn}(t.geometry, s.geometry)
             AND t.feature_id != s.feature_id
          WHERE t.feature_id = ANY($2::uuid[])"
-    ))
+    )))
     .bind(branch_id)
     .bind(&target_ids)
     .fetch_all(store.read_pool())
@@ -408,7 +408,7 @@ async fn voronoi(
         .map_err(|_| GeoprocessingError::BadRequest("invalid envelope".into()))?;
 
     // points has no geometry column, only the collected centroids as geom
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE},
          points AS (
              SELECT ST_Collect(ST_Centroid(geometry)) as geom FROM live
@@ -420,7 +420,7 @@ async fn voronoi(
                  ))).geom
              )::jsonb as geojson
          FROM points"
-    ))
+    )))
     .bind(branch_id)
     .bind(req.tolerance)
     .bind(&envelope)
@@ -466,14 +466,14 @@ async fn convex_hull(
     Path(branch_id): Path<Uuid>,
     Json(req): Json<ConvexHullRequest>,
 ) -> Result<Json<SingleGeometryResult>, GeoprocessingError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              ST_AsGeoJSON(ST_ConvexHull(ST_Collect(geometry)))::jsonb as geojson,
              COALESCE(ST_Area(ST_ConvexHull(ST_Collect(geometry))::geography), 0) as area
          FROM live
          WHERE $2::uuid[] IS NULL OR feature_id = ANY($2::uuid[])"
-    ))
+    )))
     .bind(branch_id)
     .bind(&req.feature_ids)
     .fetch_one(store.read_pool())
@@ -496,14 +496,14 @@ async fn centroid(
     Path(branch_id): Path<Uuid>,
     Json(_body): Json<serde_json::Value>,
 ) -> Result<Json<GeoJsonCollection>, GeoprocessingError> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              feature_id,
              ST_AsGeoJSON(ST_Centroid(geometry))::jsonb as geojson,
              properties
          FROM live"
-    ))
+    )))
     .bind(branch_id)
     .fetch_all(store.read_pool())
     .await?;
@@ -560,7 +560,7 @@ async fn nearest_neighbor(
     Path(branch_id): Path<Uuid>,
     Json(req): Json<NearestNeighborRequest>,
 ) -> Result<Json<NearestResult>, GeoprocessingError> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE},
          target AS (
              SELECT geometry FROM live WHERE feature_id = $2
@@ -573,7 +573,7 @@ async fn nearest_neighbor(
          WHERE live.feature_id != $2
          ORDER BY live.geometry <-> target.geometry
          LIMIT $3"
-    ))
+    )))
     .bind(branch_id)
     .bind(req.feature_id)
     .bind(req.k)
@@ -623,7 +623,7 @@ async fn distance_matrix(
 ) -> Result<Json<DistanceMatrixResult>, GeoprocessingError> {
     let ids: Vec<String> = req.feature_ids.iter().map(|id| id.to_string()).collect();
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              a.feature_id as from_id,
@@ -634,7 +634,7 @@ async fn distance_matrix(
          WHERE a.feature_id = ANY($2::uuid[])
            AND b.feature_id = ANY($2::uuid[])
            AND a.feature_id < b.feature_id"
-    ))
+    )))
     .bind(branch_id)
     .bind(&ids)
     .fetch_all(store.read_pool())
@@ -679,7 +679,7 @@ async fn contour(
     }
 
     // Use ST_ContourLines (PostGIS 3.4+) on an interpolated TIN surface
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE},
          pts AS (
              SELECT
@@ -698,7 +698,7 @@ async fn contour(
              $2 * generate_series(1, 100) as level
          FROM tin
          LIMIT 1000"
-    ))
+    )))
     .bind(branch_id)
     .bind(req.interval)
     .bind(&req.value_property)
@@ -756,14 +756,14 @@ async fn merge_features(
 ) -> Result<Json<SingleGeometryResult>, GeoprocessingError> {
     let ids: Vec<String> = req.feature_ids.iter().map(|id| id.to_string()).collect();
 
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              ST_AsGeoJSON(ST_Union(geometry))::jsonb as geojson,
              COALESCE(ST_Area(ST_Union(geometry)::geography), 0) as area
          FROM live
          WHERE feature_id = ANY($2::uuid[])"
-    ))
+    )))
     .bind(branch_id)
     .bind(&ids)
     .fetch_one(store.read_pool())
@@ -798,7 +798,7 @@ async fn split_features(
     let line = serde_json::to_string(&req.split_line)
         .map_err(|_| GeoprocessingError::BadRequest("invalid split line".into()))?;
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              ST_AsGeoJSON(
@@ -806,7 +806,7 @@ async fn split_features(
              )::jsonb as geojson
          FROM live
          WHERE feature_id = $2"
-    ))
+    )))
     .bind(branch_id)
     .bind(req.feature_id)
     .bind(&line)
@@ -872,7 +872,7 @@ async fn simplify(
         "ST_Simplify"
     };
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              feature_id,
@@ -880,7 +880,7 @@ async fn simplify(
              ST_NPoints(geometry) as pts_before,
              COALESCE(ST_NPoints({fn_name}(geometry, $2)), 0) as pts_after
          FROM live"
-    ))
+    )))
     .bind(branch_id)
     .bind(req.tolerance)
     .fetch_all(store.read_pool())
@@ -923,13 +923,13 @@ async fn densify(
     Path(branch_id): Path<Uuid>,
     Json(req): Json<DensifyRequest>,
 ) -> Result<Json<GeoJsonCollection>, GeoprocessingError> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{LIVE_FEATURES_CTE}
          SELECT
              feature_id,
              ST_AsGeoJSON(ST_Segmentize(geometry, $2))::jsonb as geojson
          FROM live"
-    ))
+    )))
     .bind(branch_id)
     .bind(req.max_segment_length)
     .fetch_all(store.read_pool())

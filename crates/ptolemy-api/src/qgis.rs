@@ -118,14 +118,14 @@ async fn list_datasets_for_qgis(
 ) -> Result<Json<Vec<QgisDataset>>, QgisError> {
     let reader = actor.reader();
     let visible = ptolemy_storage::visible_datasets_sql("d", 1, 2);
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.id, d.name, d.srid, d.geometry_type,
                 b.id as branch_id, b.name as branch_name, b.head
          FROM datasets d
          LEFT JOIN branches b ON b.dataset_id = d.id
          WHERE {visible}
          ORDER BY d.name, b.name"
-    ))
+    )))
     .bind(reader.bypass)
     .bind(reader.id.as_deref())
     .fetch_all(store.read_pool())
@@ -211,7 +211,7 @@ async fn layer_definition(
     // latest live version per feature from the branch head's ancestor chain.
     let (external, source) = store.features_source(branch_id).await?;
     let pool = store.source_pool(external.as_ref()).await?;
-    let stats = sqlx::query(&format!(
+    let stats = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) as cnt,
                 ST_XMin(ST_Extent(geometry)) as min_x,
                 ST_YMin(ST_Extent(geometry)) as min_y,
@@ -219,7 +219,7 @@ async fn layer_definition(
                 ST_YMax(ST_Extent(geometry)) as max_y
          FROM {source} f
          WHERE branch_id = $1"
-    ))
+    )))
     .bind(branch_id)
     .fetch_one(pool)
     .await?;
@@ -233,11 +233,11 @@ async fn layer_definition(
     });
 
     // Get field names from properties of first feature
-    let fields = sqlx::query(&format!(
+    let fields = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT jsonb_object_keys(properties) as key
          FROM {source} f WHERE branch_id = $1
          LIMIT 100"
-    ))
+    )))
     .bind(branch_id)
     .fetch_all(pool)
     .await?
@@ -599,11 +599,13 @@ async fn qgis_push(
 
         // Check if the feature is live on this branch (update) or is new (insert).
         // A feature whose latest version is a delete counts as new again.
-        let exists = sqlx::query(&format!("SELECT 1 FROM {live} f WHERE f.id = $1 LIMIT 1"))
-            .bind(fid)
-            .bind(branch_id)
-            .fetch_optional(store.read_pool())
-            .await?;
+        let exists = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM {live} f WHERE f.id = $1 LIMIT 1"
+        )))
+        .bind(fid)
+        .bind(branch_id)
+        .fetch_optional(store.read_pool())
+        .await?;
 
         if exists.is_some() {
             ops.push(ptolemy_core::diff::DiffOp::Update {

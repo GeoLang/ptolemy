@@ -299,7 +299,7 @@ impl PgStore {
     ) -> Result<(), StoreError> {
         let mut connection = self.pool.acquire().await?;
         connection
-            .ensure_migrations_table()
+            .ensure_migrations_table("_sqlx_migrations")
             .await
             .map_err(|e| StoreError::Db(sqlx::Error::Migrate(Box::new(e))))?;
         let unledgered = migrator
@@ -486,18 +486,20 @@ impl PgStore {
         // stored, which a plain `geometry` column does not declare
         let id = format!("\"{}\"", table.id_column());
         let geom = format!("\"{}\"", table.geometry_column());
-        let srid: Option<i32> = sqlx::query_scalar(&format!(
+        let srid: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT ST_SRID(t.{geom}) FROM {relation} t WHERE t.{geom} IS NOT NULL LIMIT 1"
-        ))
+        )))
         .fetch_optional(pool)
         .await
         .map_err(|e| StoreError::Conflict(format!("cannot read {}: {e}", table.table())))?
         .flatten();
 
-        sqlx::query(&format!("SELECT t.{id} FROM {relation} t LIMIT 1"))
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| StoreError::Conflict(format!("cannot read {}: {e}", table.table())))?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT t.{id} FROM {relation} t LIMIT 1"
+        )))
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| StoreError::Conflict(format!("cannot read {}: {e}", table.table())))?;
 
         Ok(srid.unwrap_or(4326))
     }
@@ -707,12 +709,12 @@ impl PgStore {
     /// on is simply absent, as it is from every other listing.
     pub async fn list_datasets(&self, reader: &Reader) -> Result<Vec<Dataset>, StoreError> {
         let visible = visible_datasets_sql("d", 1, 2);
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT d.id, d.name, d.srid, d.geometry_type, d.created_at, d.created_by,
                     d.external_table, d.external_id_column, d.external_geometry_column,
                     d.visibility, d.project_id
              FROM datasets d WHERE {visible} ORDER BY d.name"
-        ))
+        )))
         .bind(reader.bypass)
         .bind(reader.id.as_deref())
         .fetch_all(&self.pool)
@@ -938,7 +940,7 @@ impl PgStore {
         user_id: &str,
     ) -> Result<Vec<Uuid>, StoreError> {
         let project_role = effective_project_role_sql("d.project_id", 2);
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT dataset_id FROM dataset_permissions
               WHERE dataset_id = ANY($1) AND user_id = $2
              UNION
@@ -948,7 +950,7 @@ impl PgStore {
              UNION
              SELECT d.id AS dataset_id FROM datasets d
               WHERE d.id = ANY($1) AND {project_role} IS NOT NULL"
-        ))
+        )))
         .bind(dataset_ids)
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -1506,13 +1508,13 @@ impl PgStore {
     /// Get the current state of all features on a branch (at its head).
     pub async fn list_features_at_head(&self, branch_id: Uuid) -> Result<Vec<Feature>, StoreError> {
         let (external, prelude, source) = self.latest_source(branch_id).await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                    properties, valid_from, valid_to
             FROM {source}
             WHERE operation != 'delete'"
-        ))
+        )))
         .bind(branch_id)
         .fetch_all(self.source_pool(external.as_ref()).await?)
         .await?;
@@ -1544,13 +1546,13 @@ impl PgStore {
         }
         let prelude =
             latest_cte("fv.feature_id, fv.operation, fv.native_geometry, fv.native_crs_wkt");
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT ST_AsBinary(native_geometry) as wkb, ST_SRID(native_geometry) as srid,
                    native_crs_wkt
             FROM latest
             WHERE feature_id = $2 AND operation != 'delete'"
-        ))
+        )))
         .bind(branch_id)
         .bind(feature_id)
         .fetch_optional(self.read_pool())
@@ -1572,13 +1574,13 @@ impl PgStore {
     ) -> Result<Feature, StoreError> {
         let (external, prelude, source) = self.latest_source(branch_id).await?;
         let pool = self.source_pool(external.as_ref()).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                    properties, valid_from, valid_to
             FROM {source}
             WHERE feature_id = $2 AND operation != 'delete'"
-        ))
+        )))
         .bind(branch_id)
         .bind(feature_id)
         .fetch_optional(pool)
@@ -1646,7 +1648,7 @@ impl PgStore {
         to_changeset: Uuid,
     ) -> Result<Diff, StoreError> {
         let rows = if let Some(from_id) = from_changeset {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "WITH RECURSIVE
                 {to_chain},
                 {from_chain},
@@ -1665,13 +1667,13 @@ impl PgStore {
                 ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC",
                 to_chain = ancestors_cte("to_chain", "$2"),
                 from_chain = ancestors_cte("from_chain", "$1"),
-            ))
+            )))
             .bind(from_id)
             .bind(to_changeset)
             .fetch_all(&self.pool)
             .await?
         } else {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "WITH RECURSIVE {chain}
                 SELECT DISTINCT ON (fv.feature_id)
                     fv.feature_id, fv.operation,
@@ -1684,7 +1686,7 @@ impl PgStore {
                 JOIN chain ch ON fv.changeset_id = ch.id
                 ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC",
                 chain = ancestors_cte("chain", "$1"),
-            ))
+            )))
             .bind(to_changeset)
             .fetch_all(&self.pool)
             .await?
@@ -1740,7 +1742,7 @@ impl PgStore {
         changeset_a: Uuid,
         changeset_b: Uuid,
     ) -> Result<Option<Uuid>, StoreError> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE
             {ancestors_a},
             {ancestors_b}
@@ -1751,7 +1753,7 @@ impl PgStore {
             LIMIT 1",
             ancestors_a = ancestors_cte("ancestors_a", "$1"),
             ancestors_b = ancestors_cte("ancestors_b", "$2"),
-        ))
+        )))
         .bind(changeset_a)
         .bind(changeset_b)
         .fetch_optional(&self.pool)
@@ -1763,11 +1765,11 @@ impl PgStore {
     /// Whether `changeset` is `head` itself or one of its ancestors, merge
     /// parents included. This is what makes a merge already up to date.
     pub async fn is_reachable_from(&self, changeset: Uuid, head: Uuid) -> Result<bool, StoreError> {
-        let reachable: bool = sqlx::query_scalar(&format!(
+        let reachable: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE {ancestors}
              SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = $2)",
             ancestors = ancestors_cte("ancestors", "$1"),
-        ))
+        )))
         .bind(head)
         .bind(changeset)
         .fetch_one(&self.pool)
@@ -1979,7 +1981,7 @@ impl PgStore {
         let (external, prelude, source) = self.latest_source(branch_id).await?;
         let pool = self.source_pool(external.as_ref()).await?;
         let query = if let Some(cursor_id) = cursor {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{prelude}
                 SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                        properties, valid_from, valid_to
@@ -1989,7 +1991,7 @@ impl PgStore {
                 ORDER BY feature_id
                 LIMIT $3",
                 valid = valid_at_predicate("$4")
-            ))
+            )))
             .bind(branch_id)
             .bind(cursor_id)
             .bind(limit)
@@ -1997,7 +1999,7 @@ impl PgStore {
             .fetch_all(pool)
             .await?
         } else {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{prelude}
                 SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                        properties, valid_from, valid_to
@@ -2007,7 +2009,7 @@ impl PgStore {
                 ORDER BY feature_id
                 LIMIT $2",
                 valid = valid_at_predicate("$3")
-            ))
+            )))
             .bind(branch_id)
             .bind(limit)
             .bind(valid_at)
@@ -2043,7 +2045,7 @@ impl PgStore {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let (external, prelude, source) = self.latest_source(branch_id).await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                    properties, valid_from, valid_to
@@ -2052,7 +2054,7 @@ impl PgStore {
               AND properties->>$2 ILIKE '%' || $3 || '%'
             ORDER BY feature_id
             LIMIT $4"
-        ))
+        )))
         .bind(branch_id)
         .bind(key)
         .bind(escaped)
@@ -2092,7 +2094,7 @@ impl PgStore {
                 Some("ST_MakeEnvelope($2, $3, $4, $5, 4326)"),
             )
             .await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                    properties, valid_from, valid_to
@@ -2100,7 +2102,7 @@ impl PgStore {
             WHERE operation != 'delete'
               AND geometry && ST_MakeEnvelope($2, $3, $4, $5, 4326)
             LIMIT $6"
-        ))
+        )))
         .bind(branch_id)
         .bind(min_x)
         .bind(min_y)
@@ -2133,7 +2135,7 @@ impl PgStore {
         let (external, prelude, source) = self
             .latest_source_overlapping(branch_id, LATEST_COLUMNS, Some("ST_GeomFromGeoJSON($2)"))
             .await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                    properties, valid_from, valid_to
@@ -2141,7 +2143,7 @@ impl PgStore {
             WHERE operation != 'delete'
               AND ST_Intersects(geometry, ST_GeomFromGeoJSON($2))
             LIMIT $3"
-        ))
+        )))
         .bind(branch_id)
         .bind(geojson_geometry)
         .bind(limit)
@@ -2173,7 +2175,7 @@ impl PgStore {
         let (external, prelude, source) = self
             .latest_source_overlapping(branch_id, LATEST_COLUMNS, Some("ST_GeomFromGeoJSON($2)"))
             .await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
                    properties, valid_from, valid_to
@@ -2181,7 +2183,7 @@ impl PgStore {
             WHERE operation != 'delete'
               AND ST_Within(geometry, ST_GeomFromGeoJSON($2))
             LIMIT $3"
-        ))
+        )))
         .bind(branch_id)
         .bind(geojson_geometry)
         .bind(limit)
@@ -2206,12 +2208,12 @@ impl PgStore {
         let (external, prelude, source) = self
             .latest_source_of(branch_id, "fv.feature_id, fv.operation")
             .await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT COUNT(*) as cnt
             FROM {source}
             WHERE operation != 'delete'"
-        ))
+        )))
         .bind(branch_id)
         .fetch_one(self.source_pool(external.as_ref()).await?)
         .await?;
@@ -2242,7 +2244,7 @@ impl PgStore {
         } else {
             format!("{prelude},")
         };
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{latest_cte}
             bounds AS (
                 SELECT ST_TileEnvelope($2::integer, $3::integer, $4::integer) AS geom
@@ -2263,7 +2265,7 @@ impl PgStore {
             SELECT COALESCE(ST_AsMVT(mvtgeom.*, 'features', {MVT_TILE_EXTENT}, 'geom'), ''::bytea) AS tile
             FROM mvtgeom
             WHERE geom IS NOT NULL"
-        ))
+        )))
         .bind(branch_id)
         .bind(zoom)
         .bind(x as i32)
@@ -3882,7 +3884,7 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     let project_role = project_role_of_dataset_sql(2, 3);
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT
             (SELECT count(*) FROM branch_permissions WHERE branch_id = $1) AS branch_total,
             (SELECT permission FROM branch_permissions
@@ -3891,7 +3893,7 @@ where
             (SELECT permission FROM dataset_permissions
               WHERE dataset_id = $2 AND user_id = $3) AS dataset_mine,
             {project_role} AS project_role"
-    ))
+    )))
     .bind(branch_id)
     .bind(dataset_id)
     .bind(user_id)
@@ -3916,13 +3918,13 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     let project_role = project_role_of_dataset_sql(1, 2);
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT
             (SELECT count(*) FROM dataset_permissions WHERE dataset_id = $1) AS total,
             (SELECT permission FROM dataset_permissions
               WHERE dataset_id = $1 AND user_id = $2) AS mine,
             {project_role} AS project_role"
-    ))
+    )))
     .bind(dataset_id)
     .bind(user_id)
     .fetch_one(exec)

@@ -56,7 +56,7 @@ async fn stac_collections(
     // the description names the dataset, so the collection list is a dataset
     // listing as far as visibility is concerned
     let visible = ptolemy_storage::visible_datasets_sql("d", 1, 2);
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT rc.id, rc.name, rc.srid, rc.pixel_type, rc.num_bands,
                 d.name as dataset_name,
                 ST_AsGeoJSON(ST_Extent(rt.bounds))::jsonb as extent
@@ -65,7 +65,7 @@ async fn stac_collections(
          LEFT JOIN raster_tiles rt ON rt.catalog_id = rc.id
          WHERE {visible}
          GROUP BY rc.id, rc.name, rc.srid, rc.pixel_type, rc.num_bands, d.name"
-    ))
+    )))
     .bind(reader.bypass)
     .bind(reader.id.as_deref())
     .fetch_all(store.read_pool())
@@ -281,7 +281,7 @@ async fn stac_search(
          WHERE {visible} AND {where_clause} LIMIT $1"
     );
 
-    let mut search = sqlx::query(&query)
+    let mut search = sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(limit)
         .bind(reader.bypass)
         .bind(reader.id.as_deref());

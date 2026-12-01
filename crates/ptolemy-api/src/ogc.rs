@@ -222,9 +222,9 @@ async fn collections(
 ) -> Result<Json<Collections>, OgcError> {
     let reader = actor.reader();
     let visible = ptolemy_storage::visible_datasets_sql("d", 1, 2);
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.id, d.name, d.srid FROM datasets d WHERE {visible} ORDER BY d.name"
-    ))
+    )))
     .bind(reader.bypass)
     .bind(reader.id.as_deref())
     .fetch_all(store.read_pool())
@@ -385,7 +385,7 @@ async fn items(
     let pool = store.source_pool(external.as_ref()).await?;
 
     let features = if let Some(parts) = &bbox {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, properties
             FROM {source}
@@ -393,7 +393,7 @@ async fn items(
               AND geometry IS NOT NULL
               AND geometry && {envelope_4326}
             LIMIT $6 OFFSET $7"
-        ))
+        )))
         .bind(branch_id)
         .bind(parts[0])
         .bind(parts[1])
@@ -404,13 +404,13 @@ async fn items(
         .fetch_all(pool)
         .await?
     } else {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, properties
             FROM {source}
             WHERE operation != 'delete'
             LIMIT $2 OFFSET $3"
-        ))
+        )))
         .bind(branch_id)
         .bind(limit)
         .bind(q.offset)
@@ -463,10 +463,10 @@ async fn item(
     let geometry = geometry_expression("f.geometry", &output_crs);
 
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT f.id as feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, f.properties
          FROM {source} f WHERE f.id = $1"
-    ))
+    )))
     .bind(feature_id)
     .bind(branch_id)
     .fetch_optional(store.source_pool(external.as_ref()).await?)

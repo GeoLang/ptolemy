@@ -881,7 +881,7 @@ impl PgStore {
             props = props_expr,
         );
 
-        let result = sqlx::query(&query)
+        let result = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(grant.id())
             .execute(&self.pool)
             .await?;

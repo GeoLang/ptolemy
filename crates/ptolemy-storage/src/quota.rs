@@ -101,7 +101,7 @@ fn refuse_at_limit(used: i64, limit: i64, what: &str) -> Result<(), StoreError> 
 pub(crate) async fn ensure_user_row_quota(
     tx: &mut Transaction<'_, Postgres>,
     limit: Option<i64>,
-    count_by_user_sql: &str,
+    count_by_user_sql: &'static str,
     user_id: &str,
     what: &str,
 ) -> Result<(), StoreError> {
@@ -120,7 +120,7 @@ pub(crate) async fn ensure_user_row_quota(
 pub(crate) async fn ensure_room_for_row(
     tx: &mut Transaction<'_, Postgres>,
     limit: Option<i64>,
-    count_others_sql: &str,
+    count_others_sql: &'static str,
     owner_id: Uuid,
     row_key: &str,
     what: &str,

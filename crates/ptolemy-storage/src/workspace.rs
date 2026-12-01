@@ -1002,10 +1002,10 @@ async fn role_for_project<'e, E>(
 where
     E: sqlx::Executor<'e, Database = Postgres>,
 {
-    let role = sqlx::query_scalar::<_, Option<String>>(&format!(
+    let role = sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(format!(
         "SELECT {}",
         effective_project_role_sql("$1", 2)
-    ))
+    )))
     .bind(project_id)
     .bind(user_id)
     .fetch_one(executor)

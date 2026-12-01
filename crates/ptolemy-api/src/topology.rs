@@ -127,7 +127,9 @@ async fn list_faces(
         "SELECT face_id, ST_AsGeoJSON(mbr)::jsonb as bounds FROM {}.face WHERE face_id > 0",
         sanitize_topo_name(&name)
     );
-    let rows = sqlx::query(&query).fetch_all(store.read_pool()).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .fetch_all(store.read_pool())
+        .await?;
     let faces: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
@@ -150,7 +152,9 @@ async fn list_topo_edges(
          FROM {}.edge_data ORDER BY edge_id",
         sanitize_topo_name(&name)
     );
-    let rows = sqlx::query(&query).fetch_all(store.read_pool()).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .fetch_all(store.read_pool())
+        .await?;
     let edges: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
@@ -176,7 +180,9 @@ async fn list_topo_nodes(
          FROM {}.node ORDER BY node_id",
         sanitize_topo_name(&name)
     );
-    let rows = sqlx::query(&query).fetch_all(store.read_pool()).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .fetch_all(store.read_pool())
+        .await?;
     let nodes: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {

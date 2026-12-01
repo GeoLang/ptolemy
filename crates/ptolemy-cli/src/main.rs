@@ -567,7 +567,7 @@ async fn main() -> anyhow::Result<()> {
                 _ => {
                     // Fall back to psql for plain SQL files
                     let content = std::fs::read_to_string(path)?;
-                    sqlx::raw_sql(&content)
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(content))
                         .execute(store.unguarded_pool())
                         .await?;
                     println!("Restore complete from {input} (plain SQL)");

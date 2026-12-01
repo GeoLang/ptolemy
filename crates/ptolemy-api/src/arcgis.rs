@@ -681,14 +681,14 @@ async fn resolve(
 
     let reader = actor.reader();
     let visible = ptolemy_storage::visible_datasets_sql("d", 1, 2);
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.id, d.name, d.geometry_type, b.id AS branch_id
            FROM datasets d
            LEFT JOIN branches b ON b.dataset_id = d.id AND b.name = 'main'
           WHERE {visible} AND (d.id IS NOT DISTINCT FROM $3::uuid OR d.name = $4)
           ORDER BY (d.id IS NOT DISTINCT FROM $3::uuid) DESC
           LIMIT 1"
-    ))
+    )))
     .bind(reader.bypass)
     .bind(reader.id.as_deref())
     .bind(Uuid::parse_str(service).ok())
@@ -782,9 +782,9 @@ async fn fields_of(
 /// Every one is a string: see [`Kind`].
 async fn derived_fields(store: &AppState, branch_id: Uuid) -> Result<Vec<FieldDef>, EsriError> {
     let (external, source) = store.features_source_at(branch_id, "$1").await?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT jsonb_object_keys(f.properties) AS key FROM {source} f ORDER BY key"
-    ))
+    )))
     .bind(branch_id)
     .fetch_all(store.source_pool(external.as_ref()).await?)
     .await?;
@@ -840,9 +840,9 @@ async fn catalog(
 
     let reader = actor.reader();
     let visible = ptolemy_storage::visible_datasets_sql("d", 1, 2);
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.name, d.geometry_type FROM datasets d WHERE {visible} ORDER BY d.name"
-    ))
+    )))
     .bind(reader.bypass)
     .bind(reader.id.as_deref())
     .fetch_all(store.read_pool())
@@ -943,13 +943,13 @@ async fn layer_metadata(
     let layer = resolve(&store, &actor, &service, &layer_id).await?;
 
     let (external, source) = store.features_source_at(layer.branch_id, "$1").await?;
-    let bounds = sqlx::query(&format!(
+    let bounds = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_XMin(ST_Extent(f.geometry)) AS min_x,
                 ST_YMin(ST_Extent(f.geometry)) AS min_y,
                 ST_XMax(ST_Extent(f.geometry)) AS max_x,
                 ST_YMax(ST_Extent(f.geometry)) AS max_y
            FROM {source} f"
-    ))
+    )))
     .bind(layer.branch_id)
     .fetch_one(store.source_pool(external.as_ref()).await?)
     .await?;
@@ -1079,7 +1079,7 @@ fn bound<'q>(
     branch_id: Uuid,
     binds: &[Bind],
 ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    let mut query = sqlx::query(sql).bind(branch_id);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(branch_id);
     for bind in binds {
         query = match bind {
             Bind::Ids(ids) => query.bind(ids.clone()),

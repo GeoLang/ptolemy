@@ -110,7 +110,7 @@ async fn cql2_filter(
          LIMIT ${limit_param} OFFSET ${offset_param}"
     );
 
-    let mut q = sqlx::query(&query).bind(branch_id);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query)).bind(branch_id);
     for value in &binds {
         q = q.bind(value.as_str());
     }
@@ -613,7 +613,7 @@ async fn ogc_tile(
          ) tile
          WHERE geom IS NOT NULL"
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(dataset_id)
         .bind(z)
         .bind(x)
