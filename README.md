@@ -5,7 +5,9 @@
 
 Ptolemy is a versioned geodatabase on PostgreSQL and PostGIS. Branch, commit,
 diff and merge datasets, then read them through the REST API, OGC API Features
-or an ArcGIS FeatureServer facade.
+or an ArcGIS FeatureServer facade. The facade serves one layer per dataset with
+a supported subset of FeatureServer operations. See the
+[ArcGIS compatibility reference](docs/reference.md#arcgis-featureserver).
 
 ## Quick Start
 

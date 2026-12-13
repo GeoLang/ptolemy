@@ -152,7 +152,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <tr><td>Audit logging</td><td class="yes">✓</td><td class="yes">✓ <span class="note">One row per mutation: subject, route, target, time. Reads are not recorded</span></td></tr>
 <tr><td>Monitoring / metrics</td><td class="yes">✓</td><td class="yes">✓ <span class="note">Prometheus /metrics for an admin token</span></td></tr>
 <tr><td>Rate limiting</td><td class="partial">~ <span class="note">Via WAF/proxy</span></td><td class="no">✗ <span class="note">Not in the server. Put a proxy in front</span></td></tr>
-<tr><td>Docker deployment</td><td class="yes">✓ <span class="note">ArcGIS Enterprise on Kubernetes, images from a private Docker Hub organization</span></td><td class="yes">✓ <span class="note">Container image, docker-compose and a Helm chart</span></td></tr>
+<tr><td>Container deployment</td><td class="yes">✓ <span class="note">ArcGIS Enterprise on Kubernetes. See <a href="https://doc.esri.com/en/arcgis-enterprise-k8s/latest/introduction/what-is-arcgis-enterprise-kubernetes.html">Esri deployment documentation</a>.</span></td><td class="yes">✓ <span class="note">Container image and Helm chart</span></td></tr>
 </table>
 
 </div>
@@ -170,7 +170,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <tr><td><strong>Standards-first</strong></td><td>OGC API Features Part 1 and Part 2, CQL2-JSON, STAC 1.0 and OGC Tiles are served directly, with no proprietary protocol in between.</td></tr>
 <tr><td><strong>Deployment</strong></td><td>Single Rust binary and a public container image.</td></tr>
 <tr><td><strong>pgvector route</strong></td><td>Exact-string matching expressed as a SHA-256 hash vector. 501 unless you install pgvector yourself.</td></tr>
-<tr><td><strong>Trajectory support</strong></td><td>MobilityDB for moving objects, where you install it. Esri requires a separate Tracker for Location.</td></tr>
+<tr><td><strong>Trajectory support</strong></td><td>Ptolemy uses MobilityDB for moving-object queries where the extension is installed. Esri supports location sharing through <a href="https://doc.esri.com/en/arcgis-field-maps/latest/get-started/faq.html">ArcGIS Field Maps</a>.</td></tr>
 </table>
 </div>
 </section>

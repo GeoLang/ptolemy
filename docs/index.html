@@ -204,7 +204,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <div class="card">
 <h3>ArcGIS FeatureServer</h3>
 <ul>
-<li>Every dataset is a single-layer FeatureServer under <code>/arcgis/rest/services</code>, so Esri clients connect unchanged</li>
+<li>Each visible dataset is a single-layer FeatureServer under <code>/arcgis/rest/services</code>. Use the <a href="https://github.com/GeoLang/ptolemy/blob/master/docs/reference.md#arcgis-featureserver">FeatureServer reference</a> to check supported requests and parameters for your client.</li>
 <li><code>query</code> takes the SQL-92 <code>where</code> subset those clients send, paging, <code>outSR</code>/<code>inSR</code>, an envelope filter and <code>f=json</code>, <code>pjson</code> or <code>geojson</code></li>
 <li><code>returnDistinctValues</code>, <code>outStatistics</code> with <code>groupByFieldsForStatistics</code>, and <code>having</code> over the same seven functions</li>
 <li><code>applyEdits</code> lands the whole batch as one commit on <code>main</code>, or refuses all of it</li>
