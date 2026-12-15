@@ -1,78 +1,53 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ptolemy: versioned geodatabase on PostGIS</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--heading:#f0f6fc;--accent:#58a6ff;--accent2:#3fb950;--muted:#8b949e;--red:#f85149}
-body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.6}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.container{max-width:1100px;margin:0 auto;padding:0 24px}
-header{border-bottom:1px solid var(--border);padding:64px 0 40px;text-align:center}
-header h1{font-size:3.5rem;color:var(--heading);margin-bottom:12px}
-header .tagline{font-size:1.3rem;color:var(--muted);max-width:750px;margin:0 auto}
-.badges{margin-top:20px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-.badges img{height:24px}
-.hero{display:flex;gap:16px;justify-content:center;margin-top:28px;flex-wrap:wrap}
-.hero a{background:var(--accent);color:#fff;padding:12px 28px;border-radius:6px;font-weight:600;font-size:1rem;transition:opacity .2s}
-.hero a:hover{text-decoration:none;opacity:.85}
-.hero a.secondary{background:var(--card);border:1px solid var(--border)}
-section{padding:56px 0}
-section h2{font-size:1.9rem;color:var(--heading);margin-bottom:28px;border-bottom:1px solid var(--border);padding-bottom:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:20px}
-.card h3{color:var(--heading);margin-bottom:8px;font-size:1.1rem}
-.card ul{list-style:none;padding:0;margin:0}
-.card ul li{padding:3px 0;color:var(--text);font-size:.9rem}
-.card ul li::before{content:"✓ ";color:var(--accent2);font-weight:bold}
-code{background:#1c2128;padding:2px 6px;border-radius:4px;font-size:.85em;color:#f0f6fc}
-pre{background:#1c2128;border:1px solid var(--border);border-radius:8px;padding:16px;overflow-x:auto;font-size:.85rem;color:#f0f6fc;margin:12px 0}
-table{width:100%;border-collapse:collapse;margin:12px 0}
-th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:.9rem}
-th{color:var(--heading);background:var(--card);position:sticky;top:0}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;margin-top:24px}
-.stat{text-align:center;padding:20px;background:var(--card);border:1px solid var(--border);border-radius:8px}
-.stat .num{font-size:2rem;color:var(--heading);font-weight:bold}
-.stat .label{color:var(--muted);font-size:.85rem;margin-top:4px}
-footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color:var(--muted);font-size:.85rem}
-@media(max-width:600px){header h1{font-size:2.2rem}.grid{grid-template-columns:1fr}}
-</style>
+<meta name="description" content="A versioned geodatabase on PostgreSQL and PostGIS. Branch, commit, diff and merge geographic datasets, and read them over REST, OGC API - Features and an ArcGIS FeatureServer facade.">
+<link rel="stylesheet" href="/assets/geolang-pages.css">
 </head>
 <body>
-<header>
-<div class="container">
-<h1>Ptolemy</h1>
-<p class="tagline">A versioned geodatabase on PostgreSQL and PostGIS. Branch, commit, diff and merge geographic datasets, and read them over REST, OGC API - Features and an ArcGIS FeatureServer facade.</p>
-<div class="badges">
-<img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License">
-<img src="https://img.shields.io/badge/Rust-2024-orange" alt="Rust">
-<img src="https://img.shields.io/badge/PostgreSQL-PostGIS-336791" alt="PostGIS">
-<img src="https://img.shields.io/badge/API-REST-green" alt="REST API">
-</div>
-<div class="hero">
-<a href="https://github.com/GeoLang/ptolemy">GitHub</a>
-<a href="https://github.com/GeoLang/ptolemy#quick-start" class="secondary">Quick Start</a>
-<a href="#architecture" class="secondary">Architecture</a>
-<a href="comparison.html" class="secondary">vs Esri</a>
-<a href="./api/" class="secondary">API docs</a>
-</div>
-<div class="stats">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+    <nav class="site-nav container" aria-label="Main">
+        <a class="site-brand" href="./">Ptolemy</a>
+        <div class="nav-links">
+            <a href="/#projects">All projects</a>
+            <a href="#architecture">Architecture</a>
+            <a href="#quickstart">Quick start</a>
+            <a class="nav-source" href="https://github.com/GeoLang/ptolemy">GitHub</a>
+        </div>
+    </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+    <div class="hero-content container">
+        <h1><span>Ptolemy</span></h1>
+        <p class="hero-sub">A versioned geodatabase on PostgreSQL and PostGIS. Branch, commit, diff and merge geographic datasets, and read them over REST, OGC API - Features and an ArcGIS FeatureServer facade.</p>
+        <div class="hero-actions">
+            <a class="btn btn-accent" href="#quickstart">Quick start</a>
+            <a class="btn" href="https://github.com/GeoLang/ptolemy#quick-start">Quick Start</a>
+            <a class="btn" href="#architecture">Architecture</a>
+            <a class="btn" href="comparison.html">Esri comparison</a>
+            <a class="btn" href="./api/">API docs</a>
+        </div>
+        <div class="stats">
 <div class="stat"><div class="num">7</div><div class="label">Rust crates</div></div>
 <div class="stat"><div class="num">15</div><div class="label">CLI commands</div></div>
 <div class="stat"><div class="num">OGC</div><div class="label">API - Features and Tiles</div></div>
 <div class="stat"><div class="num">PostGIS</div><div class="label">Feature store</div></div>
 </div>
-</div>
-</header>
+    </div>
+</section>
 
 <section>
 <div class="container">
 <h2>Features</h2>
 <div class="grid">
 <div class="card">
-<h3>Versioned Geodata</h3>
+<h3 id="versioning">Versioned Geodata</h3>
 <ul>
 <li>Git-like branching and merging for features</li>
 <li>Full changeset history with diffs</li>
@@ -476,7 +451,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 </div>
 </section>
 
-<section>
+<section id="quickstart">
 <div class="container">
 <h2>Quick Start</h2>
 <pre><code># Clone and build
@@ -495,12 +470,19 @@ curl http://localhost:3000/api/v1/healthz
 curl http://localhost:3000/api/v1/readyz</code></pre>
 </div>
 </section>
+</main>
 
-<footer>
-<div class="container">
-<p>Ptolemy is AGPL-3.0 licensed open source from <a href="https://github.com/GeoLang">GeoLang</a>.</p>
+<footer class="site-footer">
+    <div class="footer-inner container">
+        <div>
+<p>Ptolemy is AGPL-3.0 licensed open source from <a href="/">GeoLang</a>.</p>
 <p>Copyright 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
-</div>
+        </div>
+        <div class="footer-links">
+            <a href="/#projects">All projects</a>
+            <a href="https://github.com/GeoLang/ptolemy/blob/master/LICENSE">License</a>
+        </div>
+    </div>
 </footer>
 </body>
 </html>
