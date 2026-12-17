@@ -1911,8 +1911,8 @@ dependencies = [
 
 [[package]]
 name = "jung-esri"
-version = "0.1.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#ef5dc62d8f6f0b6ebdaebe48090c6e04b9771e1e"
+version = "0.2.0"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#2808affc667160d9093d484eb0cb5f71d92d1885"
 dependencies = [
  "serde",
  "serde_json",
