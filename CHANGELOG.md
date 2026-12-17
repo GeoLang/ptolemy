@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: **the CLI no longer writes geometries as `POINT(0 0)`**.
+  `import`, `commit --geojson`, `export` and `features` did that to every
+  multi-part geometry and geometry collection, and a shapefile line kept only
+  its first part. All types now go through. Shapefile polygons with several
+  parts become a MultiPolygon, where the other parts used to become holes.
+  Features with no geometry are skipped and counted. A GeoPackage layer that
+  is not in EPSG:4326 is refused, since its coordinates were stored as degrees.
 - 2026-12-17: **a merge no longer overwrites a commit that lands while it
   runs**. Merge, conflict resolve, QGIS push, sync push with a
   `base_changeset`, ArcGIS `applyEdits` with updates and geometry repair now

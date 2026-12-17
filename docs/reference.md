@@ -975,6 +975,10 @@ The format is picked by extension: `.shp` (with its `.dbf`), `.gpkg`, and
 anything else as GeoJSON. The file is positional, the branch is a uuid, and it
 lands as one commit.
 
+Coordinates must be in EPSG:4326. A GeoPackage layer in another CRS is refused.
+A shapefile's `.prj` is not read, so reproject it first. Features with no
+geometry are skipped, and the count is printed.
+
 ```bash
 ptolemy import --branch <branch-uuid> --author you data.geojson
 ptolemy import --branch <branch-uuid> --author you parcels.shp

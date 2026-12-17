@@ -2576,6 +2576,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "geo-types",
  "geozero 0.14.0",
  "hex",
  "ptolemy-api",
@@ -3272,6 +3273,7 @@ checksum = "79d5472e932503059d02779ad2c1b96258980940c6923e49f427fbe80eb3053c"
 dependencies = [
  "byteorder",
  "dbase",
+ "geo-types",
 ]
 
 [[package]]

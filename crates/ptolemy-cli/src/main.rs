@@ -3,9 +3,12 @@
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
 use clap::{Parser, Subcommand};
+use geo_types::{Coord, Geometry, LineString, MultiPolygon, Polygon};
+use geozero::{CoordDimensions, ToWkb};
 use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType};
 use ptolemy_core::diff::DiffOp;
+use ptolemy_core::geoconvert::{geojson_to_wkb, wkb_to_geojson};
 use ptolemy_storage::{PgStore, UserQuotas, with_statement_timeout};
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
@@ -404,7 +407,9 @@ async fn main() -> anyhow::Result<()> {
             geojson,
         } => {
             let ops = if let Some(path) = geojson {
-                parse_geojson_to_ops(&std::fs::read_to_string(&path)?)?
+                let parsed = parse_geojson_to_ops(&std::fs::read_to_string(&path)?)?;
+                report_skipped(&parsed)?;
+                parsed.ops
             } else {
                 vec![]
             };
@@ -467,7 +472,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Features { branch } => {
             let features = store.list_features_at_head(branch).await?;
             // Output as GeoJSON FeatureCollection
-            let fc = features_to_geojson(&features);
+            let fc = features_to_geojson(&features)?;
             println!("{}", serde_json::to_string_pretty(&fc)?);
         }
 
@@ -489,7 +494,7 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or("")
                 .to_lowercase();
 
-            let ops = match ext.as_str() {
+            let parsed = match ext.as_str() {
                 "shp" => parse_shapefile_to_ops(path)?,
                 "gpkg" => parse_geopackage_to_ops(path)?,
                 _ => {
@@ -498,13 +503,14 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
 
-            let count = ops.len();
+            report_skipped(&parsed)?;
+            let count = parsed.ops.len();
             let changeset = store
                 .commit(
                     branch,
                     &message,
                     &author,
-                    &ops,
+                    &parsed.ops,
                     &ptolemy_storage::Writer::Unenforced,
                 )
                 .await?;
@@ -513,7 +519,7 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Export { branch, output } => {
             let features = store.list_features_at_head(branch).await?;
-            let fc = features_to_geojson(&features);
+            let fc = features_to_geojson(&features)?;
             let json = serde_json::to_string_pretty(&fc)?;
             if let Some(path) = output {
                 std::fs::write(&path, &json)?;
@@ -658,213 +664,91 @@ fn parse_geom_type(s: &str) -> GeometryType {
     }
 }
 
-/// Parse a GeoJSON FeatureCollection into DiffOps (inserts).
-fn parse_geojson_to_ops(content: &str) -> anyhow::Result<Vec<DiffOp>> {
+struct ParsedFeatures {
+    ops: Vec<DiffOp>,
+    skipped_without_geometry: usize,
+}
+
+fn report_skipped(parsed: &ParsedFeatures) -> anyhow::Result<()> {
+    let skipped = parsed.skipped_without_geometry;
+    if skipped == 0 {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !parsed.ops.is_empty(),
+        "none of the {skipped} features has a geometry"
+    );
+    eprintln!("Skipped {skipped} features with no geometry");
+    Ok(())
+}
+
+fn parse_geojson_to_ops(content: &str) -> anyhow::Result<ParsedFeatures> {
     let v: serde_json::Value = serde_json::from_str(content)?;
     let features = v["features"].as_array().ok_or_else(|| {
         anyhow::anyhow!("Expected GeoJSON FeatureCollection with 'features' array")
     })?;
 
     let mut ops = Vec::with_capacity(features.len());
-    for f in features {
+    let mut skipped_without_geometry = 0;
+    for (i, f) in features.iter().enumerate() {
         let geometry = &f["geometry"];
-        let properties = f.get("properties").cloned().unwrap_or(json!({}));
-        // Encode geometry as simple WKB point if it's a point, otherwise store raw JSON in properties
-        let wkb = geojson_geometry_to_wkb(geometry)?;
+        if geometry.is_null() {
+            skipped_without_geometry += 1;
+            continue;
+        }
+        let geometry_wkb =
+            geojson_to_wkb(geometry).map_err(|e| anyhow::anyhow!("feature {i}: {e}"))?;
         ops.push(DiffOp::Insert {
             feature_id: Uuid::now_v7(),
-            geometry_wkb: wkb,
-            properties,
+            geometry_wkb,
+            properties: f.get("properties").cloned().unwrap_or(json!({})),
             native: None,
             valid_from: None,
             valid_to: None,
         });
     }
-    Ok(ops)
+    Ok(ParsedFeatures {
+        ops,
+        skipped_without_geometry,
+    })
 }
 
-/// Convert a GeoJSON geometry object to WKB (supports Point, LineString, Polygon).
-fn geojson_geometry_to_wkb(geom: &serde_json::Value) -> anyhow::Result<Vec<u8>> {
-    if geom.is_null() {
-        return Ok(point_wkb(0.0, 0.0));
-    }
-    let geom_type = geom["type"].as_str().unwrap_or("Point");
-    match geom_type {
-        "Point" => {
-            let coords = geom["coordinates"]
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("Point missing coordinates"))?;
-            let x = coords.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let y = coords.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            Ok(point_wkb(x, y))
-        }
-        "LineString" => {
-            let coords = geom["coordinates"]
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("LineString missing coordinates"))?;
-            Ok(linestring_wkb(coords))
-        }
-        "Polygon" => {
-            let rings = geom["coordinates"]
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("Polygon missing coordinates"))?;
-            Ok(polygon_wkb(rings))
-        }
-        _ => {
-            // Fallback: store as point at 0,0 with geometry in properties
-            Ok(point_wkb(0.0, 0.0))
-        }
-    }
-}
-
-fn point_wkb(x: f64, y: f64) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(21);
-    buf.push(0x01); // little-endian
-    buf.extend_from_slice(&1u32.to_le_bytes()); // WKB type: Point
-    buf.extend_from_slice(&x.to_le_bytes());
-    buf.extend_from_slice(&y.to_le_bytes());
-    buf
-}
-
-fn linestring_wkb(coords: &[serde_json::Value]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.push(0x01); // little-endian
-    buf.extend_from_slice(&2u32.to_le_bytes()); // WKB type: LineString
-    buf.extend_from_slice(&(coords.len() as u32).to_le_bytes());
-    for coord in coords {
-        if let Some(arr) = coord.as_array() {
-            let x = arr.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let y = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            buf.extend_from_slice(&x.to_le_bytes());
-            buf.extend_from_slice(&y.to_le_bytes());
-        }
-    }
-    buf
-}
-
-fn polygon_wkb(rings: &[serde_json::Value]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.push(0x01); // little-endian
-    buf.extend_from_slice(&3u32.to_le_bytes()); // WKB type: Polygon
-    buf.extend_from_slice(&(rings.len() as u32).to_le_bytes());
-    for ring in rings {
-        if let Some(coords) = ring.as_array() {
-            buf.extend_from_slice(&(coords.len() as u32).to_le_bytes());
-            for coord in coords {
-                if let Some(arr) = coord.as_array() {
-                    let x = arr.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let y = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    buf.extend_from_slice(&x.to_le_bytes());
-                    buf.extend_from_slice(&y.to_le_bytes());
-                }
-            }
-        }
-    }
-    buf
-}
-
-fn features_to_geojson(features: &[ptolemy_core::Feature]) -> serde_json::Value {
-    let geojson_features: Vec<serde_json::Value> = features
+fn features_to_geojson(features: &[ptolemy_core::Feature]) -> anyhow::Result<serde_json::Value> {
+    let geojson_features = features
         .iter()
         .map(|f| {
-            let geometry = wkb_to_geojson_geometry(&f.geometry_wkb);
-            json!({
+            let geometry = wkb_to_geojson(&f.geometry_wkb)
+                .map_err(|e| anyhow::anyhow!("feature {}: {e}", f.id))?;
+            Ok(json!({
                 "type": "Feature",
                 "id": f.id.to_string(),
                 "geometry": geometry,
                 "properties": f.properties,
-            })
+            }))
         })
-        .collect();
+        .collect::<anyhow::Result<Vec<serde_json::Value>>>()?;
 
-    json!({
+    Ok(json!({
         "type": "FeatureCollection",
         "features": geojson_features,
-    })
-}
-
-/// Convert WKB back to GeoJSON geometry (supports Point, LineString, Polygon).
-fn wkb_to_geojson_geometry(wkb: &[u8]) -> serde_json::Value {
-    if wkb.len() < 5 {
-        return json!({"type": "Point", "coordinates": [0, 0]});
-    }
-    // Skip byte order byte, read type
-    let wkb_type = u32::from_le_bytes([wkb[1], wkb[2], wkb[3], wkb[4]]);
-    match wkb_type {
-        1 => {
-            // Point
-            if wkb.len() >= 21 {
-                let x = f64::from_le_bytes(wkb[5..13].try_into().unwrap());
-                let y = f64::from_le_bytes(wkb[13..21].try_into().unwrap());
-                json!({"type": "Point", "coordinates": [x, y]})
-            } else {
-                json!({"type": "Point", "coordinates": [0, 0]})
-            }
-        }
-        2 => {
-            // LineString
-            if wkb.len() >= 9 {
-                let n = u32::from_le_bytes(wkb[5..9].try_into().unwrap()) as usize;
-                let mut coords = Vec::with_capacity(n);
-                for i in 0..n {
-                    let offset = 9 + i * 16;
-                    if offset + 16 <= wkb.len() {
-                        let x = f64::from_le_bytes(wkb[offset..offset + 8].try_into().unwrap());
-                        let y =
-                            f64::from_le_bytes(wkb[offset + 8..offset + 16].try_into().unwrap());
-                        coords.push(json!([x, y]));
-                    }
-                }
-                json!({"type": "LineString", "coordinates": coords})
-            } else {
-                json!({"type": "LineString", "coordinates": []})
-            }
-        }
-        3 => {
-            // Polygon
-            if wkb.len() >= 9 {
-                let num_rings = u32::from_le_bytes(wkb[5..9].try_into().unwrap()) as usize;
-                let mut rings = Vec::with_capacity(num_rings);
-                let mut offset = 9;
-                for _ in 0..num_rings {
-                    if offset + 4 > wkb.len() {
-                        break;
-                    }
-                    let n =
-                        u32::from_le_bytes(wkb[offset..offset + 4].try_into().unwrap()) as usize;
-                    offset += 4;
-                    let mut coords = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        if offset + 16 <= wkb.len() {
-                            let x = f64::from_le_bytes(wkb[offset..offset + 8].try_into().unwrap());
-                            let y = f64::from_le_bytes(
-                                wkb[offset + 8..offset + 16].try_into().unwrap(),
-                            );
-                            coords.push(json!([x, y]));
-                            offset += 16;
-                        }
-                    }
-                    rings.push(coords);
-                }
-                json!({"type": "Polygon", "coordinates": rings})
-            } else {
-                json!({"type": "Polygon", "coordinates": []})
-            }
-        }
-        _ => json!({"type": "Point", "coordinates": [0, 0]}),
-    }
+    }))
 }
 
 /// Import features from a Shapefile (.shp).
 /// Reads the .shp and its companion .dbf for attributes.
-fn parse_shapefile_to_ops(path: &std::path::Path) -> anyhow::Result<Vec<DiffOp>> {
+fn parse_shapefile_to_ops(path: &std::path::Path) -> anyhow::Result<ParsedFeatures> {
     use shapefile::dbase::FieldValue;
     let reader =
         shapefile::read(path).map_err(|e| anyhow::anyhow!("Failed to read shapefile: {e}"))?;
 
     let mut ops = Vec::new();
-    for (shape, record) in reader {
-        let wkb = shape_to_wkb(&shape);
+    let mut skipped_without_geometry = 0;
+    for (i, (shape, record)) in reader.into_iter().enumerate() {
+        let geometry = shape_to_geometry(shape).map_err(|e| anyhow::anyhow!("feature {i}: {e}"))?;
+        let Some(geometry) = geometry else {
+            skipped_without_geometry += 1;
+            continue;
+        };
         let mut properties = serde_json::Map::new();
         for (name, value) in record.into_iter() {
             let json_val = match value {
@@ -887,71 +771,95 @@ fn parse_shapefile_to_ops(path: &std::path::Path) -> anyhow::Result<Vec<DiffOp>>
 
         ops.push(DiffOp::Insert {
             feature_id: Uuid::now_v7(),
-            geometry_wkb: wkb,
+            geometry_wkb: geometry.to_wkb(CoordDimensions::xy())?,
             properties: serde_json::Value::Object(properties),
             native: None,
             valid_from: None,
             valid_to: None,
         });
     }
-    Ok(ops)
+    Ok(ParsedFeatures {
+        ops,
+        skipped_without_geometry,
+    })
 }
 
-/// Convert a shapefile Shape to WKB.
-fn shape_to_wkb(shape: &shapefile::Shape) -> Vec<u8> {
-    match shape {
-        shapefile::Shape::Point(p) => point_wkb(p.x, p.y),
-        shapefile::Shape::PointZ(p) => point_wkb(p.x, p.y),
-        shapefile::Shape::PointM(p) => point_wkb(p.x, p.y),
-        shapefile::Shape::Polyline(pl) => {
-            if let Some(part) = pl.parts().first() {
-                let coords: Vec<serde_json::Value> =
-                    part.iter().map(|p| json!([p.x, p.y])).collect();
-                linestring_wkb(&coords)
-            } else {
-                point_wkb(0.0, 0.0)
-            }
+fn shape_to_geometry(shape: shapefile::Shape) -> anyhow::Result<Option<Geometry<f64>>> {
+    use shapefile::Shape;
+    let geometry = match shape {
+        Shape::NullShape => return Ok(None),
+        Shape::Polygon(polygon) => Geometry::MultiPolygon(rings_to_polygons(polygon.rings())),
+        Shape::PolygonM(polygon) => Geometry::MultiPolygon(rings_to_polygons(polygon.rings())),
+        Shape::PolygonZ(polygon) => Geometry::MultiPolygon(rings_to_polygons(polygon.rings())),
+        other => Geometry::try_from(other).map_err(anyhow::Error::msg)?,
+    };
+    Ok(match geometry {
+        Geometry::MultiPolygon(mut parts) if parts.0.len() < 2 => {
+            parts.0.pop().map(Geometry::Polygon)
         }
-        shapefile::Shape::PolylineZ(pl) => {
-            if let Some(part) = pl.parts().first() {
-                let coords: Vec<serde_json::Value> =
-                    part.iter().map(|p| json!([p.x, p.y])).collect();
-                linestring_wkb(&coords)
-            } else {
-                point_wkb(0.0, 0.0)
-            }
+        Geometry::MultiLineString(mut parts) if parts.0.len() < 2 => {
+            parts.0.pop().map(Geometry::LineString)
         }
-        shapefile::Shape::Polygon(pg) => {
-            let rings: Vec<serde_json::Value> = pg
-                .rings()
-                .iter()
-                .map(|ring| {
-                    let points: Vec<serde_json::Value> =
-                        ring.points().iter().map(|p| json!([p.x, p.y])).collect();
-                    serde_json::Value::Array(points)
-                })
-                .collect();
-            polygon_wkb(&rings)
+        geometry => Some(geometry),
+    })
+}
+
+fn rings_to_polygons<P>(rings: &[shapefile::PolygonRing<P>]) -> MultiPolygon<f64>
+where
+    P: Copy,
+    Coord<f64>: From<P>,
+{
+    let mut polygons: Vec<Polygon<f64>> = Vec::new();
+    let mut holes: Vec<LineString<f64>> = Vec::new();
+    for ring in rings {
+        let points: LineString<f64> = ring.points().iter().copied().map(Coord::from).collect();
+        match ring {
+            shapefile::PolygonRing::Outer(_) => polygons.push(Polygon::new(points, vec![])),
+            shapefile::PolygonRing::Inner(_) => holes.push(points),
         }
-        shapefile::Shape::PolygonZ(pg) => {
-            let rings: Vec<serde_json::Value> = pg
-                .rings()
-                .iter()
-                .map(|ring| {
-                    let points: Vec<serde_json::Value> =
-                        ring.points().iter().map(|p| json!([p.x, p.y])).collect();
-                    serde_json::Value::Array(points)
-                })
-                .collect();
-            polygon_wkb(&rings)
-        }
-        _ => point_wkb(0.0, 0.0),
     }
+    for hole in holes {
+        let smallest_around_hole = polygons
+            .iter_mut()
+            .filter(|polygon| encloses(polygon.exterior(), &hole))
+            .min_by(|a, b| ring_area(a.exterior()).total_cmp(&ring_area(b.exterior())));
+        match smallest_around_hole {
+            Some(polygon) => polygon.interiors_push(hole),
+            // shapefiles from some writers have counterclockwise exteriors
+            None => polygons.push(Polygon::new(hole, vec![])),
+        }
+    }
+    MultiPolygon(polygons)
+}
+
+fn encloses(exterior: &LineString<f64>, hole: &LineString<f64>) -> bool {
+    let Some(edge) = hole.lines().find(|edge| edge.start != edge.end) else {
+        return false;
+    };
+    // a hole may touch the exterior at a vertex, so an edge midpoint is tested
+    let point = (edge.start + edge.end) / 2.0;
+    let crossings = exterior
+        .lines()
+        .filter(|side| (side.start.y > point.y) != (side.end.y > point.y))
+        .filter(|side| {
+            let along = (point.y - side.start.y) / (side.end.y - side.start.y);
+            point.x < side.start.x + along * (side.end.x - side.start.x)
+        })
+        .count();
+    crossings % 2 == 1
+}
+
+fn ring_area(ring: &LineString<f64>) -> f64 {
+    ring.lines()
+        .map(|side| side.determinant())
+        .sum::<f64>()
+        .abs()
+        / 2.0
 }
 
 /// Import features from a GeoPackage (.gpkg) file.
 /// Reads the first feature table found in the GeoPackage.
-fn parse_geopackage_to_ops(path: &std::path::Path) -> anyhow::Result<Vec<DiffOp>> {
+fn parse_geopackage_to_ops(path: &std::path::Path) -> anyhow::Result<ParsedFeatures> {
     use rusqlite::Connection;
 
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -965,14 +873,17 @@ fn parse_geopackage_to_ops(path: &std::path::Path) -> anyhow::Result<Vec<DiffOp>
         )
         .map_err(|_| anyhow::anyhow!("No feature tables found in GeoPackage"))?;
 
-    // Get the geometry column name
-    let geom_col: String = conn
-        .query_row(
-            "SELECT column_name FROM gpkg_geometry_columns WHERE table_name = ?1",
-            [&table_name],
-            |row| row.get(0),
-        )
-        .unwrap_or_else(|_| "geom".to_string());
+    let (geom_col, organization, code): (String, String, i64) = conn.query_row(
+        "SELECT g.column_name, s.organization, s.organization_coordsys_id
+         FROM gpkg_geometry_columns g JOIN gpkg_spatial_ref_sys s ON s.srs_id = g.srs_id
+         WHERE g.table_name = ?1",
+        [&table_name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    anyhow::ensure!(
+        organization.eq_ignore_ascii_case("EPSG") && code == 4326,
+        "layer {table_name} is in {organization}:{code}, reproject it to EPSG:4326 first"
+    );
 
     // Read all features
     let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table_name}\""))?;
@@ -982,6 +893,7 @@ fn parse_geopackage_to_ops(path: &std::path::Path) -> anyhow::Result<Vec<DiffOp>
         .collect();
 
     let mut ops = Vec::new();
+    let mut skipped_without_geometry = 0;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let mut wkb = Vec::new();
@@ -1027,7 +939,8 @@ fn parse_geopackage_to_ops(path: &std::path::Path) -> anyhow::Result<Vec<DiffOp>
         }
 
         if wkb.is_empty() {
-            wkb = point_wkb(0.0, 0.0);
+            skipped_without_geometry += 1;
+            continue;
         }
 
         ops.push(DiffOp::Insert {
@@ -1039,7 +952,10 @@ fn parse_geopackage_to_ops(path: &std::path::Path) -> anyhow::Result<Vec<DiffOp>
             valid_to: None,
         });
     }
-    Ok(ops)
+    Ok(ParsedFeatures {
+        ops,
+        skipped_without_geometry,
+    })
 }
 
 /// Export features to a GeoPackage (.gpkg) SQLite file.
@@ -1229,7 +1145,7 @@ mod tests {
                 "properties": {"name": "Test"}
             }]
         }"#;
-        let ops = parse_geojson_to_ops(geojson).unwrap();
+        let ops = parse_geojson_to_ops(geojson).unwrap().ops;
         assert_eq!(ops.len(), 1);
         match &ops[0] {
             DiffOp::Insert {
@@ -1254,7 +1170,7 @@ mod tests {
                 "properties": {}
             }]
         }"#;
-        let ops = parse_geojson_to_ops(geojson).unwrap();
+        let ops = parse_geojson_to_ops(geojson).unwrap().ops;
         assert_eq!(ops.len(), 1);
         match &ops[0] {
             DiffOp::Insert { geometry_wkb, .. } => {
@@ -1275,7 +1191,7 @@ mod tests {
                 "properties": {"area": 1.0}
             }]
         }"#;
-        let ops = parse_geojson_to_ops(geojson).unwrap();
+        let ops = parse_geojson_to_ops(geojson).unwrap().ops;
         assert_eq!(ops.len(), 1);
         match &ops[0] {
             DiffOp::Insert { properties, .. } => {
@@ -1295,33 +1211,216 @@ mod tests {
                 {"type": "Feature", "geometry": {"type": "Point", "coordinates": [2,2]}, "properties": {"id": 3}}
             ]
         }"#;
-        let ops = parse_geojson_to_ops(geojson).unwrap();
+        let ops = parse_geojson_to_ops(geojson).unwrap().ops;
         assert_eq!(ops.len(), 3);
     }
 
-    #[test]
-    fn wkb_roundtrip_point() {
-        let wkb = point_wkb(-1.5, 52.0);
-        let geojson = wkb_to_geojson_geometry(&wkb);
-        assert_eq!(geojson["type"], "Point");
-        let coords = geojson["coordinates"].as_array().unwrap();
-        assert_eq!(coords[0].as_f64().unwrap(), -1.5);
-        assert_eq!(coords[1].as_f64().unwrap(), 52.0);
+    fn feature_with(geometry_wkb: Vec<u8>) -> ptolemy_core::Feature {
+        ptolemy_core::Feature {
+            id: Uuid::now_v7(),
+            dataset_id: Uuid::now_v7(),
+            geometry_wkb,
+            properties: json!({"name": "x"}),
+            valid_from: None,
+            valid_to: None,
+        }
+    }
+
+    fn geometries_after_import_and_export(parsed: ParsedFeatures) -> Vec<serde_json::Value> {
+        let features: Vec<ptolemy_core::Feature> = parsed
+            .ops
+            .into_iter()
+            .map(|op| match op {
+                DiffOp::Insert { geometry_wkb, .. } => feature_with(geometry_wkb),
+                _ => panic!("Expected Insert op"),
+            })
+            .collect();
+        let collection = features_to_geojson(&features).unwrap();
+        collection["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|feature| feature["geometry"].clone())
+            .collect()
     }
 
     #[test]
-    fn wkb_roundtrip_linestring() {
-        let coords = vec![json!([0.0, 0.0]), json!([1.0, 1.0])];
-        let wkb = linestring_wkb(&coords);
-        let geojson = wkb_to_geojson_geometry(&wkb);
-        assert_eq!(geojson["type"], "LineString");
-        let out_coords = geojson["coordinates"].as_array().unwrap();
-        assert_eq!(out_coords.len(), 2);
+    fn every_geojson_geometry_type_survives_import_and_export() {
+        let square = json!([[0, 0], [4, 0], [4, 4], [0, 4], [0, 0]]);
+        let hole = json!([[1, 1], [1, 2], [2, 2], [2, 1], [1, 1]]);
+        let far_square = json!([[9, 9], [10, 9], [10, 10], [9, 9]]);
+        let geometries = vec![
+            json!({"type": "Point", "coordinates": [-1.5, 52]}),
+            json!({"type": "LineString", "coordinates": [[0, 0], [1, 1]]}),
+            json!({"type": "Polygon", "coordinates": [square, hole]}),
+            json!({"type": "MultiPoint", "coordinates": [[1, 2], [3, 4]]}),
+            json!({"type": "MultiLineString", "coordinates": [[[0, 0], [1, 1]], [[2, 2], [3, 3]]]}),
+            json!({"type": "MultiPolygon", "coordinates": [[square, hole], [far_square]]}),
+            json!({"type": "GeometryCollection", "geometries": [
+                {"type": "Point", "coordinates": [1, 2]},
+                {"type": "LineString", "coordinates": [[0, 0], [1, 1]]},
+            ]}),
+        ];
+        let features: Vec<serde_json::Value> = geometries
+            .iter()
+            .map(|geometry| json!({"type": "Feature", "geometry": geometry, "properties": {}}))
+            .collect();
+        let collection = json!({"type": "FeatureCollection", "features": features}).to_string();
+
+        let parsed = parse_geojson_to_ops(&collection).unwrap();
+
+        assert_eq!(geometries_after_import_and_export(parsed), geometries);
+    }
+
+    #[test]
+    fn geojson_feature_without_geometry_is_skipped_and_counted() {
+        let collection = json!({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "geometry": null, "properties": {}},
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [1, 2]}, "properties": {}},
+        ]});
+
+        let parsed = parse_geojson_to_ops(&collection.to_string()).unwrap();
+
+        assert_eq!(parsed.skipped_without_geometry, 1);
+        assert_eq!(
+            geometries_after_import_and_export(parsed),
+            [json!({"type": "Point", "coordinates": [1, 2]})]
+        );
+    }
+
+    #[test]
+    fn import_with_no_geometry_at_all_is_an_error() {
+        let parsed = ParsedFeatures {
+            ops: vec![],
+            skipped_without_geometry: 3,
+        };
+        assert!(report_skipped(&parsed).is_err());
+    }
+
+    fn square_ring(min: f64, max: f64) -> Vec<shapefile::Point> {
+        [(min, min), (min, max), (max, max), (max, min), (min, min)]
+            .map(|(x, y)| shapefile::Point::new(x, y))
+            .to_vec()
+    }
+
+    #[test]
+    fn shapefile_hole_goes_to_the_smallest_exterior_around_it() {
+        use shapefile::PolygonRing::{Inner, Outer};
+        let shape = shapefile::Shape::Polygon(shapefile::Polygon::with_rings(vec![
+            Outer(square_ring(0.0, 10.0)),
+            Outer(square_ring(4.0, 6.0)),
+            Outer(square_ring(20.0, 30.0)),
+            Inner(square_ring(3.0, 7.0)),
+            Inner(square_ring(4.5, 5.0)),
+        ]));
+
+        let Some(Geometry::MultiPolygon(parts)) = shape_to_geometry(shape).unwrap() else {
+            panic!("Expected a MultiPolygon");
+        };
+
+        let first_corners: Vec<(f64, Vec<f64>)> = parts
+            .iter()
+            .map(|part| {
+                let holes = part.interiors().iter().map(|hole| hole[0].x).collect();
+                (part.exterior()[0].x, holes)
+            })
+            .collect();
+        assert_eq!(
+            first_corners,
+            [(0.0, vec![3.0]), (4.0, vec![4.5]), (20.0, vec![])]
+        );
+    }
+
+    #[test]
+    fn shapefile_counterclockwise_exterior_is_a_polygon() {
+        let shape = shapefile::Shape::Polygon(shapefile::Polygon::with_rings(vec![
+            shapefile::PolygonRing::Inner(square_ring(0.0, 10.0)),
+        ]));
+
+        let Some(Geometry::Polygon(polygon)) = shape_to_geometry(shape).unwrap() else {
+            panic!("Expected a Polygon");
+        };
+
+        assert_eq!(polygon.exterior().0.len(), 5);
+        assert!(polygon.interiors().is_empty());
+    }
+
+    #[test]
+    fn shapefile_lines_and_points_keep_every_part() {
+        use shapefile::{Multipoint, Point, Polyline, Shape};
+        let part = |start: f64| vec![Point::new(start, 0.0), Point::new(start + 1.0, 0.0)];
+
+        let one_part = shape_to_geometry(Shape::Polyline(Polyline::new(part(0.0)))).unwrap();
+        let two_parts = Polyline::with_parts(vec![part(0.0), part(5.0)]);
+        let two_parts = shape_to_geometry(Shape::Polyline(two_parts)).unwrap();
+        let points = shape_to_geometry(Shape::Multipoint(Multipoint::new(part(0.0)))).unwrap();
+
+        assert!(
+            matches!(one_part, Some(Geometry::LineString(_))),
+            "{one_part:?}"
+        );
+        assert!(
+            matches!(&two_parts, Some(Geometry::MultiLineString(lines)) if lines.0.len() == 2),
+            "{two_parts:?}"
+        );
+        assert!(
+            matches!(&points, Some(Geometry::MultiPoint(points)) if points.0.len() == 2),
+            "{points:?}"
+        );
+        assert_eq!(shape_to_geometry(Shape::NullShape).unwrap(), None);
+    }
+
+    struct TemporaryFile(std::path::PathBuf);
+
+    impl Drop for TemporaryFile {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).unwrap();
+        }
+    }
+
+    fn exported_geopackage(features: &[ptolemy_core::Feature]) -> TemporaryFile {
+        let path = std::env::temp_dir().join(format!("{}.gpkg", Uuid::now_v7()));
+        export_geopackage(features, path.to_str().unwrap(), "features").unwrap();
+        TemporaryFile(path)
+    }
+
+    #[test]
+    fn geopackage_row_without_geometry_is_skipped_and_counted() {
+        let lines =
+            json!({"type": "MultiLineString", "coordinates": [[[0, 0], [1, 1]], [[2, 2], [3, 3]]]});
+        let file = exported_geopackage(&[feature_with(geojson_to_wkb(&lines).unwrap())]);
+        rusqlite::Connection::open(&file.0)
+            .unwrap()
+            .execute("INSERT INTO features (feature_id) VALUES ('none')", [])
+            .unwrap();
+
+        let parsed = parse_geopackage_to_ops(&file.0).unwrap();
+
+        assert_eq!(parsed.skipped_without_geometry, 1);
+        assert_eq!(geometries_after_import_and_export(parsed), [lines]);
+    }
+
+    #[test]
+    fn geopackage_layer_in_another_crs_is_refused() {
+        let point = json!({"type": "Point", "coordinates": [500000.0, 180000.0]});
+        let file = exported_geopackage(&[feature_with(geojson_to_wkb(&point).unwrap())]);
+        rusqlite::Connection::open(&file.0)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO gpkg_spatial_ref_sys VALUES ('British National Grid', 27700, 'EPSG', 27700, '', '');
+                 UPDATE gpkg_geometry_columns SET srs_id = 27700;",
+            )
+            .unwrap();
+
+        let Err(error) = parse_geopackage_to_ops(&file.0) else {
+            panic!("Expected the layer to be refused");
+        };
+        assert!(error.to_string().contains("EPSG:27700"), "{error}");
     }
 
     #[test]
     fn geopackage_binary_header() {
-        let wkb = point_wkb(1.0, 2.0);
+        let wkb = geojson_to_wkb(&json!({"type": "Point", "coordinates": [1.0, 2.0]})).unwrap();
         let gpkg = wkb_to_gpkg_binary(&wkb);
         assert_eq!(gpkg[0], 0x47); // 'G'
         assert_eq!(gpkg[1], 0x50); // 'P'
@@ -1391,14 +1490,6 @@ mod tests {
             hash1,
             "6c8a16a1b715daad00a766ad25d32d65e8d70d02e64451fa7602590eb8a1368e"
         );
-    }
-
-    #[test]
-    fn geojson_to_wkb_handles_missing_geometry() {
-        let geom = json!(null);
-        // Should not panic
-        let result = geojson_geometry_to_wkb(&geom);
-        assert!(result.is_ok());
     }
 
     #[test]
