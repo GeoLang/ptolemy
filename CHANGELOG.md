@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: **lettre 0.11.26, which sends invitations, fixes
+  SMTP command and header injection through line breaks**.
 - 2026-12-17: **the CLI no longer writes geometries as `POINT(0 0)`**.
   `import`, `commit --geojson`, `export` and `features` did that to every
   multi-part geometry and geometry collection, and a shapefile line kept only
