@@ -201,8 +201,8 @@ async fn feature_of(store: &AppState, layer: &Layer, oid: i64) -> Result<Uuid, E
 /// The same two gates `apply_edits` runs, in the same order: a layer whose
 /// object ids are row numbers takes no edits at all, because such an id names a
 /// different feature after any delete and an attachment aimed by one would land
-/// on that feature instead. Then the store's write ladder on the dataset, which
-/// is what turns a token into permission on this dataset in particular.
+/// on that feature instead. Then the store's write ladder on the branch, whose
+/// own permission rows win over the dataset's.
 ///
 /// Runs before the body is read, so neither a refused caller nor an unknown
 /// object id costs an upload.
@@ -220,7 +220,7 @@ async fn writable_feature(
             layer.name
         )));
     }
-    crate::visibility::ensure_writable(store, actor, layer.dataset_id)
+    crate::visibility::ensure_writable(store, actor, layer.branch_id)
         .await
         .map_err(EsriError::refused)?;
     let feature = feature_of(store, &layer, oid).await?;

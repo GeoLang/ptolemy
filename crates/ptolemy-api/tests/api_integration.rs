@@ -16640,6 +16640,54 @@ async fn test_arcgis_attachment_writes_refuse_anonymous_and_read_only_callers() 
     assert_eq!(out["addAttachmentResult"]["success"], true, "{out}");
 }
 
+#[tokio::test]
+async fn test_arcgis_attachment_writes_need_the_branch_permission() {
+    let app = setup_app_authed().await;
+    let (name, carol, branch) = owned_editable_layer(&app).await;
+    let file = || upload_multipart("plan.txt", "text/plain", b"x", &[("f", "json")]);
+    let (_, out) = post_multipart(&app, &add_attachment_url(&name, 10), file(), Some(&carol)).await;
+    let held = out["addAttachmentResult"]["objectId"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("{out}"));
+
+    // carol still has her row on the dataset, and the branch now has only bob's
+    grant(&app, "branches", branch, "bob", "write").await;
+
+    let (_, added) =
+        post_multipart(&app, &add_attachment_url(&name, 10), file(), Some(&carol)).await;
+    let (_, replaced) = post_multipart(
+        &app,
+        &update_attachment_url(&name, 10),
+        upload_multipart(
+            "plan.txt",
+            "text/plain",
+            b"y",
+            &[("attachmentId", &held.to_string())],
+        ),
+        Some(&carol),
+    )
+    .await;
+    let (_, deleted) = post_form_as(
+        &app,
+        &delete_attachments_url(&name, 10),
+        &form_body(&[("attachmentIds", held.to_string())]),
+        Some(&carol),
+    )
+    .await;
+    for refused in [&added, &replaced, &deleted] {
+        assert_eq!(refused["error"]["code"], 403, "{refused}");
+    }
+
+    let (_, listing) = get_json(&app, &format!("{}?f=json", attachments_url(&name, 10))).await;
+    let infos = listing["attachmentInfos"].as_array().unwrap();
+    assert_eq!(infos.len(), 1, "{listing}");
+    assert_eq!(infos[0]["id"], held, "{listing}");
+
+    let bob = token_for_user("bob", Role::Editor);
+    let (_, out) = post_multipart(&app, &add_attachment_url(&name, 10), file(), Some(&bob)).await;
+    assert_eq!(out["addAttachmentResult"]["success"], true, "{out}");
+}
+
 /// The Geoservices protocol has no header for a credential, so `token` in the
 /// URL is one on this facade, on an attachment write as on `applyEdits`.
 #[tokio::test]

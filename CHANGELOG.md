@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: **ArcGIS attachment writes check the branch permission**. A user with
+  write on the dataset but not on `main` could add, replace and delete attachments
+  there. A user with write on `main` alone now can, as on the native route.
 - 2026-12-17: **CSV import reads quoted fields**. A comma inside quotes shifted
   the row, so `1,"1,234",-79,43` was stored at longitude 234. `NaN` became 0
   and `00123` became 123. Text that does not print back the same as a number
