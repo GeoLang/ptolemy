@@ -3020,6 +3020,7 @@ async fn attachment_quotas_count_bytes_and_files_deleted_ones_included() {
 
 #[tokio::test]
 async fn state_key_quota_refuses_a_new_key_but_not_a_rewrite() {
+    use ptolemy_storage::ExpectedProjectState;
     let store = setup_with_quotas(ptolemy_storage::UserQuotas {
         state_keys_per_project: Some(2),
         ..Default::default()
@@ -3028,21 +3029,45 @@ async fn state_key_quota_refuses_a_new_key_but_not_a_rewrite() {
     let project_id = project_owned_by(&store, "alice").await;
 
     store
-        .set_project_state(project_id, "map", &json!({}), "alice")
+        .set_project_state(
+            project_id,
+            "map",
+            &json!({}),
+            "alice",
+            ExpectedProjectState::Any,
+        )
         .await
         .unwrap();
     store
-        .set_project_state(project_id, "dashboards", &json!([]), "alice")
+        .set_project_state(
+            project_id,
+            "dashboards",
+            &json!([]),
+            "alice",
+            ExpectedProjectState::Any,
+        )
         .await
         .unwrap();
     assert_quota_refusal(
         store
-            .set_project_state(project_id, "third", &json!(1), "alice")
+            .set_project_state(
+                project_id,
+                "third",
+                &json!(1),
+                "alice",
+                ExpectedProjectState::Any,
+            )
             .await,
         "the limit on state keys per project is 2",
     );
     let rewritten = store
-        .set_project_state(project_id, "map", &json!({"zoom": 3}), "alice")
+        .set_project_state(
+            project_id,
+            "map",
+            &json!({"zoom": 3}),
+            "alice",
+            ExpectedProjectState::Any,
+        )
         .await
         .unwrap();
     assert_eq!(rewritten.value, json!({"zoom": 3}));

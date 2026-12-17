@@ -14,12 +14,14 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::rejection::{BytesRejection, FailedToBufferBody},
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
-use ptolemy_storage::{CollaborationRole, ProjectStateEntry, StoreError};
+use ptolemy_storage::{CollaborationRole, ExpectedProjectState, ProjectStateEntry, StoreError};
+use serde::Deserialize;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{AppState, auth::Actor, workspace::require_project_role};
@@ -48,15 +50,40 @@ async fn get_project_state(
     Ok(Json(store.project_state(project_id, &key).await?))
 }
 
+#[derive(Deserialize)]
+struct PutProjectStateQuery {
+    expected_updated_at: Option<String>,
+}
+
+const EXPECT_UNSET: &str = "none";
+
+impl PutProjectStateQuery {
+    fn expected(&self) -> Result<ExpectedProjectState, ProjectStateError> {
+        match self.expected_updated_at.as_deref() {
+            None => Ok(ExpectedProjectState::Any),
+            Some(EXPECT_UNSET) => Ok(ExpectedProjectState::Unset),
+            Some(text) => OffsetDateTime::parse(text, &Rfc3339)
+                .map(ExpectedProjectState::UpdatedAt)
+                .map_err(|e| {
+                    ProjectStateError::BadRequest(format!(
+                        "expected_updated_at must be {EXPECT_UNSET} or an RFC 3339 time: {e}"
+                    ))
+                }),
+        }
+    }
+}
+
 async fn put_project_state(
     State(store): State<AppState>,
     Path((project_id, key)): Path<(Uuid, String)>,
+    Query(query): Query<PutProjectStateQuery>,
     actor: Actor,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<ProjectStateEntry>, ProjectStateError> {
     let user_id = authenticated_subject(&actor)?.to_string();
     require_project_role(&store, project_id, &user_id, CollaborationRole::Editor).await?;
 
+    let expected = query.expected()?;
     let body = match body {
         Ok(bytes) => bytes,
         Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
@@ -69,7 +96,7 @@ async fn put_project_state(
 
     Ok(Json(
         store
-            .set_project_state(project_id, &key, &value, &user_id)
+            .set_project_state(project_id, &key, &value, &user_id, expected)
             .await?,
     ))
 }

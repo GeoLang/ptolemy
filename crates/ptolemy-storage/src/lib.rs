@@ -25,8 +25,8 @@ pub use postgres::{
 pub use postgres::{LATEST_COLUMNS, MVT_TILE_EXTENT, mvt_simplify_tolerance};
 pub use quota::UserQuotas;
 pub use workspace::{
-    CollaborationRole, CreatedInvitation, InvitationTarget, Project, ProjectInvitation,
-    ProjectMember, ProjectStateEntry, ProjectWithRole, Workspace, WorkspaceInvitation,
-    WorkspaceMember, WorkspaceWithRole, effective_project_role_sql,
+    CollaborationRole, CreatedInvitation, ExpectedProjectState, InvitationTarget, Project,
+    ProjectInvitation, ProjectMember, ProjectStateEntry, ProjectWithRole, Workspace,
+    WorkspaceInvitation, WorkspaceMember, WorkspaceWithRole, effective_project_role_sql,
 };
 pub use writes::{DueDelivery, EventRetentionDays, WebhookInput};

@@ -140,6 +140,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-17: **project state writes can name the version they replace**. `PUT
+  /api/v1/projects/{id}/state/{key}?expected_updated_at=` answers `409` when the
+  key has changed since that `updated_at`, and `none` expects a key nobody has
+  set. Without it the last write still wins.
 - 2026-09-23: **per-user quotas, each off when unset**. Attachment megabytes
   and attachment count per user, workspaces and projects per user,
   invitations per user, members per workspace and per project, and state keys

@@ -17615,7 +17615,7 @@ async fn test_project_state_round_trips_with_who_wrote_it() {
     assert_eq!(read["updated_by"], "project-editor", "{read}");
     assert!(read["updated_at"].is_string(), "{read}");
 
-    // last write wins, and the second writer is the one reported
+    // without expected_updated_at the last write wins, and the second writer is the one reported
     let owner = token_for_user("project-owner", Role::Viewer);
     let second = json!({"app": "viewtopia", "camera": {"lng": 0.0, "lat": 0.0}});
     let (status, body) = request_as(
@@ -17639,6 +17639,36 @@ async fn test_project_state_round_trips_with_who_wrote_it() {
     assert_eq!(status, StatusCode::OK, "{read}");
     assert_eq!(read["value"], second, "{read}");
     assert_eq!(read["updated_by"], "project-owner", "{read}");
+}
+
+#[tokio::test]
+async fn test_project_state_write_onto_a_newer_value_is_a_conflict() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let project_id = seed_project_with_members(&app, &carol).await;
+    let path = state_path(project_id, MAP_KEY);
+    let put = async |expected: &str, value: serde_json::Value| {
+        let uri = format!("{path}?expected_updated_at={expected}");
+        request_as(&app, "PUT", &uri, Some(&carol), Some(value)).await
+    };
+
+    let (status, first) = put("none", json!({"layers": ["roads"]})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, body) = put("none", json!({"layers": []})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let first_updated_at = first["updated_at"].as_str().unwrap();
+    let (status, second) = put(first_updated_at, json!({"layers": ["roads", "parks"]})).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let (status, body) = put(first_updated_at, json!({"layers": ["roads", "rivers"]})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = put("yesterday", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, read) = request_as(&app, "GET", &path, Some(&carol), None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["value"], second["value"], "{read}");
+    assert_eq!(read["updated_at"], second["updated_at"], "{read}");
 }
 
 #[tokio::test]

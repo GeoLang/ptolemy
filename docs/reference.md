@@ -406,7 +406,10 @@ see its README.
 ### Project state and attachments
 
 `GET` and `PUT /api/v1/projects/{id}/state/{key}` store one JSON value per key,
-up to 5 MB, last write wins. A read answers `{value, updated_at, updated_by}`.
+up to 5 MB. Both answer `{value, updated_at, updated_by}`. A write with
+`?expected_updated_at=` set to the `updated_at` the caller read, or to `none` for
+a key nobody has set, answers `409` when the key has changed since. Without it
+the last write wins.
 ViewTopia keeps its map under `map` and its dashboards under `dashboards`.
 
 `/api/v1/projects/{id}/attachments` holds the files that state refers to, up to

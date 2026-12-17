@@ -158,6 +158,13 @@ pub struct ProjectStateEntry {
     pub updated_by: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedProjectState {
+    Any,
+    Unset,
+    UpdatedAt(OffsetDateTime),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectMember {
     pub project_id: Uuid,
@@ -553,15 +560,18 @@ impl PgStore {
         Ok(project_state_from_row(&row))
     }
 
-    /// Last write wins. Two members editing the same map produce the later
-    /// snapshot, which is what the viewer's own newest-savedAt merge expects.
     pub async fn set_project_state(
         &self,
         project_id: Uuid,
         key: &str,
         value: &serde_json::Value,
         updated_by: &str,
+        expected: ExpectedProjectState,
     ) -> Result<ProjectStateEntry, StoreError> {
+        let expected_updated_at = match expected {
+            ExpectedProjectState::UpdatedAt(updated_at) => Some(updated_at),
+            ExpectedProjectState::Any | ExpectedProjectState::Unset => None,
+        };
         let mut tx = self.pool.begin().await?;
         if self.quotas.state_keys_per_project.is_some() {
             lock_project_and_workspace(&mut tx, project_id).await?;
@@ -582,14 +592,20 @@ impl PgStore {
                  SET value = EXCLUDED.value,
                      updated_at = now(),
                      updated_by = EXCLUDED.updated_by
+                 WHERE $5 OR project_state.updated_at = $6
              RETURNING value, updated_at, updated_by",
         )
         .bind(project_id)
         .bind(key)
         .bind(value)
         .bind(updated_by)
-        .fetch_one(&mut *tx)
-        .await?;
+        .bind(expected == ExpectedProjectState::Any)
+        .bind(expected_updated_at)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            StoreError::Conflict(format!("project state {key} was changed by another write"))
+        })?;
         tx.commit().await?;
         Ok(project_state_from_row(&row))
     }
