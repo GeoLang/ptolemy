@@ -165,14 +165,6 @@ async fn has_extension(state: &AppState, name: &str) -> bool {
         .unwrap()
 }
 
-async fn has_function(state: &AppState, name: &str) -> bool {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = $1)")
-        .bind(name)
-        .fetch_one(state.read_pool())
-        .await
-        .unwrap()
-}
-
 /// Helper: create a dataset via API, return its ID.
 async fn create_dataset(app: &axum::Router) -> Uuid {
     let (status, body) = post_json(
@@ -1953,6 +1945,570 @@ async fn test_ogc_items_rejects_unsupported_crs() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+// Reads that answered wrong: tiles, paging, time, traces, verticals
+// ═══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn test_dataset_tile_draws_main_and_no_other_branch() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main = create_branch(&app, dataset_id, "main").await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        main,
+        json!([{
+            "type": "insert",
+            "feature_id": feature_id,
+            "geometry_wkb_hex": point_wkb(1.0, 2.0),
+            "properties": {"name": "on-main"}
+        }]),
+    )
+    .await;
+    let uri = format!("/api/v1/datasets/{dataset_id}/tiles/WebMercatorQuad/0/0/0");
+    let (status, tile_before_fork) = get_bytes(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&tile_before_fork).contains("on-main"));
+
+    let fork = create_fork(&app, dataset_id, "fork", main).await;
+    commit_features(
+        &app,
+        fork,
+        json!([{
+            "type": "update",
+            "feature_id": feature_id,
+            "geometry_wkb_hex": point_wkb(3.0, 4.0),
+            "properties": {"name": "on-fork"}
+        }]),
+    )
+    .await;
+
+    let (status, tile_after_fork) = get_bytes(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tile_after_fork, tile_before_fork);
+}
+
+#[tokio::test]
+async fn test_only_the_web_mercator_tile_matrix_set_is_offered() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    create_branch(&app, dataset_id, "main").await;
+
+    let (status, body) = get_json(&app, "/api/v1/tiles/tileMatrixSets").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let offered: Vec<&str> = body["tileMatrixSets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|set| set["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["WebMercatorQuad"]);
+
+    for uri in [
+        "/api/v1/tiles/tileMatrixSets/WorldCRS84Quad".to_string(),
+        format!("/api/v1/datasets/{dataset_id}/tiles/WorldCRS84Quad/0/0/0"),
+    ] {
+        let (status, body) = get_json(&app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+}
+
+fn next_page(body: &Value) -> Option<String> {
+    body["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|link| link["rel"] == "next")
+        .map(|link| link["href"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn test_ogc_items_next_links_reach_every_matched_feature() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    seed_points(&app, branch_id, 25).await;
+
+    // seed_points puts point i at (i, i), so 12 of them are in the box
+    for (filter, matched) in [("", 25), ("&bbox=-1,-1,11.5,11.5", 12)] {
+        let mut page = Some(format!(
+            "/api/v1/ogc/collections/{dataset_id}/items?limit=10{filter}"
+        ));
+        let mut ids = Vec::new();
+        while let Some(uri) = page {
+            let (status, body) = get_json(&app, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body["numberMatched"], matched, "{uri}");
+            for feature in body["features"].as_array().unwrap() {
+                ids.push(feature["id"].as_str().unwrap().to_string());
+            }
+            page = next_page(&body);
+        }
+        assert_eq!(ids.len(), matched, "{filter}");
+        assert!(ids.is_sorted_by(|a, b| a < b), "{filter}: {ids:?}");
+    }
+}
+
+async fn item_names(app: &axum::Router, dataset_id: Uuid, filter: &str) -> Vec<String> {
+    let (status, body) = get_json(
+        app,
+        &format!("/api/v1/ogc/collections/{dataset_id}/items?{filter}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filter}: {body}");
+    let mut names: Vec<String> = body["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| feature["properties"]["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn test_ogc_items_bbox_across_the_antimeridian() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let named_point = |name: &str, longitude: f64| {
+        json!({
+            "type": "insert",
+            "geometry_wkb_hex": point_wkb(longitude, 5.0),
+            "properties": {"name": name}
+        })
+    };
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            named_point("fiji", 179.0),
+            named_point("samoa", -172.0),
+            named_point("greenwich", 0.0),
+        ]),
+    )
+    .await;
+
+    for filter in [
+        "bbox=170,-10,-170,10".to_string(),
+        format!("bbox=-10,170,10,-170&bbox-crs={EPSG_4326_URI}"),
+    ] {
+        assert_eq!(
+            item_names(&app, dataset_id, &filter).await,
+            ["fiji", "samoa"],
+            "{filter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_ogc_items_refuses_what_it_cannot_read() {
+    let (app, _) = setup_app().await;
+    let dataset_id = crs_dataset(&app).await;
+
+    for query in [
+        "bbox=1,2,x,3,4".to_string(),
+        "bbox=1,2,3".to_string(),
+        "bbox=1,2,3,nan".to_string(),
+        "bbox=1,5,3,2".to_string(),
+        format!("bbox=200,0,100,50&bbox-crs={EPSG_3857_URI}"),
+        "datetime=yesterday".to_string(),
+        "datetime=../..".to_string(),
+        "datetime=2022-01-01T00:00:00Z/2020-01-01T00:00:00Z".to_string(),
+        "offset=-1".to_string(),
+    ] {
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/v1/ogc/collections/{dataset_id}/items?{query}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn test_ogc_items_datetime_filters_on_valid_time() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let valid = |name: &str, from: Value, to: Value| {
+        json!({
+            "type": "insert",
+            "geometry_wkb_hex": point_wkb(1.0, 2.0),
+            "properties": {"name": name},
+            "valid_from": from,
+            "valid_to": to
+        })
+    };
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            valid(
+                "2020",
+                json!("2020-01-01T00:00:00Z"),
+                json!("2021-01-01T00:00:00Z")
+            ),
+            valid("since 2022", json!("2022-01-01T00:00:00Z"), Value::Null),
+            valid("untimed", Value::Null, Value::Null),
+        ]),
+    )
+    .await;
+
+    for (datetime, expected) in [
+        ("2020-06-01T00:00:00Z", vec!["2020", "untimed"]),
+        ("2021-01-01T00:00:00Z", vec!["untimed"]),
+        ("2022-01-01T00:00:00Z", vec!["since 2022", "untimed"]),
+        (
+            "2020-06-01T00:00:00Z/..",
+            vec!["2020", "since 2022", "untimed"],
+        ),
+        ("../2019-01-01T00:00:00Z", vec!["untimed"]),
+        (
+            "2020-12-31T00:00:00Z/2022-01-01T00:00:00Z",
+            vec!["2020", "since 2022", "untimed"],
+        ),
+    ] {
+        assert_eq!(
+            item_names(&app, dataset_id, &format!("datetime={datetime}")).await,
+            expected,
+            "{datetime}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_ogc_conformance_leaves_out_openapi() {
+    let (app, _) = setup_app().await;
+
+    let (_, body) = get_json(&app, "/api/v1/ogc/conformance").await;
+
+    assert!(
+        !body["conformsTo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|class| class.as_str().unwrap().ends_with("/conf/oas30")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn test_cql2_filter_pages_in_feature_id_order() {
+    let (app, state) = setup_app().await;
+    // postgres reads this table in row order, and the md5 feature ids are in another order
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS ext_filter_pages CASCADE;
+         CREATE TABLE ext_filter_pages (id integer PRIMARY KEY, geom geometry(Point, 4326));
+         INSERT INTO ext_filter_pages (id, geom)
+           SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 25) i;",
+    )
+    .execute(state.external_pool().await.unwrap())
+    .await
+    .unwrap();
+    let (status, body) = register_external(&app, "ext_filter_pages", "id", "geom").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let dataset_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let branch_id = state.main_branch(dataset_id).await.unwrap();
+
+    let mut ids = Vec::new();
+    for offset in [0, 10, 20] {
+        let (status, body) = post_json(
+            &app,
+            &format!("/api/v1/branches/{branch_id}/features/filter"),
+            json!({
+                "filter": {"op": "isNull", "args": [{"property": "absent"}]},
+                "limit": 10,
+                "offset": offset
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for feature in body["features"].as_array().unwrap() {
+            ids.push(feature["id"].as_str().unwrap().to_string());
+        }
+    }
+
+    assert_eq!(ids.len(), 25);
+    assert!(ids.is_sorted_by(|a, b| a < b), "{ids:?}");
+}
+
+#[tokio::test]
+async fn test_a_feature_id_of_another_dataset_is_refused() {
+    let app = setup_app_authed().await;
+    let (_, public_branch, carol) = seed_public_dataset(&app).await;
+    let (_, private_branch, _) = seed_private_dataset(&app).await;
+    let feature_id = Uuid::now_v7();
+    let insert = json!({
+        "type": "insert",
+        "feature_id": feature_id,
+        "geometry_wkb_hex": point_wkb(1.0, 2.0),
+        "properties": {}
+    });
+    let commit = async |branch_id: Uuid, operation: &Value| {
+        request_as(
+            &app,
+            "POST",
+            &format!("/api/v1/branches/{branch_id}/commit"),
+            Some(&carol),
+            Some(json!({"message": "m", "author": "carol", "operations": [operation]})),
+        )
+        .await
+    };
+    let (status, body) = commit(public_branch, &insert).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    for operation in [
+        &insert,
+        &json!({"type": "delete", "feature_id": feature_id}),
+    ] {
+        let (status, body) = commit(private_branch, operation).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{operation}: {body}");
+    }
+
+    let public_feature = format!("/api/v1/branches/{public_branch}/features/{feature_id}");
+    let (status, body) = request_as(&app, "GET", &public_feature, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = commit(
+        public_branch,
+        &json!({"type": "delete", "feature_id": feature_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+fn sorted_ids(ids: &Value) -> Vec<Uuid> {
+    let mut ids: Vec<Uuid> = ids
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| Uuid::parse_str(id.as_str().unwrap()).unwrap())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn test_network_trace_follows_the_direction_it_was_given() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let (status, network) = post_json(
+        &app,
+        &format!("/api/v1/datasets/{dataset_id}/networks"),
+        json!({"name": "river"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{network}");
+    let network_uri = format!("/api/v1/networks/{}", network["id"].as_str().unwrap());
+    let mut junctions = Vec::new();
+    for longitude in 0..4 {
+        let (status, junction) = post_json(
+            &app,
+            &format!("{network_uri}/junctions"),
+            json!({"lng": longitude, "lat": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{junction}");
+        junctions.push(Uuid::parse_str(junction["id"].as_str().unwrap()).unwrap());
+    }
+    // the last edge runs to an outfall that has no junction
+    for (index, junction) in junctions.iter().enumerate() {
+        let (status, body) = post_json(
+            &app,
+            &format!("{network_uri}/edges"),
+            json!({
+                "feature_id": Uuid::now_v7(),
+                "from_junction": junction,
+                "to_junction": junctions.get(index + 1),
+                "cost": 2.0
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    for (direction, mut reached, edge_count, total_cost) in [
+        ("upstream", vec![junctions[0], junctions[1]], 2, 4.0),
+        ("downstream", vec![junctions[3]], 2, 4.0),
+        (
+            "both",
+            vec![junctions[0], junctions[1], junctions[3]],
+            4,
+            4.0,
+        ),
+    ] {
+        let (status, body) = post_json(
+            &app,
+            &format!("{network_uri}/trace"),
+            json!({"start_junction": junctions[2], "direction": direction}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{direction}: {body}");
+        reached.sort();
+        assert_eq!(
+            sorted_ids(&body["junctions_reached"]),
+            reached,
+            "{direction}"
+        );
+        assert_eq!(
+            body["edges_traversed"].as_array().unwrap().len(),
+            edge_count,
+            "{direction}"
+        );
+        assert_eq!(body["total_cost"], total_cost, "{direction}");
+    }
+
+    let (status, body) = send_text(
+        &app,
+        "POST",
+        &format!("{network_uri}/trace"),
+        NO_AUTH,
+        Some(json!({"start_junction": junctions[2], "direction": "upstrem"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("upstrem"), "{body}");
+}
+
+#[tokio::test]
+async fn test_vertical_routes_find_a_feature_past_the_first_ten_thousand() {
+    let (app, state) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let sensor_id = Uuid::now_v7();
+    let wanted = Uuid::now_v7();
+    let survey_area = vec![
+        (0.0, 0.0),
+        (0.001, 0.0),
+        (0.001, 0.001),
+        (0.0, 0.001),
+        (0.0, 0.0),
+    ];
+    let changeset_id = commit_features(
+        &app,
+        branch_id,
+        json!([{
+            "type": "insert",
+            "feature_id": wanted,
+            "geometry_wkb_hex": polygon_wkb(&[survey_area]),
+            "properties": {
+                "sensor_type": "air",
+                "sensor_id": sensor_id,
+                "technology": "5G",
+                "status": "active",
+                "incident_type": "flood",
+                "survey_name": "north pit",
+                "point_count": 7,
+                "mean_elevation": 12.5,
+                "milestone_name": "roof on",
+                "ndvi_mean": 0.7
+            }
+        }]),
+    )
+    .await;
+    // these ids sort before every v7 uuid
+    sqlx::query(
+        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties)
+         SELECT lpad(to_hex(i), 32, '0')::uuid, $1, $2, 'insert',
+                ST_SetSRID(ST_MakePoint(0, 0), 4326), '{\"sensor_type\": \"water\", \"status\": \"closed\"}'::jsonb
+         FROM generate_series(1, 10000) i",
+    )
+    .bind(dataset_id)
+    .bind(changeset_id)
+    .execute(state.unguarded_pool())
+    .await
+    .unwrap();
+
+    for route in [
+        "sensors?sensor_type=air".to_string(),
+        format!("sensors/readings?sensor_id={sensor_id}"),
+        "towers?technology=5G".to_string(),
+        "incidents?status=active".to_string(),
+        "incidents?status=active&incident_type=flood".to_string(),
+        "construction/surveys?".to_string(),
+        "construction/milestones?".to_string(),
+    ] {
+        let (status, body) = get_json(
+            &app,
+            &format!("/api/v1/{route}&branch_id={branch_id}&limit=5"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        assert_eq!(body.as_array().unwrap().len(), 1, "{route}: {body}");
+    }
+    let (_, unmatched) = get_json(
+        &app,
+        &format!("/api/v1/incidents?status=closed&incident_type=flood&branch_id={branch_id}"),
+    )
+    .await;
+    assert_eq!(unmatched, json!([]));
+
+    let (status, body) = get_json(
+        &app,
+        &format!("/api/v1/fields/ndvi?branch_id={branch_id}&field_id={wanted}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mean_ndvi"], 0.7, "{body}");
+
+    let compare =
+        |survey_b: Uuid| json!({"branch_id": branch_id, "survey_a": wanted, "survey_b": survey_b});
+    let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(wanted)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["point_count_a"], 7, "{body}");
+    assert_eq!(body["elevation_diff_stats"]["mean_diff"], 0.0, "{body}");
+    let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(Uuid::now_v7())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn test_import_geojson_refuses_coordinates_in_another_crs() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id, _) = branch_with_one_point(&app).await;
+    let import = format!("/api/v1/branches/{branch_id}/import/geojson");
+    let export = format!("/api/v1/branches/{branch_id}/export/geojson");
+
+    let (_, in_metres) = get_json(&app, &format!("{export}?srid=3857")).await;
+    let (status, body) = post_json(&app, &import, in_metres).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("EPSG:3857"),
+        "{body}"
+    );
+    assert_eq!(exported_features(&app, branch_id).await.len(), 1);
+
+    let (_, in_degrees) = get_json(&app, &export).await;
+    let (status, body) = post_json(&app, &import, in_degrees).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 1, "{body}");
+}
+
+#[tokio::test]
+async fn test_metrics_label_a_request_with_its_route() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id, _) = branch_with_one_point(&app).await;
+    let unknown_path = "/api/v1/no-such-page";
+    get_bytes(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/tiles/11/1023/511"),
+    )
+    .await;
+    get_bytes(&app, unknown_path).await;
+
+    let (status, body) = get_bytes(&app, "/metrics").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let metrics = String::from_utf8(body).unwrap();
+    assert!(
+        metrics.contains(r#"path="/api/v1/branches/{id}/tiles/{z}/{x}/{y}""#),
+        "{metrics}"
+    );
+    assert!(metrics.contains(r#"path="unmatched""#), "{metrics}");
+    assert!(!metrics.contains("/tiles/11/1023/511"), "{metrics}");
+    assert!(!metrics.contains(unknown_path), "{metrics}");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 // STAC API Tests
 // ═══════════════════════════════════════════════════════════════════════
 
@@ -2472,37 +3028,38 @@ async fn test_coverage_needs_a_distance_within_the_bound() {
     }
 }
 
-/// The outlier arm measures each feature against the centroid of the whole
-/// branch, which needs one aggregate's result inside another and so has to be
-/// computed a CTE earlier. Two points sit equally far from the midpoint between
-/// them, so the standard deviation of the two distances is zero and both clear
-/// a threshold of three times it: the arm is proven to have run.
 #[tokio::test]
-async fn test_anomaly_detection_finds_spatial_outliers() {
+async fn test_anomaly_detection_flags_only_the_far_feature() {
     let (app, _) = setup_app().await;
     let ds_id = create_dataset(&app).await;
     let branch_id = create_branch(&app, ds_id, "main").await;
-    let (f1, f2) = (Uuid::now_v7(), Uuid::now_v7());
+    let uri = format!("/api/v1/branches/{branch_id}/analytics/anomalies");
 
-    // POINT(1 2) and POINT(10 20), a thousand kilometres apart
-    let near = "0101000000000000000000F03F0000000000000040";
-    let far = "010100000000000000000024400000000000003440";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": near, "properties": {}},
-        {"type": "insert", "feature_id": f2.to_string(), "geometry_wkb_hex": far, "properties": {}}
-    ])).await;
+    let circle: Vec<Value> = (0..20)
+        .map(|i| {
+            let angle = 2.0 * std::f64::consts::PI * f64::from(i) / 20.0;
+            let (x, y) = (10.0 + 0.01 * angle.cos(), 50.0 + 0.01 * angle.sin());
+            insert_at(Uuid::now_v7(), point_wkb(x, y), json!({}))
+        })
+        .collect();
+    commit_features(&app, branch_id, json!(circle)).await;
+    let (status, body) = get_json(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
 
-    let (status, body) = get_json(
+    let far = Uuid::now_v7();
+    commit_features(
         &app,
-        &format!("/api/v1/branches/{branch_id}/analytics/anomalies"),
+        branch_id,
+        json!([insert_at(far, point_wkb(12.0, 50.0), json!({}))]),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "anomalies: {body}");
-    let found = body.as_array().expect("an array of anomalies");
-    assert!(
-        found.iter().any(|a| a["anomaly_type"] == "spatial_outlier"),
-        "anomalies: {body}"
-    );
+    let (status, body) = get_json(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = body.as_array().unwrap();
+    assert_eq!(found.len(), 1, "{body}");
+    assert_eq!(found[0]["anomaly_type"], "spatial_outlier", "{body}");
+    assert_eq!(found[0]["feature_id"], far.to_string(), "{body}");
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2744,37 +3301,6 @@ async fn test_split_rejects_unsplittable_geometry() {
         body["error"].as_str().unwrap().starts_with("Splitting"),
         "split point: {body}"
     );
-}
-
-/// `ST_ContourLines` is absent from the PostGIS image CI runs, so contour
-/// reports the gap rather than a server fault. Where a build does carry it, the
-/// assertion flips: the route must not claim the function is missing.
-#[tokio::test]
-async fn test_contour_reports_missing_contour_lines() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let feature_id = Uuid::now_v7();
-    let point_hex = "0101000000000000000000F03F0000000000000040";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": feature_id.to_string(), "geometry_wkb_hex": point_hex, "properties": {"elevation": 12.5}}
-    ])).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/geoprocessing/contour"),
-        json!({"value_property": "elevation", "interval": 1.0}),
-    )
-    .await;
-    if has_function(&state, "st_contourlines").await {
-        assert_ne!(status, StatusCode::NOT_IMPLEMENTED, "contour: {body}");
-    } else {
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "contour: {body}");
-        assert!(
-            body["error"].as_str().unwrap().contains("ST_ContourLines"),
-            "contour: {body}"
-        );
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -5295,32 +5821,6 @@ async fn test_dataset_events_read_is_admin_only() {
     let dataset_id = create_dataset_authed(&app, &admin).await;
     let uri = format!("/api/v1/datasets/{dataset_id}/events");
     assert_read_is_admin_only(&app, &uri, &admin).await;
-}
-
-#[tokio::test]
-async fn test_replication_feed_read_is_admin_only() {
-    let app = setup_app_authed().await;
-    let admin = token_for(Role::Admin);
-    let dataset_id = create_dataset_authed(&app, &admin).await;
-    let (status, branch) = request_as(
-        &app,
-        "POST",
-        &format!("/api/v1/datasets/{dataset_id}/branches"),
-        Some(&admin),
-        Some(json!({"name": "main", "created_by": "x"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{branch}");
-    let branch_id = branch["id"].as_str().unwrap();
-    let uri = format!("/api/v1/replication/feed/{branch_id}");
-    assert_read_is_admin_only(&app, &uri, &admin).await;
-}
-
-#[tokio::test]
-async fn test_replication_peers_read_is_admin_only() {
-    let app = setup_app_authed().await;
-    let admin = token_for(Role::Admin);
-    assert_read_is_admin_only(&app, "/api/v1/replication/peers", &admin).await;
 }
 
 /// The lrs endpoint that shares the `/events` suffix is map data and stays open.
@@ -11263,15 +11763,6 @@ fn gated_writes(dataset_id: Uuid, branch_id: Uuid) -> Vec<(&'static str, String,
         ),
         (
             "POST",
-            format!("/api/v1/datasets/{dataset_id}/schema/migrations"),
-            json!({
-                "description": "add a field",
-                "migration_type": "add_field",
-                "applied_by": "ignored",
-            }),
-        ),
-        (
-            "POST",
             format!("/api/v1/datasets/{dataset_id}/symbology"),
             json!({"name": "water", "symbol": {"type": "simple_fill"}}),
         ),
@@ -11920,7 +12411,7 @@ fn calls(args: &str, name: &str) -> bool {
 /// entry is either a POST that only computes, or grant management, which
 /// rbac.rs gates harder. Adding a route to this list is the only way to opt out,
 /// and it cannot be done from a request.
-const UNGATED_TEMPLATES: [&str; 51] = [
+const UNGATED_TEMPLATES: [&str; 50] = [
     // the FeatureServer's two queries take a POST body only because an object id
     // list is too long for a URL, and extractChanges takes one because the
     // generations it is asked about are JSON. They are the only ungated POSTs on
@@ -11942,7 +12433,6 @@ const UNGATED_TEMPLATES: [&str; 51] = [
     "/api/v1/branches/{id}/features/within",
     "/api/v1/branches/{id}/geoprocessing/centroid",
     "/api/v1/branches/{id}/geoprocessing/clip",
-    "/api/v1/branches/{id}/geoprocessing/contour",
     "/api/v1/branches/{id}/geoprocessing/convex-hull",
     "/api/v1/branches/{id}/geoprocessing/densify",
     "/api/v1/branches/{id}/geoprocessing/difference",
@@ -19799,6 +20289,404 @@ async fn unknown_key_refused_on_verticals() {
     assert!(status.is_success(), "{status}: {text}");
 
     assert_body_key_refused(&app, "POST", "/api/v1/incidents", NO_AUTH, valid).await;
+}
+
+// ─── Distances, areas and measures in metres ────────────────────────
+
+fn insert_at(feature_id: Uuid, geometry_wkb_hex: String, properties: Value) -> Value {
+    json!({
+        "type": "insert",
+        "feature_id": feature_id,
+        "geometry_wkb_hex": geometry_wkb_hex,
+        "properties": properties,
+    })
+}
+
+#[track_caller]
+fn assert_near(actual: &Value, expected: f64, tolerance: f64) {
+    let number = actual
+        .as_f64()
+        .unwrap_or_else(|| panic!("{actual} is not a number"));
+    assert!(
+        (number - expected).abs() <= tolerance,
+        "{number} is not within {tolerance} of {expected}"
+    );
+}
+
+#[tokio::test]
+async fn nearest_neighbor_orders_by_metres() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    // Vincenty on WGS84: 0.018 degrees east is 1004.4 m here and 0.017 degrees north is 1894.0 m
+    let (target, east, north) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(target, point_wkb(0.0, 60.0), json!({})),
+            insert_at(north, point_wkb(0.0, 60.017), json!({})),
+            insert_at(east, point_wkb(0.018, 60.0), json!({})),
+        ]),
+    )
+    .await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/geoprocessing/nearest-neighbor"),
+        json!({"feature_id": target, "k": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["neighbors"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(
+        body["neighbors"][0]["feature_id"],
+        east.to_string(),
+        "{body}"
+    );
+    assert_near(&body["neighbors"][0]["distance_meters"], 1004.4, 0.1);
+}
+
+#[tokio::test]
+async fn vertical_circles_are_round_away_from_the_equator() {
+    let (app, _) = setup_app().await;
+    // half width and half height in degrees, on a sphere with a radius of 6,371,000 m
+    let calls = [
+        (
+            "/api/v1/incidents/evacuate",
+            json!({
+                "incident_lat": 60.0, "incident_lng": 0.0, "radius_m": 1000.0,
+                "assembly_points": [{"id": "a", "lat": 60.1, "lng": 10.0, "capacity": 1}],
+            }),
+            "danger_zone_geojson",
+            (0.0179864, 0.0089932),
+        ),
+        (
+            "/api/v1/coverage/simulate",
+            json!({
+                "tower_lat": 60.0, "tower_lng": 0.0, "radius_m": 5000.0,
+                "height_m": 30.0, "frequency_mhz": 900.0, "power_dbm": 40.0,
+            }),
+            "coverage_geojson",
+            (0.0899322, 0.0449661),
+        ),
+    ];
+    for (uri, request, key, (half_width, half_height)) in calls {
+        let (status, body) = post_json(&app, uri, request).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let ring = body[key]["geometry"]["coordinates"][0].as_array().unwrap();
+        assert_eq!(ring.first(), ring.last(), "{uri}");
+        let furthest = |axis: usize, centre: f64| {
+            ring.iter()
+                .map(|vertex| vertex[axis].as_f64().unwrap() - centre)
+                .fold(0.0, f64::max)
+        };
+        assert_near(&json!(furthest(0, 0.0)), half_width, 1e-5);
+        assert_near(&json!(furthest(1, 60.0)), half_height, 1e-5);
+    }
+}
+
+#[tokio::test]
+async fn comps_search_measures_from_the_geometry_and_returns_the_nearest() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let sale = |address: &str, x: f64, y: f64| {
+        insert_at(
+            Uuid::now_v7(),
+            point_wkb(x, y),
+            json!({"address": address, "sale_price": 100.0}),
+        )
+    };
+    // Vincenty on WGS84: 1506.6 m to "east", 1674.0 m to "outside" and 1114.1 m to "north"
+    let mut sales: Vec<Value> = (0..8).map(|_| sale("east", 0.027, 60.0)).collect();
+    sales.push(sale("outside", 0.03, 60.0));
+    sales.push(sale("north", 0.0, 60.01));
+    commit_features(&app, branch_id, json!(sales)).await;
+
+    let search = format!("/api/v1/comps/search?branch_id={branch_id}&lng=0&lat=60&radius_m=1600");
+    let (status, body) = get_json(&app, &search).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 9, "{body}");
+    assert_eq!(results[0]["address"], "north", "{body}");
+    assert_near(&results[0]["distance_m"], 1114.1, 0.1);
+    assert_eq!(results[8]["address"], "east", "{body}");
+    assert_near(&results[8]["distance_m"], 1506.6, 0.1);
+
+    let (status, body) = get_json(&app, &format!("{search}&limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["results"][0]["address"], "north", "{body}");
+}
+
+#[tokio::test]
+async fn survey_compare_multiplies_by_the_shared_area() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let footprint = |west: f64, east: f64| {
+        polygon_wkb(&[vec![
+            (west, 0.0),
+            (east, 0.0),
+            (east, 0.001),
+            (west, 0.001),
+            (west, 0.0),
+        ]])
+    };
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    let (unmeasured, point) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(
+                first,
+                footprint(0.0, 0.002),
+                json!({"mean_elevation": 10.0, "point_count": 50})
+            ),
+            insert_at(
+                second,
+                footprint(0.001, 0.003),
+                json!({"mean_elevation": 12.5, "point_count": 70})
+            ),
+            insert_at(
+                unmeasured,
+                footprint(0.0, 0.002),
+                json!({"point_count": 70})
+            ),
+            insert_at(
+                point,
+                point_wkb(0.001, 0.0005),
+                json!({"mean_elevation": 11.0})
+            ),
+        ]),
+    )
+    .await;
+    // the first two footprints have 12,309.07 square metres in common on WGS84
+    let compare =
+        |survey_b: Uuid| json!({"branch_id": branch_id, "survey_a": first, "survey_b": survey_b});
+
+    let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(second)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_near(&body["elevation_diff_stats"]["mean_diff"], 2.5, 1e-9);
+    assert_near(
+        &body["elevation_diff_stats"]["net_volume_m3"],
+        2.5 * 12_309.07,
+        1.0,
+    );
+
+    for (survey, reason) in [(unmeasured, "mean_elevation"), (point, "area")] {
+        let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(survey)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains(reason), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn route_measures_follow_metres_round_a_corner() {
+    // Vincenty on WGS84: 55,799.5 m to the corner and 111,420.7 m after it
+    const CORNER_MEASURE: f64 = 55_799.5;
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let routes = format!("/api/v1/datasets/{dataset_id}/routes");
+    let (status, body) = post_json(
+        &app,
+        &routes,
+        json!({
+            "name": "corner",
+            "geometry_wkb_hex": line_string_wkb_hex(&[(0.0, 60.0), (1.0, 60.0), (1.0, 61.0)]),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let route = format!("/api/v1/routes/{}", body["id"].as_str().unwrap());
+
+    let (status, body) = get_json(&app, &route).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_near(&body["total_length"], 167_220.2, 0.5);
+
+    let (status, body) = get_json(&app, &format!("{route}/locate?lng=1&lat=60")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_near(&body["measure"], CORNER_MEASURE, 0.5);
+    assert_near(&body["fraction"], 0.333_689, 1e-5);
+
+    let events = format!("{route}/events");
+    let (status, body) = post_json(
+        &app,
+        &events,
+        json!({"event_type": "sign", "from_measure": CORNER_MEASURE, "properties": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = get_json(&app, &events).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let placed = match body[0]["geometry"]["type"].as_str().unwrap() {
+        "MultiPoint" => &body[0]["geometry"]["coordinates"][0],
+        _ => &body[0]["geometry"]["coordinates"],
+    };
+    assert_near(&placed[0], 1.0, 1e-4);
+    assert_near(&placed[1], 60.0, 1e-4);
+
+    let subline =
+        |from: f64, to: f64| format!("{route}/subline?from_measure={from}&to_measure={to}");
+    let (status, body) = get_json(&app, &subline(0.0, CORNER_MEASURE / 2.0)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["type"], "LineString", "{body}");
+    assert_near(&body["coordinates"][0][0], 0.0, 1e-9);
+    assert_near(&body["coordinates"][1][0], 0.5, 1e-4);
+    assert_near(&body["coordinates"][1][1], 60.0, 1e-4);
+
+    let (status, body) = get_json(&app, &subline(200_000.0, 300_000.0)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = post_json(
+        &app,
+        &routes,
+        json!({"name": "point", "geometry_wkb_hex": point_wkb(0.0, 60.0)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+async fn route_locate_picks_the_closest_point_in_metres() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/datasets/{dataset_id}/routes"),
+        json!({"name": "diagonal", "geometry_wkb_hex": line_string_wkb_hex(&[(0.0, 60.0), (1.0, 61.0)])}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let route_id = body["id"].as_str().unwrap();
+
+    let (status, body) = get_json(
+        &app,
+        &format!("/api/v1/routes/{route_id}/locate?lng=1&lat=60"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // smallest of the Vincenty distances to 10,000 points on the line
+    assert_near(&body["fraction"], 0.2015, 0.005);
+}
+
+// ─── Analysis of external datasets ──────────────────────────────────
+
+#[tokio::test]
+async fn external_datasets_are_analysed_or_refused() {
+    let (app, state) = setup_app().await;
+    let (_, branch_id) = setup_external(&app, &state).await;
+    let branch = format!("/api/v1/branches/{branch_id}");
+
+    let (status, body) = get_json(&app, &format!("{branch}/analytics/stats")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["feature_count"], 3, "{body}");
+
+    let (status, body) = post_json(
+        &app,
+        &format!("{branch}/geoprocessing/clip"),
+        json!({"clip_geometry": box_0_10()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["features"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["features"][0]["geometry"]["type"], "Polygon", "{body}");
+
+    let (status, body) = qgis_pull(&app, branch_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["up_to_date"], false, "{body}");
+    assert_eq!(pulled_ids(&body).len(), 3, "{body}");
+
+    let refused = [
+        get_json(
+            &app,
+            &format!("{branch}/features/at?at=2100-01-01T00:00:00Z"),
+        )
+        .await,
+        get_json(&app, &format!("{branch}/similarity/duplicates")).await,
+        post_json(
+            &app,
+            &format!("{branch}/similarity/search"),
+            json!({"embedding": [0.0]}),
+        )
+        .await,
+        post_json(&app, &format!("{branch}/similarity/cluster"), json!({})).await,
+        post_json(&app, &format!("{branch}/repair"), json!({})).await,
+    ];
+    for (status, body) in refused {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("external"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn quality_report_counts_invalid_geometry_in_an_external_table() {
+    let (app, state) = setup_app().await;
+    let (_, branch_id) = setup_external(&app, &state).await;
+    sqlx::query(
+        "INSERT INTO ext_parcels (parcel_id, owner, assessed, geom) VALUES
+         (4, 'dave', 400, ST_GeomFromText('POLYGON((0 0,1 1,1 0,0 1,0 0))', 4326))",
+    )
+    .execute(state.external_pool().await.unwrap())
+    .await
+    .unwrap();
+
+    let (status, body) = get_json(&app, &format!("/api/v1/branches/{branch_id}/quality")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_features"], 4, "{body}");
+    assert_eq!(body["valid_features"], 3, "{body}");
+    assert_eq!(body["statistics"]["invalid_geometry_count"], 1, "{body}");
+}
+
+// ─── QGIS pull and transaction ──────────────────────────────────────
+
+#[tokio::test]
+async fn qgis_pull_returns_every_feature_of_a_large_branch() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let inserts: Vec<Value> = (0..5001)
+        .map(|_| insert_at(Uuid::now_v7(), point_wkb(1.0, 2.0), json!({})))
+        .collect();
+    let head = commit_features(&app, branch_id, json!(inserts)).await;
+
+    let (status, body) = qgis_pull(&app, branch_id).await;
+    assert_eq!(status, StatusCode::OK, "{status}");
+    assert_eq!(body["geojson"]["features"].as_array().unwrap().len(), 5001);
+
+    let pull = format!("/api/v1/qgis/branches/{branch_id}/sync");
+    let (status, body) = get_json(&app, &format!("{pull}?since={head}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["up_to_date"], true, "{body}");
+
+    let (status, _) = get_json(&app, &format!("{pull}?limit=10")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn qgis_transaction_refuses_a_lock() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id, feature_id) = branch_with_one_point(&app).await;
+    let branch = format!("/api/v1/branches/{branch_id}");
+    let (_, before) = get_json(&app, &branch).await;
+
+    let (status, _) = post_json(
+        &app,
+        &format!("/api/v1/qgis/branches/{branch_id}/transaction"),
+        json!({
+            "author": "test",
+            "operations": [{"action": "lock", "feature_id": feature_id}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (_, after) = get_json(&app, &branch).await;
+    assert_eq!(after["head"], before["head"], "{after}");
 }
 
 // ─── User quotas ────────────────────────────────────────────────────

@@ -4,8 +4,39 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- 2026-12-17: **routes that did nothing**. The replication feed was always empty.
+  A schema migration was logged and never applied. The contour route always
+  answered 501. QGIS `lock` and `unlock` answered `success: true` and locked
+  nothing, and the QGIS conflict routes always answered an empty list. Migration 042
+  drops `change_feed`, `replication_peers` and `dataset_schema_migrations`.
+
 ### Fixed
 
+- 2026-12-17: **analysis of an external dataset no longer answers zero**.
+  Analytics, geoprocessing, the quality report and the QGIS pull read the
+  external table. `features/at`, repair and the similarity routes answer 409.
+- 2026-12-17: **a QGIS pull returns every feature**. It stopped at 5,000 and the
+  next pull said the client was up to date. The `limit` parameter is gone.
+- 2026-12-17: **circles are round away from the equator**. The evacuation zone and
+  the tower coverage circle were half as wide as they should be at 60 degrees
+  north.
+- 2026-12-17: **`/comps/search` returns the nearest sales in the radius**. It
+  missed sales to the east and west, took an unordered sample, and measured from
+  the `lng` and `lat` properties, or from 0,0 when they were missing.
+- 2026-12-17: **`/surveys/compare` reports a volume**. `net_volume_m3` was the
+  elevation difference times the number of points. It is now times the area the
+  two polygons share. A survey without `mean_elevation` counted as 0 m, and that
+  and surveys with no area in common now answer 400.
+- 2026-12-17: **nearest neighbours are ordered by metres**. They were ordered by
+  degrees, so a feature to the north came before a closer one to the east.
+- 2026-12-17: **linear reference measures follow metres**. They were spaced by
+  degrees, so events on a route with a corner were placed at the wrong spot.
+  A route that is not a LineString longer than 0 m answers 409.
+- 2026-12-17: **anomaly detection flags only outliers**. It compared a distance with
+  three standard deviations and left out the mean, so two features were always
+  both flagged.
 - 2026-12-17: **`auto_merge` keeps the edits of both sides**. It kept the target's old
   value of a property only the source had changed, and undid a geometry change made
   on the target. A property both sides changed keeps the target's value. An unknown
@@ -51,6 +82,38 @@ All notable changes to this project will be documented in this file.
 - 2026-12-17: **`fork_from_branch` must be a branch of the same dataset**. It
   took any branch id, so a caller could copy a dataset they cannot read.
   Another dataset's branch now answers `404`.
+- 2026-12-17: **dataset tiles draw `main` only**. `/datasets/{id}/tiles` drew every
+  branch, so a fork doubled each feature and showed unmerged edits. `WorldCRS84Quad`
+  was advertised and returned Web Mercator tiles. It now answers 400.
+- 2026-12-17: **OGC items report how many features match**. `numberMatched` was the
+  page size, so a client stopped after one page. Each page has a `next` link.
+  `datetime` was ignored and now filters on valid time. A `bbox` that crosses the
+  antimeridian returned the features outside it, and one with a bad number was
+  accepted. The conformance page no longer claims OpenAPI.
+- 2026-12-17: **`features/filter` pages in feature id order**. Pages had no order, so
+  a feature could be missed or repeated.
+- 2026-12-17: **a commit is always newer than its parent**. Two commits at the same
+  moment could leave the older value of a feature showing after a 201.
+- 2026-12-17: **`features/at` on a fork includes what it inherited**. It returned
+  nothing for a time before the fork's first commit.
+- 2026-12-17: **a feature id belongs to one dataset**. Reusing the id of a public
+  feature in a private dataset made the public feature answer 404. Inserting or
+  deleting an id that another dataset has now answers 409.
+- 2026-12-17: **network traces follow `direction`**. `upstream` also returned
+  downstream, and so did a typo, which is now refused. A network with loops ran
+  into the statement timeout, and an edge with no junction at one end crashed
+  the request.
+- 2026-12-17: **sensor, survey, milestone, tower and incident lists filter before the
+  limit**. They read the first rows of the branch and filtered those, so matches
+  were missing. `/fields/ndvi` and `/surveys/compare` find a feature past the
+  first 10,000, and `/surveys/compare` answers 400 for one that is not there.
+- 2026-12-17: **GeoJSON import refuses another `crs`**. A file in EPSG:3857 was stored
+  with its metres as degrees, by the API and by `ptolemy import`.
+- 2026-12-17: **`/metrics` labels a request with its route**. Every tile address and
+  unknown path added a counter that was never removed, so memory kept growing.
+- 2026-12-17: **`ptolemy restore` loads a plain SQL backup**. It sent the file to the
+  server as one query, which fails on the data blocks `pg_dump` writes. It now
+  runs `psql`. `--clean` with a plain SQL backup was ignored and is refused.
 - 2026-11-04: **webhooks refuse private addresses**. A subscription could name
   any http or https url, so the delivery worker posted to loopback, private and
   cloud metadata addresses and followed redirects. `POST

@@ -32,10 +32,8 @@ pub mod raster;
 pub mod rbac;
 pub mod real_estate;
 pub mod relationships;
-pub mod replication;
 pub mod review;
 pub mod routes;
-pub mod schema_evolution;
 pub mod sfcgal;
 pub mod stac;
 pub mod sync;
@@ -163,8 +161,6 @@ pub fn app_with_config(
         .nest("/api/v1", formats::format_routes())
         .nest("/api/v1", qgis::qgis_routes())
         .nest("/api/v1", attachments::attachment_routes())
-        .nest("/api/v1", schema_evolution::schema_routes())
-        .nest("/api/v1", replication::replication_routes())
         .nest("/api/v1", rbac::rbac_routes())
         .nest("/api/v1", workspace::workspace_routes())
         .nest("/api/v1", project_state::project_state_routes())

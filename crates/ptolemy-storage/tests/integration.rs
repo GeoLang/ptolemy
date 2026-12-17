@@ -1809,6 +1809,118 @@ async fn test_concurrent_commits_same_branch_no_lost_update() {
     assert!(features.contains_key(&fa) && features.contains_key(&fb));
 }
 
+#[tokio::test]
+async fn test_a_commit_that_waited_for_the_branch_is_newer_than_its_parent() {
+    let store = std::sync::Arc::new(setup().await);
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let feature = Uuid::now_v7();
+    commit_one(&store, main.id, insert_named(feature, "base")).await;
+
+    let mut landing = store.read_pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM branches WHERE id = $1 FOR UPDATE")
+        .bind(main.id)
+        .fetch_one(&mut *landing)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move { commit_one(&store, main.id, rename(feature, "second")).await }
+    });
+    loop {
+        let commit_waits_for_branch: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)")
+                .fetch_one(store.read_pool())
+                .await
+                .unwrap();
+        if commit_waits_for_branch {
+            break;
+        }
+        assert!(
+            !waiting.is_finished(),
+            "the commit never took the branch lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let landed = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO changesets (id, branch_id, parent_id, message, author, created_at)
+         SELECT $1, id, head, 'landed first', 'bob', clock_timestamp() FROM branches WHERE id = $2",
+    )
+    .bind(landed)
+    .bind(main.id)
+    .execute(&mut *landing)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, created_at)
+         SELECT $1, $2, id, 'update', ST_SetSRID(ST_MakePoint(0, 0), 4326),
+                '{\"name\": \"first\"}'::jsonb, created_at
+         FROM changesets WHERE id = $3",
+    )
+    .bind(feature)
+    .bind(ds.id)
+    .bind(landed)
+    .execute(&mut *landing)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE branches SET head = $1 WHERE id = $2")
+        .bind(landed)
+        .bind(main.id)
+        .execute(&mut *landing)
+        .await
+        .unwrap();
+    landing.commit().await.unwrap();
+
+    let second = waiting.await.unwrap();
+
+    assert_eq!(name_on(&store, main.id, feature).await, "second");
+    assert_eq!(
+        store.find_merge_base(second, second).await.unwrap(),
+        Some(second)
+    );
+}
+
+#[tokio::test]
+async fn test_features_at_a_past_time_on_a_fork_include_what_it_inherited() {
+    let store = setup().await;
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let feature = Uuid::now_v7();
+    let first = store
+        .commit(main.id, "v1", "alice", &[insert_named(feature, "v1")], &W)
+        .await
+        .unwrap();
+    let second = store
+        .commit(main.id, "v2", "alice", &[rename(feature, "v2")], &W)
+        .await
+        .unwrap();
+    let fork = fork_branch(&store, ds.id, main.id, "fork").await;
+    let third = store
+        .commit(fork.id, "v3", "alice", &[rename(feature, "v3")], &W)
+        .await
+        .unwrap();
+    let later_on_main = store
+        .commit(main.id, "v4", "alice", &[rename(feature, "v4")], &W)
+        .await
+        .unwrap();
+
+    for (at, expected) in [
+        (first.created_at - time::Duration::seconds(1), None),
+        (first.created_at, Some("v1")),
+        (second.created_at, Some("v2")),
+        (third.created_at, Some("v3")),
+        (later_on_main.created_at, Some("v3")),
+    ] {
+        let features = store.features_at_time(fork.id, at, 10, 0).await.unwrap();
+        let names: Vec<&str> = features
+            .iter()
+            .map(|f| f.properties["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, Vec::from_iter(expected), "{at}");
+    }
+}
+
 /// A partial update (geometry or properties omitted) must fill the gap from
 /// the committing branch's own state, never from another branch.
 #[tokio::test]

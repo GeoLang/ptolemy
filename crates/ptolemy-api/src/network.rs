@@ -14,6 +14,7 @@ use axum::{
 use ptolemy_storage::WriteGrant;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -254,15 +255,19 @@ async fn add_edge(
 #[serde(deny_unknown_fields)]
 struct TraceRequest {
     start_junction: Uuid,
-    /// Max hops (default unlimited)
-    max_depth: Option<i32>,
-    /// Trace direction: upstream, downstream, both
-    #[serde(default = "default_direction")]
-    direction: String,
+    /// Max hops (default 1000)
+    max_depth: Option<u32>,
+    #[serde(default)]
+    direction: TraceDirection,
 }
 
-fn default_direction() -> String {
-    "both".into()
+#[derive(Deserialize, Default, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum TraceDirection {
+    Upstream,
+    Downstream,
+    #[default]
+    Both,
 }
 
 #[derive(Serialize)]
@@ -272,6 +277,84 @@ struct TraceResult {
     total_cost: f64,
 }
 
+struct TraceEdge {
+    id: Uuid,
+    from_junction: Option<Uuid>,
+    to_junction: Option<Uuid>,
+    cost: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EdgeEnd {
+    Junction(Uuid),
+    WithoutJunction { edge_id: Uuid },
+}
+
+fn trace_edges(
+    edges: &[TraceEdge],
+    start: Uuid,
+    direction: TraceDirection,
+    max_depth: u32,
+) -> TraceResult {
+    let end_of = |edge: &TraceEdge, junction: Option<Uuid>| match junction {
+        Some(junction) => EdgeEnd::Junction(junction),
+        None => EdgeEnd::WithoutJunction { edge_id: edge.id },
+    };
+    let mut edges_at: HashMap<Uuid, Vec<(&TraceEdge, EdgeEnd)>> = HashMap::new();
+    for edge in edges {
+        if direction != TraceDirection::Upstream
+            && let Some(from) = edge.from_junction
+        {
+            let far_end = end_of(edge, edge.to_junction);
+            edges_at.entry(from).or_default().push((edge, far_end));
+        }
+        if direction != TraceDirection::Downstream
+            && let Some(to) = edge.to_junction
+        {
+            let far_end = end_of(edge, edge.from_junction);
+            edges_at.entry(to).or_default().push((edge, far_end));
+        }
+    }
+
+    let mut cheapest = HashMap::from([(EdgeEnd::Junction(start), 0.0)]);
+    let mut junctions_reached = Vec::new();
+    let mut edges_traversed = Vec::new();
+    let mut traversed_ids = HashSet::new();
+    let mut frontier = vec![(start, 0.0)];
+    for _ in 0..max_depth {
+        let mut next_frontier = Vec::new();
+        for (junction, cost) in frontier {
+            for (edge, far_end) in edges_at.get(&junction).into_iter().flatten() {
+                if traversed_ids.insert(edge.id) {
+                    edges_traversed.push(edge.id);
+                }
+                let far_cost: f64 = cost + edge.cost;
+                let known_cost = cheapest.get(far_end).copied();
+                if known_cost.is_some_and(|known| known <= far_cost) {
+                    continue;
+                }
+                cheapest.insert(*far_end, far_cost);
+                if let EdgeEnd::Junction(far_junction) = *far_end {
+                    if known_cost.is_none() {
+                        junctions_reached.push(far_junction);
+                    }
+                    next_frontier.push((far_junction, far_cost));
+                }
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
+    }
+
+    TraceResult {
+        junctions_reached,
+        edges_traversed,
+        total_cost: cheapest.into_values().fold(0.0, f64::max),
+    }
+}
+
 async fn trace_network(
     State(store): State<AppState>,
     Path(network_id): Path<Uuid>,
@@ -279,67 +362,29 @@ async fn trace_network(
 ) -> Result<Json<TraceResult>, NetworkError> {
     let max_depth = req.max_depth.unwrap_or(1000);
 
-    let rows = match req.direction.as_str() {
-        "downstream" => {
-            sqlx::query(
-                "WITH RECURSIVE trace AS (
-                    SELECT to_junction as junction, id as edge_id, cost, 1 as depth
-                    FROM network_edges
-                    WHERE network_id = $1 AND from_junction = $2 AND enabled = TRUE
-                  UNION ALL
-                    SELECT e.to_junction, e.id, t.cost + e.cost, t.depth + 1
-                    FROM network_edges e
-                    JOIN trace t ON e.from_junction = t.junction
-                    WHERE e.network_id = $1 AND e.enabled = TRUE AND t.depth < $3
-                )
-                SELECT junction, edge_id, cost FROM trace",
-            ).bind(network_id).bind(req.start_junction).bind(max_depth)
-            .fetch_all(store.read_pool()).await?
-        }
-        _ => {
-            sqlx::query(
-                "WITH RECURSIVE trace AS (
-                    SELECT CASE WHEN from_junction = $2 THEN to_junction ELSE from_junction END as junction,
-                           id as edge_id, cost, 1 as depth
-                    FROM network_edges
-                    WHERE network_id = $1 AND (from_junction = $2 OR to_junction = $2) AND enabled = TRUE
-                  UNION ALL
-                    SELECT CASE WHEN e.from_junction = t.junction THEN e.to_junction ELSE e.from_junction END,
-                           e.id, t.cost + e.cost, t.depth + 1
-                    FROM network_edges e
-                    JOIN trace t ON (e.from_junction = t.junction OR e.to_junction = t.junction)
-                    WHERE e.network_id = $1 AND e.enabled = TRUE AND t.depth < $3
-                      AND e.id != t.edge_id
-                )
-                SELECT DISTINCT junction, edge_id, cost FROM trace",
-            ).bind(network_id).bind(req.start_junction).bind(max_depth)
-            .fetch_all(store.read_pool()).await?
-        }
-    };
+    let rows = sqlx::query(
+        "SELECT id, from_junction, to_junction, cost FROM network_edges
+         WHERE network_id = $1 AND enabled = TRUE ORDER BY id",
+    )
+    .bind(network_id)
+    .fetch_all(store.read_pool())
+    .await?;
+    let edges: Vec<TraceEdge> = rows
+        .into_iter()
+        .map(|row| TraceEdge {
+            id: row.get("id"),
+            from_junction: row.get("from_junction"),
+            to_junction: row.get("to_junction"),
+            cost: row.get("cost"),
+        })
+        .collect();
 
-    let mut junctions = Vec::new();
-    let mut edges = Vec::new();
-    let mut total_cost = 0.0f64;
-    for row in &rows {
-        let j: Uuid = row.get("junction");
-        let e: Uuid = row.get("edge_id");
-        let c: f64 = row.get("cost");
-        if !junctions.contains(&j) {
-            junctions.push(j);
-        }
-        if !edges.contains(&e) {
-            edges.push(e);
-        }
-        if c > total_cost {
-            total_cost = c;
-        }
-    }
-
-    Ok(Json(TraceResult {
-        junctions_reached: junctions,
-        edges_traversed: edges,
-        total_cost,
-    }))
+    Ok(Json(trace_edges(
+        &edges,
+        req.start_junction,
+        req.direction,
+        max_depth,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -724,5 +769,58 @@ impl IntoResponse for NetworkError {
             }
         };
         (s, Json(serde_json::json!({"error": m}))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(from: Uuid, to: Uuid, cost: f64) -> TraceEdge {
+        TraceEdge {
+            id: Uuid::now_v7(),
+            from_junction: Some(from),
+            to_junction: Some(to),
+            cost,
+        }
+    }
+
+    #[test]
+    fn a_street_grid_is_walked_once() {
+        const SIDE: usize = 30;
+        let junctions: Vec<Uuid> = (0..SIDE * SIDE).map(|_| Uuid::now_v7()).collect();
+        let mut edges = Vec::new();
+        for row in 0..SIDE {
+            for column in 0..SIDE {
+                let here = junctions[row * SIDE + column];
+                if column + 1 < SIDE {
+                    edges.push(edge(here, junctions[row * SIDE + column + 1], 1.0));
+                }
+                if row + 1 < SIDE {
+                    edges.push(edge(here, junctions[(row + 1) * SIDE + column], 1.0));
+                }
+            }
+        }
+
+        let trace = trace_edges(&edges, junctions[0], TraceDirection::Both, 1000);
+
+        assert_eq!(trace.junctions_reached.len(), SIDE * SIDE - 1);
+        assert_eq!(trace.edges_traversed.len(), edges.len());
+        // 29 blocks across and 29 down to the opposite corner
+        assert_eq!(trace.total_cost, 58.0);
+    }
+
+    #[test]
+    fn a_trace_costs_the_cheapest_way_within_its_hops() {
+        let [a, b, c] = [(); 3].map(|()| Uuid::now_v7());
+        let edges = [edge(a, b, 1.0), edge(b, c, 1.0), edge(a, c, 5.0)];
+
+        let two_hops = trace_edges(&edges, a, TraceDirection::Downstream, 2);
+        assert_eq!(two_hops.junctions_reached, [b, c]);
+        assert_eq!(two_hops.total_cost, 2.0);
+
+        let one_hop = trace_edges(&edges, a, TraceDirection::Downstream, 1);
+        assert_eq!(one_hop.junctions_reached, [b, c]);
+        assert_eq!(one_hop.total_cost, 5.0);
     }
 }

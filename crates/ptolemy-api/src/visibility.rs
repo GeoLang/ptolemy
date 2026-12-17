@@ -425,7 +425,6 @@ mod tests {
             ("DELETE", "/api/v1/datasets/{id}/tags/{tag}"),
             ("PUT", "/api/v1/datasets/{id}/metadata"),
             ("PUT", "/api/v1/datasets/{id}/schema"),
-            ("POST", "/api/v1/datasets/{id}/schema/migrations"),
             ("PUT", "/api/v1/reviews/{id}/approve"),
             ("POST", "/api/v1/reviews/{id}/comments"),
             ("PUT", "/api/v1/symbology/{id}"),
@@ -438,10 +437,6 @@ mod tests {
             ("POST", "/api/v1/branches/{id}/h3/index"),
             ("POST", "/api/v1/branches/{id}/similarity/embed"),
             ("POST", "/api/v1/datasets/{id}/trajectories"),
-            (
-                "POST",
-                "/api/v1/qgis/branches/{branch_id}/conflicts/resolve",
-            ),
         ] {
             assert!(gated(method, route), "{method} {route} should be gated");
         }

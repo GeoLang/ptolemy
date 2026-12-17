@@ -514,6 +514,7 @@ async fn features_at_time(
         time::OffsetDateTime::parse(&params.at, &time::format_description::well_known::Rfc3339)
             .map_err(|e| AppError::BadRequest(format!("invalid timestamp (use RFC 3339): {e}")))?;
 
+    store.ensure_branch_versioned(branch_id).await?;
     let limit = params.limit.clamp(1, MAX_FEATURE_PAGE);
     let features = store
         .features_at_time(branch_id, at, limit, params.offset)

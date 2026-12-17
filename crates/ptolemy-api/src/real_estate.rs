@@ -14,7 +14,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{AppState, auth::Actor, verticals::haversine_m};
+use crate::{AppState, auth::Actor};
 
 pub fn real_estate_routes() -> Router<AppState> {
     Router::new()
@@ -183,18 +183,13 @@ async fn comps_search(
 ) -> Result<Json<CompsResponse>, RealEstateError> {
     let limit = params.limit.clamp(1, 200);
 
-    // Create a buffer circle as GeoJSON for spatial query
-    // Approximate radius in degrees (rough, good enough for filtering)
-    let radius_deg = params.radius_m / 111_320.0;
-    let geojson = serde_json::json!({
-        "type": "Polygon",
-        "coordinates": [circle_coords(params.lng, params.lat, radius_deg, 32)]
-    });
-    let geojson_str = serde_json::to_string(&geojson)
-        .map_err(|e| RealEstateError::BadRequest(format!("geometry error: {e}")))?;
-
+    if !params.radius_m.is_finite() || params.radius_m < 0.0 {
+        return Err(RealEstateError::BadRequest(
+            "radius_m must be 0 or more".into(),
+        ));
+    }
     let features = store
-        .features_intersecting(params.branch_id, &geojson_str, limit * 5)
+        .features_within_distance(params.branch_id, params.lng, params.lat, params.radius_m)
         .await
         .map_err(RealEstateError::Store)?;
 
@@ -202,9 +197,9 @@ async fn comps_search(
     let cutoff_days = params.max_days as i64;
     let now = time::OffsetDateTime::now_utc();
 
-    let mut results: Vec<CompResult> = features
+    let results: Vec<CompResult> = features
         .into_iter()
-        .filter(|f| {
+        .filter(|(f, _)| {
             let props = &f.properties;
             // Filter by sqft range
             if let Some(sqft) = props.get("sqft").and_then(|v| v.as_f64()) {
@@ -230,7 +225,8 @@ async fn comps_search(
             }
             true
         })
-        .map(|f| {
+        .take(limit as usize)
+        .map(|(f, distance_m)| {
             let props = &f.properties;
             let sqft = props.get("sqft").and_then(|v| v.as_f64());
             let sale_price = props.get("sale_price").and_then(|v| v.as_f64());
@@ -238,10 +234,6 @@ async fn comps_search(
                 (Some(p), Some(s)) if s > 0.0 => Some(p / s),
                 _ => None,
             };
-            // Approximate distance using haversine
-            let feat_lng = props.get("lng").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let feat_lat = props.get("lat").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let distance_m = haversine_m(params.lat, params.lng, feat_lat, feat_lng);
 
             CompResult {
                 id: f.id,
@@ -261,9 +253,6 @@ async fn comps_search(
             }
         })
         .collect();
-
-    results.sort_by(|a, b| a.distance_m.partial_cmp(&b.distance_m).unwrap());
-    results.truncate(limit as usize);
 
     // Summary stats
     let prices: Vec<f64> = results.iter().filter_map(|r| r.sale_price).collect();
@@ -425,16 +414,4 @@ impl IntoResponse for RealEstateError {
         };
         (status, Json(serde_json::json!({"error": message}))).into_response()
     }
-}
-
-// ─── Helpers ────────────────────────────────────────────────────────
-
-/// Generate approximate circle coordinates (lon/lat) for spatial queries.
-fn circle_coords(cx: f64, cy: f64, radius_deg: f64, segments: usize) -> Vec<[f64; 2]> {
-    let mut coords = Vec::with_capacity(segments + 1);
-    for i in 0..=segments {
-        let angle = 2.0 * std::f64::consts::PI * (i as f64) / (segments as f64);
-        coords.push([cx + radius_deg * angle.cos(), cy + radius_deg * angle.sin()]);
-    }
-    coords
 }

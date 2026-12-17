@@ -8,13 +8,12 @@
 //! transaction interface so QGIS can natively sync changes via toolbar buttons.
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
 };
-use ptolemy_storage::WriteGrant;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
@@ -35,12 +34,6 @@ pub fn qgis_routes() -> Router<AppState> {
         // QGIS-friendly sync (simplified pull/push)
         .route("/qgis/branches/{branch_id}/sync", get(qgis_pull))
         .route("/qgis/branches/{branch_id}/sync", post(qgis_push))
-        // Conflict handling
-        .route("/qgis/branches/{branch_id}/conflicts", get(list_conflicts))
-        .route(
-            "/qgis/branches/{branch_id}/conflicts/resolve",
-            post(resolve_conflict),
-        )
 }
 
 // ─── Capabilities ───────────────────────────────────────────────────
@@ -56,7 +49,6 @@ struct Capabilities {
     supports_versioning: bool,
     supports_branching: bool,
     supports_offline_sync: bool,
-    supports_conflict_resolution: bool,
     sync_endpoint: &'static str,
     wfs_t_endpoint: &'static str,
 }
@@ -71,11 +63,8 @@ async fn capabilities() -> Json<Capabilities> {
             "DescribeFeatureType",
             "GetFeature",
             "Transaction",
-            "LockFeature",
             "Pull",
             "Push",
-            "ListConflicts",
-            "ResolveConflict",
         ],
         formats: vec![
             "application/geo+json",
@@ -88,7 +77,6 @@ async fn capabilities() -> Json<Capabilities> {
         supports_versioning: true,
         supports_branching: true,
         supports_offline_sync: true,
-        supports_conflict_resolution: true,
         sync_endpoint: "/api/v1/qgis/branches/{branch_id}/sync",
         wfs_t_endpoint: "/api/v1/qgis/branches/{branch_id}/transaction",
     })
@@ -298,14 +286,6 @@ enum WfsOperation {
     Delete {
         feature_id: Uuid,
     },
-    /// Lock a feature for editing
-    Lock {
-        feature_id: Uuid,
-    },
-    /// Release a lock
-    Unlock {
-        feature_id: Uuid,
-    },
 }
 
 #[derive(Serialize)]
@@ -384,9 +364,6 @@ async fn wfs_transaction(
                 });
                 deleted += 1;
             }
-            WfsOperation::Lock { .. } | WfsOperation::Unlock { .. } => {
-                // Lock/unlock handled separately via lock endpoints
-            }
         }
     }
 
@@ -428,23 +405,16 @@ async fn wfs_transaction(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QgisPullParams {
-    /// Client's last known changeset (for incremental sync)
+    /// Client's last known changeset. At the current head the pull is empty.
     #[serde(default)]
     since: Option<Uuid>,
-    /// Max features per page
-    #[serde(default = "default_page_size")]
-    limit: i64,
-}
-
-fn default_page_size() -> i64 {
-    5000
 }
 
 #[derive(Serialize)]
 struct QgisPullResponse {
     branch_id: Uuid,
     head: Option<Uuid>,
-    /// GeoJSON FeatureCollection for full sync or changes
+    /// GeoJSON FeatureCollection of every live feature, so one that is absent was deleted
     geojson: serde_json::Value,
     /// If true, client is fully up to date
     up_to_date: bool,
@@ -458,7 +428,7 @@ async fn qgis_pull(
     let branch = store.get_branch(branch_id).await?;
 
     // Check if already up to date
-    if params.since == branch.head {
+    if params.since.is_some() && params.since == branch.head {
         return Ok(Json(QgisPullResponse {
             branch_id,
             head: branch.head,
@@ -467,37 +437,14 @@ async fn qgis_pull(
         }));
     }
 
-    // Fetch features as GeoJSON
-    let limit = params.limit.clamp(1, 50000);
-    // resolve versions from the branch head's changeset ancestor chain, so forks
-    // see inherited features; a feature whose latest version is a delete drops out
-    let rows = sqlx::query(
-        "WITH RECURSIVE chain AS (
-            SELECT c.id, c.parent_id
-            FROM changesets c
-            JOIN branches b ON b.head = c.id
-            WHERE b.id = $1
-          UNION ALL
-            SELECT c.id, c.parent_id
-            FROM changesets c
-            JOIN chain ch ON ch.parent_id = c.id
-        ),
-        latest AS (
-            SELECT DISTINCT ON (fv.feature_id)
-                fv.id, fv.feature_id, fv.operation, fv.geometry, fv.properties, fv.created_at
-            FROM feature_versions fv
-            JOIN chain ch ON fv.changeset_id = ch.id
-            ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
-        )
-        SELECT feature_id, ST_AsGeoJSON(geometry)::jsonb as geojson, properties
-        FROM latest
-        WHERE operation != 'delete'
-        ORDER BY created_at DESC, id DESC
-        LIMIT $2",
-    )
+    let (external, source) = store.features_source(branch_id).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, ST_AsGeoJSON(geometry)::jsonb as geojson, properties
+         FROM {source} f
+         ORDER BY id"
+    )))
     .bind(branch_id)
-    .bind(limit)
-    .fetch_all(store.read_pool())
+    .fetch_all(store.source_pool(external.as_ref()).await?)
     .await?;
 
     let features: Vec<serde_json::Value> = rows
@@ -505,8 +452,8 @@ async fn qgis_pull(
         .map(|r| {
             serde_json::json!({
                 "type": "Feature",
-                "id": r.get::<Uuid, _>("feature_id").to_string(),
-                "geometry": r.get::<serde_json::Value, _>("geojson"),
+                "id": r.get::<Uuid, _>("id").to_string(),
+                "geometry": r.get::<Option<serde_json::Value>, _>("geojson"),
                 "properties": r.get::<serde_json::Value, _>("properties"),
             })
         })
@@ -649,123 +596,6 @@ async fn qgis_push(
             head: changeset.id,
         }),
     ))
-}
-
-// ─── Conflict Listing & Resolution ─────────────────────────────────
-
-async fn list_conflicts(
-    State(store): State<AppState>,
-    Path(branch_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, QgisError> {
-    // List unresolved conflicts for this branch
-    let rows = sqlx::query(
-        "SELECT id, feature_id, ours_geojson, theirs_geojson, ours_properties, theirs_properties,
-                created_at, resolved
-         FROM merge_conflicts
-         WHERE branch_id = $1 AND resolved = false
-         ORDER BY created_at DESC",
-    )
-    .bind(branch_id)
-    .fetch_all(store.read_pool())
-    .await;
-
-    match rows {
-        Ok(rows) => {
-            let conflicts: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "id": r.get::<Uuid, _>("id"),
-                        "feature_id": r.get::<Uuid, _>("feature_id"),
-                        "ours": {
-                            "geometry": r.get::<serde_json::Value, _>("ours_geojson"),
-                            "properties": r.get::<serde_json::Value, _>("ours_properties"),
-                        },
-                        "theirs": {
-                            "geometry": r.get::<serde_json::Value, _>("theirs_geojson"),
-                            "properties": r.get::<serde_json::Value, _>("theirs_properties"),
-                        },
-                        "created_at": r.get::<time::OffsetDateTime, _>("created_at").to_string(),
-                    })
-                })
-                .collect();
-            Ok(Json(serde_json::json!({"conflicts": conflicts})))
-        }
-        Err(_) => {
-            // Table might not exist yet
-            Ok(Json(serde_json::json!({"conflicts": []})))
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResolveConflictRequest {
-    conflict_id: Uuid,
-    /// Which version to keep: "ours", "theirs", or "custom"
-    resolution: String,
-    /// If resolution is "custom", provide the merged geometry & properties
-    #[serde(default)]
-    custom_geometry_wkb_hex: Option<String>,
-    #[serde(default)]
-    custom_properties: Option<serde_json::Value>,
-}
-
-async fn resolve_conflict(
-    State(store): State<AppState>,
-    Extension(grant): Extension<WriteGrant>,
-    actor: Actor,
-    Json(req): Json<ResolveConflictRequest>,
-) -> Result<Json<serde_json::Value>, QgisError> {
-    let branch_id = grant.id();
-    // marking a conflict resolved is a write in its own right, and it runs
-    // before the commit below that would otherwise be the only guard
-    store
-        .ensure_branch_writable(branch_id, &actor.writer())
-        .await?;
-    let result = store
-        .resolve_merge_conflict(&grant, req.conflict_id, &req.resolution)
-        .await;
-
-    match result {
-        Ok(Some(feature_id)) => {
-            // If custom resolution, apply the edit
-            if req.resolution == "custom"
-                && let Some(hex) = &req.custom_geometry_wkb_hex
-            {
-                let wkb =
-                    hex::decode(hex).map_err(|e| QgisError::Bad(format!("invalid hex: {e}")))?;
-                let ops = vec![ptolemy_core::diff::DiffOp::Update {
-                    feature_id,
-                    geometry_wkb: Some(wkb),
-                    properties: req.custom_properties,
-                    native: None,
-                    valid_from: None,
-                    valid_to: None,
-                }];
-                store
-                    .commit(
-                        branch_id,
-                        "resolve conflict (custom)",
-                        actor.or_body("system"),
-                        &ops,
-                        &actor.writer(),
-                    )
-                    .await?;
-            }
-
-            Ok(Json(serde_json::json!({
-                "resolved": true,
-                "feature_id": feature_id,
-                "resolution": req.resolution,
-            })))
-        }
-        Ok(None) => Err(QgisError::NotFound),
-        Err(_) => Ok(Json(serde_json::json!({
-            "resolved": false,
-            "error": "merge_conflicts table not available"
-        }))),
-    }
 }
 
 // ─── Error Handling ─────────────────────────────────────────────────

@@ -241,10 +241,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"clip_geometry":{"type":"Polygon","coordinates":[[[0,0],[3,0],[3,3],[0,3],[0,0]]]}}"#,
     ),
     (
-        "POST /api/v1/branches/{id}/geoprocessing/contour",
-        r#"{"value_property":"sweep","interval":1.0}"#,
-    ),
-    (
         "POST /api/v1/branches/{id}/geoprocessing/densify",
         r#"{"max_segment_length":1.0}"#,
     ),
@@ -384,10 +380,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"fields":[{"name":"sweep","field_type":"string","required":false}]}"#,
     ),
     (
-        "POST /api/v1/datasets/{id}/schema/migrations",
-        r#"{"description":"sweep","migration_type":"sweep","applied_by":"sweep"}"#,
-    ),
-    (
         "POST /api/v1/datasets/{id}/subtypes",
         r#"{"subtype_field":"sweep","name":"sweep","code":1}"#,
     ),
@@ -485,10 +477,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"role":"editor"}"#,
     ),
     (
-        "POST /api/v1/qgis/branches/{branch_id}/conflicts/resolve",
-        r#"{"conflict_id":"{{features}}","resolution":"sweep"}"#,
-    ),
-    (
         "POST /api/v1/qgis/branches/{branch_id}/sync",
         r#"{"geojson":{},"author":"sweep"}"#,
     ),
@@ -503,11 +491,6 @@ const BODY: &[(&str, &str)] = &[
     (
         "POST /api/v1/relationship-classes/{id}/records",
         r#"{"origin_feature_id":"{{features}}","destination_feature_id":"{{features}}"}"#,
-    ),
-    ("POST /api/v1/replication/peers", r#"{"name":"sweep"}"#),
-    (
-        "POST /api/v1/replication/peers/{id}/sync",
-        r#"{"changeset_id":"{{features}}"}"#,
     ),
     (
         "POST /api/v1/reviews",

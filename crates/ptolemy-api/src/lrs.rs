@@ -173,8 +173,12 @@ async fn locate_point(
     Path(route_id): Path<Uuid>,
     Query(q): Query<LocateQuery>,
 ) -> Result<Json<serde_json::Value>, LrsError> {
+    // ST_InterpolatePoint picks the closest point as if both axes had the same unit
     let row = sqlx::query(
-        "SELECT ST_LineLocatePoint(geometry, ST_SetSRID(ST_MakePoint($2, $3), 4326)) as fraction,
+        "SELECT ST_InterpolatePoint(
+                    ST_Affine(geometry, cos(radians($3)), 0, 0, 1, 0, 0),
+                    ST_SetSRID(ST_MakePoint($2 * cos(radians($3)), $3), 4326)
+                ) as measure,
                 total_length
          FROM routes WHERE id = $1",
     )
@@ -185,12 +189,11 @@ async fn locate_point(
     .await?
     .ok_or(LrsError::NotFound)?;
 
-    let fraction: f64 = row.get("fraction");
-    let length: Option<f64> = row.get("total_length");
-    let measure = fraction * length.unwrap_or(1.0);
+    let measure: f64 = row.get("measure");
+    let total_length: f64 = row.get("total_length");
 
     Ok(Json(serde_json::json!({
-        "fraction": fraction,
+        "fraction": measure / total_length,
         "measure": measure,
     })))
 }
@@ -210,10 +213,7 @@ async fn get_subline(
 ) -> Result<Json<serde_json::Value>, LrsError> {
     let row = sqlx::query(
         "SELECT ST_AsGeoJSON(
-            ST_LineSubstring(geometry,
-                LEAST($2 / NULLIF(total_length, 0), 1.0),
-                LEAST($3 / NULLIF(total_length, 0), 1.0)
-            )
+            ST_GeometryN(ST_LocateBetween(geometry, $2, $3), 1)
          )::jsonb as geojson
          FROM routes WHERE id = $1",
     )
@@ -224,7 +224,10 @@ async fn get_subline(
     .await?
     .ok_or(LrsError::NotFound)?;
 
-    Ok(Json(row.get("geojson")))
+    let subline: Option<serde_json::Value> = row.get("geojson");
+    subline.map(Json).ok_or_else(|| {
+        LrsError::Bad("no part of the route is between from_measure and to_measure".into())
+    })
 }
 
 // ─── Error ──────────────────────────────────────────────────────────

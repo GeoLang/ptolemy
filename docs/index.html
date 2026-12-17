@@ -229,7 +229,7 @@
 <h3>Access</h3>
 <ul>
 <li>Dataset visibility: a private dataset answers 404 and is left out of listings for a caller with no grant</li>
-<li>Webhooks, audit, metrics, replication and PostGIS Topology need an admin token</li>
+<li>Webhooks, audit, metrics and PostGIS Topology need an admin token</li>
 <li>No multi-tenancy. One instance is one tenant</li>
 <li>No rate limiting. Put a proxy in front</li>
 </ul>
@@ -248,7 +248,7 @@
 <h3>Geometric Networks</h3>
 <ul>
 <li>Graph topology: junctions + edges</li>
-<li>Upstream/downstream/bidirectional trace, walked by a recursive CTE</li>
+<li>Upstream/downstream/bidirectional trace</li>
 <li>Shortest path, A*, isochrone, TSP and connectivity call pgRouting</li>
 <li>Those five answer 501 where pgRouting is not installed, which no image here installs</li>
 </ul>

@@ -27,6 +27,22 @@ pub fn geojson_to_wkb(geom: &Value) -> Result<Vec<u8>, DataStoreError> {
         .map_err(|e| DataStoreError::Internal(format!("geojson to wkb: {e}")))
 }
 
+pub fn ensure_geojson_is_wgs84(collection: &Value) -> Result<(), DataStoreError> {
+    let crs = match collection.get("crs") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(crs) => crs,
+    };
+    let code = crs["properties"]["name"]
+        .as_str()
+        .and_then(|name| name.rsplit([':', '/', '#']).next());
+    match code {
+        Some("4326" | "CRS84") => Ok(()),
+        _ => Err(DataStoreError::Unsupported(format!(
+            "GeoJSON crs {crs}, coordinates must be in EPSG:4326 or CRS84"
+        ))),
+    }
+}
+
 /// Compute the [minx, miny, maxx, maxy] envelope of a WKB geometry.
 pub fn wkb_bbox(wkb: &[u8]) -> Result<[f64; 4], DataStoreError> {
     use geozero::GeozeroGeometry;

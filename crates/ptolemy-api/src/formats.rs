@@ -337,6 +337,8 @@ async fn import_geojson(
         .ok_or_else(|| {
             FormatError::Bad("expected GeoJSON FeatureCollection with 'features' array".into())
         })?;
+    ptolemy_core::geoconvert::ensure_geojson_is_wgs84(&body)
+        .map_err(|e| FormatError::Bad(e.to_string()))?;
 
     let message = body
         .get("message")

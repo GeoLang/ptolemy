@@ -167,6 +167,9 @@ fn valid_at_predicate(placeholder: &str) -> String {
 pub const EXTERNAL_READ_ONLY: &str =
     "dataset is external (read-only): it is a view over a PostGIS relation ptolemy does not own";
 
+const EXTERNAL_HAS_NO_VERSIONS: &str =
+    "dataset is external: ptolemy stores no versions or embeddings of its features";
+
 /// Database external datasets are registered and read on. Unset or empty
 /// refuses both. Point it at a read-only role so the guarantee holds at the
 /// database, not only in this process.
@@ -525,21 +528,11 @@ impl PgStore {
             .map(Option::flatten)
     }
 
-    /// Same, resolved through the dataset's `main` branch.
-    pub async fn external_for_dataset(
-        &self,
-        dataset_id: Uuid,
-    ) -> Result<Option<ExternalSource>, StoreError> {
-        let row = sqlx::query(
-            "SELECT id, srid, external_table, external_id_column, external_geometry_column
-             FROM datasets WHERE id = $1",
-        )
-        .bind(dataset_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(external_source_from_row)
-            .transpose()
-            .map(Option::flatten)
+    pub async fn ensure_branch_versioned(&self, branch_id: Uuid) -> Result<(), StoreError> {
+        if self.external_for_branch(branch_id).await?.is_some() {
+            return Err(StoreError::Conflict(EXTERNAL_HAS_NO_VERSIONS.into()));
+        }
+        Ok(())
     }
 
     /// Reject any mutation aimed at a dataset that does not exist or is external,
@@ -866,8 +859,7 @@ impl PgStore {
     ///
     /// An id kind missing from this query is an unguarded read of private
     /// content, so a new dataset-owned table belongs here at the same time as its
-    /// route. Ids that deliberately resolve to nothing: replication peers,
-    /// which are not dataset content.
+    /// route.
     ///
     /// Shape matters here, because this runs on every request that names a uuid.
     /// Each branch resolves an id to its owning dataset by primary key, and the
@@ -1120,6 +1112,14 @@ impl PgStore {
             .collect())
     }
 
+    pub async fn main_branch(&self, dataset_id: Uuid) -> Result<Uuid, StoreError> {
+        sqlx::query_scalar("SELECT id FROM branches WHERE dataset_id = $1 AND name = 'main'")
+            .bind(dataset_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("no main branch".into()))
+    }
+
     // ─── Changeset / Commit ─────────────────────────────────────────
 
     /// Create a new changeset and advance the branch head.
@@ -1233,19 +1233,38 @@ impl PgStore {
             )));
         }
 
+        // private_datasets_for_ids looks a feature id up across every dataset
+        let claimed_ids: Vec<Uuid> = operations
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Update { .. }))
+            .map(op_feature_id)
+            .collect();
+        let taken_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT feature_id FROM feature_versions
+             WHERE feature_id = ANY($1) AND dataset_id <> $2
+             LIMIT 1",
+        )
+        .bind(&claimed_ids)
+        .bind(dataset_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(taken_id) = taken_id {
+            return Err(StoreError::Conflict(format!(
+                "feature id {taken_id} is already used in another dataset"
+            )));
+        }
+
         // Create changeset.
         //
         // The time comes from the database rather than from this process, and is
-        // read back so the answer says what was stored. Every other timestamp a
-        // commit writes already came from there: feature_versions.created_at and
-        // change_feed.created_at are column defaults, and so is an attachment's.
-        // The ArcGIS facade's change tracking compares a changeset against those
-        // attachment timestamps, so two clocks there put its window boundary out
-        // by whatever they disagreed by.
+        // read back so the answer says what was stored. An attachment's time comes
+        // from there too, and the ArcGIS facade's change tracking compares the two.
+        //
+        // postgres now() is the time of BEGIN, which can be before the parent was committed
         let changeset_id = Uuid::now_v7();
         let now: OffsetDateTime = sqlx::query(
             "INSERT INTO changesets (id, branch_id, parent_id, merge_parent_id, message, author, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, now())
+             VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
              RETURNING created_at",
         )
         .bind(changeset_id)
@@ -1270,8 +1289,8 @@ impl PgStore {
                     valid_to,
                 } => {
                     sqlx::query(
-                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, valid_from, valid_to, native_geometry, native_crs_wkt)
-                         VALUES ($1, $2, $3, 'insert', ST_GeomFromWKB($4, 4326), $5, $6, $7, ST_GeomFromWKB($8, $9), $10)",
+                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, valid_from, valid_to, native_geometry, native_crs_wkt, created_at)
+                         VALUES ($1, $2, $3, 'insert', ST_GeomFromWKB($4, 4326), $5, $6, $7, ST_GeomFromWKB($8, $9), $10, $11)",
                     )
                     .bind(feature_id)
                     .bind(dataset_id)
@@ -1283,6 +1302,7 @@ impl PgStore {
                     .bind(native.as_ref().map(|n| n.wkb()))
                     .bind(native.as_ref().map(|n| n.srid().unwrap_or(0)))
                     .bind(native.as_ref().and_then(|n| n.crs_wkt()))
+                    .bind(now)
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -1327,8 +1347,8 @@ impl PgStore {
                     // native is not inherited the way the fields above are: an
                     // omitted one means the new version has no original
                     sqlx::query(
-                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, valid_from, valid_to, native_geometry, native_crs_wkt)
-                         VALUES ($1, $2, $3, 'update', ST_GeomFromWKB($4, 4326), $5, $6, $7, ST_GeomFromWKB($8, $9), $10)",
+                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, valid_from, valid_to, native_geometry, native_crs_wkt, created_at)
+                         VALUES ($1, $2, $3, 'update', ST_GeomFromWKB($4, 4326), $5, $6, $7, ST_GeomFromWKB($8, $9), $10, $11)",
                     )
                     .bind(feature_id)
                     .bind(dataset_id)
@@ -1340,18 +1360,20 @@ impl PgStore {
                     .bind(native.as_ref().map(|n| n.wkb()))
                     .bind(native.as_ref().map(|n| n.srid().unwrap_or(0)))
                     .bind(native.as_ref().and_then(|n| n.crs_wkt()))
+                    .bind(now)
                     .execute(&mut *tx)
                     .await?;
                 }
                 DiffOp::Delete { feature_id } => {
                     // no valid time on a delete: there is no version to be true
                     sqlx::query(
-                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties)
-                         VALUES ($1, $2, $3, 'delete', NULL, '{}')",
+                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, created_at)
+                         VALUES ($1, $2, $3, 'delete', NULL, '{}', $4)",
                     )
                     .bind(feature_id)
                     .bind(dataset_id)
                     .bind(changeset_id)
+                    .bind(now)
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -2075,6 +2097,44 @@ impl PgStore {
             .collect())
     }
 
+    pub async fn list_features_by_properties(
+        &self,
+        branch_id: Uuid,
+        PropertyFilter { contains, has_key }: PropertyFilter,
+        limit: i64,
+    ) -> Result<Vec<Feature>, StoreError> {
+        let (external, prelude, source) = self.latest_source(branch_id).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{prelude}
+            SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
+                   properties, valid_from, valid_to
+            FROM {source}
+            WHERE operation != 'delete'
+              AND ($2::jsonb IS NULL OR properties @> $2::jsonb)
+              AND ($3::text IS NULL OR properties ? $3::text)
+            ORDER BY feature_id
+            LIMIT $4"
+        )))
+        .bind(branch_id)
+        .bind(contains)
+        .bind(has_key)
+        .bind(limit)
+        .fetch_all(self.source_pool(external.as_ref()).await?)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| Feature {
+                id: row.get("feature_id"),
+                dataset_id: row.get("dataset_id"),
+                geometry_wkb: row.get("geometry_wkb"),
+                properties: row.get("properties"),
+                valid_from: row.get("valid_from"),
+                valid_to: row.get("valid_to"),
+            })
+            .collect())
+    }
+
     // ─── Spatial Queries ────────────────────────────────────────────
 
     /// Get features within a bounding box.
@@ -2159,6 +2219,48 @@ impl PgStore {
                 properties: row.get("properties"),
                 valid_from: row.get("valid_from"),
                 valid_to: row.get("valid_to"),
+            })
+            .collect())
+    }
+
+    pub async fn features_within_distance(
+        &self,
+        branch_id: Uuid,
+        lng: f64,
+        lat: f64,
+        radius_meters: f64,
+    ) -> Result<Vec<(Feature, f64)>, StoreError> {
+        let (external, prelude, source) = self.latest_source(branch_id).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{prelude}
+            SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
+                   properties, valid_from, valid_to,
+                   ST_Distance(geometry::geography, center) as distance_meters
+            FROM {source},
+                 (SELECT ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography as center) circle
+            WHERE operation != 'delete'
+              AND ST_DWithin(geometry::geography, center, $4)
+            ORDER BY distance_meters, feature_id"
+        )))
+        .bind(branch_id)
+        .bind(lng)
+        .bind(lat)
+        .bind(radius_meters)
+        .fetch_all(self.source_pool(external.as_ref()).await?)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let feature = Feature {
+                    id: row.get("feature_id"),
+                    dataset_id: row.get("dataset_id"),
+                    geometry_wkb: row.get("geometry_wkb"),
+                    properties: row.get("properties"),
+                    valid_from: row.get("valid_from"),
+                    valid_to: row.get("valid_to"),
+                };
+                (feature, row.get("distance_meters"))
             })
             .collect())
     }
@@ -2495,29 +2597,19 @@ impl PgStore {
         let total = self.count_features_at_head(branch_id).await?;
 
         // Check for null/invalid geometries
-        let stats_row = sqlx::query(
-            "WITH RECURSIVE chain AS (
-                SELECT c.id, c.parent_id FROM changesets c
-                JOIN branches b ON b.head = c.id WHERE b.id = $1
-              UNION ALL
-                SELECT c.id, c.parent_id FROM changesets c
-                JOIN chain ch ON ch.parent_id = c.id
-            ),
-            latest AS (
-                SELECT DISTINCT ON (fv.feature_id)
-                    fv.feature_id, fv.operation, fv.geometry, fv.properties
-                FROM feature_versions fv
-                JOIN chain ch ON fv.changeset_id = ch.id
-                ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
-            )
+        let (external, prelude, source) = self
+            .latest_source_of(branch_id, "fv.feature_id, fv.operation, fv.geometry")
+            .await?;
+        let stats_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{prelude}
             SELECT
                 COUNT(*) FILTER (WHERE operation != 'delete' AND geometry IS NULL) as null_geom,
                 COUNT(*) FILTER (WHERE operation != 'delete' AND geometry IS NOT NULL AND NOT ST_IsValid(geometry)) as invalid_geom,
                 COUNT(*) FILTER (WHERE operation != 'delete') as total
-            FROM latest",
-        )
+            FROM {source}"
+        )))
         .bind(branch_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.source_pool(external.as_ref()).await?)
         .await?;
 
         let null_geometry_count: i64 = stats_row.get("null_geom");
@@ -2545,6 +2637,7 @@ impl PgStore {
         author: &str,
         writer: &Writer,
     ) -> Result<Option<(Changeset, usize)>, StoreError> {
+        self.ensure_branch_versioned(branch_id).await?;
         let head = self.get_branch(branch_id).await?.head;
         // Find features with invalid geometries
         let rows = sqlx::query(
@@ -2714,12 +2807,8 @@ impl PgStore {
     ) -> Result<Vec<Feature>, StoreError> {
         let rows = sqlx::query(
             "WITH RECURSIVE chain AS (
-                -- Find the changeset that was head at the given time. The
-                -- parentheses are required: postgres rejects ORDER BY / LIMIT in
-                -- a bare non-recursive term.
-                (SELECT c.id, c.parent_id FROM changesets c
-                 WHERE c.branch_id = $1 AND c.created_at <= $2
-                 ORDER BY c.created_at DESC LIMIT 1)
+                SELECT c.id, c.parent_id FROM changesets c
+                JOIN branches b ON b.head = c.id WHERE b.id = $1
               UNION ALL
                 SELECT c.id, c.parent_id FROM changesets c
                 JOIN chain ch ON ch.parent_id = c.id
@@ -2975,182 +3064,6 @@ impl PgStore {
             "UPDATE attachments SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    // ─── Schema Evolution ───────────────────────────────────────────────
-
-    pub async fn apply_schema_migration(
-        &self,
-        migration: &SchemaMigration,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO dataset_schema_migrations (id, dataset_id, version, description, migration_type, field_name, old_definition, new_definition, applied_by, rollback_sql)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(migration.id)
-        .bind(migration.dataset_id)
-        .bind(migration.version)
-        .bind(&migration.description)
-        .bind(&migration.migration_type)
-        .bind(&migration.field_name)
-        .bind(&migration.old_definition)
-        .bind(&migration.new_definition)
-        .bind(&migration.applied_by)
-        .bind(&migration.rollback_sql)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn list_schema_migrations(
-        &self,
-        dataset_id: Uuid,
-    ) -> Result<Vec<SchemaMigration>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT id, dataset_id, version, description, migration_type, field_name, old_definition, new_definition, applied_by, applied_at, rollback_sql
-             FROM dataset_schema_migrations
-             WHERE dataset_id = $1
-             ORDER BY version ASC",
-        )
-        .bind(dataset_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| SchemaMigration {
-                id: row.get("id"),
-                dataset_id: row.get("dataset_id"),
-                version: row.get("version"),
-                description: row.get("description"),
-                migration_type: row.get("migration_type"),
-                field_name: row.get("field_name"),
-                old_definition: row.get("old_definition"),
-                new_definition: row.get("new_definition"),
-                applied_by: row.get("applied_by"),
-                applied_at: row.get("applied_at"),
-                rollback_sql: row.get("rollback_sql"),
-            })
-            .collect())
-    }
-
-    pub async fn get_schema_version(&self, dataset_id: Uuid) -> Result<i32, StoreError> {
-        let row = sqlx::query(
-            "SELECT COALESCE(MAX(version), 0) as version FROM dataset_schema_migrations WHERE dataset_id = $1",
-        )
-        .bind(dataset_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.get("version"))
-    }
-
-    // ─── Replication / Change Feed ──────────────────────────────────────
-
-    pub async fn append_change_feed(
-        &self,
-        changeset_id: Uuid,
-        branch_id: Uuid,
-        operation_type: &str,
-        payload: &serde_json::Value,
-    ) -> Result<i64, StoreError> {
-        let row = sqlx::query(
-            "INSERT INTO change_feed (changeset_id, branch_id, operation_type, payload)
-             VALUES ($1, $2, $3, $4)
-             RETURNING sequence_id",
-        )
-        .bind(changeset_id)
-        .bind(branch_id)
-        .bind(operation_type)
-        .bind(payload)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.get("sequence_id"))
-    }
-
-    pub async fn get_change_feed(
-        &self,
-        branch_id: Uuid,
-        since_sequence: i64,
-        limit: i64,
-    ) -> Result<Vec<ChangeFeedEntry>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT sequence_id, changeset_id, branch_id, operation_type, payload, created_at
-             FROM change_feed
-             WHERE branch_id = $1 AND sequence_id > $2
-             ORDER BY sequence_id ASC
-             LIMIT $3",
-        )
-        .bind(branch_id)
-        .bind(since_sequence)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| ChangeFeedEntry {
-                sequence_id: row.get("sequence_id"),
-                changeset_id: row.get("changeset_id"),
-                branch_id: row.get("branch_id"),
-                operation_type: row.get("operation_type"),
-                payload: row.get("payload"),
-                created_at: row.get("created_at"),
-            })
-            .collect())
-    }
-
-    pub async fn register_peer(&self, peer: &ReplicationPeer) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO replication_peers (id, name, endpoint_url, direction, status)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (name) DO UPDATE SET endpoint_url = $3, direction = $4, status = $5",
-        )
-        .bind(peer.id)
-        .bind(&peer.name)
-        .bind(&peer.endpoint_url)
-        .bind(&peer.direction)
-        .bind(&peer.status)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn list_peers(&self) -> Result<Vec<ReplicationPeer>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT id, name, endpoint_url, last_sync_changeset, last_sync_at, direction, status, created_at
-             FROM replication_peers ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| ReplicationPeer {
-                id: row.get("id"),
-                name: row.get("name"),
-                endpoint_url: row.get("endpoint_url"),
-                last_sync_changeset: row.get("last_sync_changeset"),
-                last_sync_at: row.get("last_sync_at"),
-                direction: row.get("direction"),
-                status: row.get("status"),
-                created_at: row.get("created_at"),
-            })
-            .collect())
-    }
-
-    pub async fn update_peer_sync(
-        &self,
-        peer_id: Uuid,
-        changeset_id: Uuid,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "UPDATE replication_peers SET last_sync_changeset = $2, last_sync_at = now() WHERE id = $1",
-        )
-        .bind(peer_id)
-        .bind(changeset_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3543,6 +3456,12 @@ pub enum ExpectedHead {
     At(Option<Uuid>),
 }
 
+#[derive(Debug)]
+pub struct PropertyFilter {
+    pub contains: Option<serde_json::Value>,
+    pub has_key: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CommitParents {
     pub expected_head: ExpectedHead,
@@ -3713,51 +3632,6 @@ pub struct AttachmentMeta {
     pub size_bytes: i64,
     pub metadata: serde_json::Value,
     pub created_by: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
-
-// ─── Schema Evolution types ─────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-pub struct SchemaMigration {
-    pub id: Uuid,
-    pub dataset_id: Uuid,
-    pub version: i32,
-    pub description: String,
-    pub migration_type: String,
-    pub field_name: Option<String>,
-    pub old_definition: Option<serde_json::Value>,
-    pub new_definition: Option<serde_json::Value>,
-    pub applied_by: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub applied_at: OffsetDateTime,
-    pub rollback_sql: Option<String>,
-}
-
-// ─── Replication types ──────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-pub struct ChangeFeedEntry {
-    pub sequence_id: i64,
-    pub changeset_id: Uuid,
-    pub branch_id: Uuid,
-    pub operation_type: String,
-    pub payload: serde_json::Value,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-pub struct ReplicationPeer {
-    pub id: Uuid,
-    pub name: String,
-    pub endpoint_url: Option<String>,
-    pub last_sync_changeset: Option<Uuid>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
-    pub last_sync_at: Option<OffsetDateTime>,
-    pub direction: String,
-    pub status: String,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }

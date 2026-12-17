@@ -11,6 +11,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use ptolemy_storage::{PropertyFilter, StoreError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -62,28 +63,30 @@ struct SensorInfo {
     properties: serde_json::Value,
 }
 
+fn properties_matching(wanted: &[(&str, Option<&str>)]) -> PropertyFilter {
+    let given: serde_json::Map<String, serde_json::Value> = wanted
+        .iter()
+        .filter_map(|(key, value)| value.map(|value| (key.to_string(), value.into())))
+        .collect();
+    PropertyFilter {
+        contains: (!given.is_empty()).then_some(serde_json::Value::Object(given)),
+        has_key: None,
+    }
+}
+
 async fn list_sensors(
     State(store): State<AppState>,
     Query(params): Query<SensorListParams>,
 ) -> Result<Json<Vec<SensorInfo>>, VerticalError> {
     let limit = params.limit.clamp(1, 500);
+    let filter = properties_matching(&[("sensor_type", params.sensor_type.as_deref())]);
     let features = store
-        .list_features_paginated(params.branch_id, None, limit, None)
+        .list_features_by_properties(params.branch_id, filter, limit)
         .await
         .map_err(VerticalError::Store)?;
 
     let sensors: Vec<SensorInfo> = features
         .into_iter()
-        .filter(|f| {
-            if let Some(ref t) = params.sensor_type {
-                f.properties
-                    .get("sensor_type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s == t.as_str())
-            } else {
-                true
-            }
-        })
         .map(|f| {
             let p = &f.properties;
             SensorInfo {
@@ -126,19 +129,14 @@ async fn sensor_readings(
     Query(params): Query<SensorReadingsParams>,
 ) -> Result<Json<Vec<SensorReading>>, VerticalError> {
     let limit = params.limit.clamp(1, 1000);
+    let filter = properties_matching(&[("sensor_id", Some(&params.sensor_id.to_string()))]);
     let features = store
-        .list_features_paginated(params.branch_id, None, limit, None)
+        .list_features_by_properties(params.branch_id, filter, limit)
         .await
         .map_err(VerticalError::Store)?;
 
     let readings: Vec<SensorReading> = features
         .into_iter()
-        .filter(|f| {
-            f.properties
-                .get("sensor_id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s == params.sensor_id.to_string())
-        })
         .map(|f| {
             let p = &f.properties;
             SensorReading {
@@ -186,6 +184,20 @@ struct ElevationStats {
     net_volume_m3: f64,
 }
 
+async fn named_feature(
+    store: &AppState,
+    branch_id: Uuid,
+    feature_id: Uuid,
+) -> Result<ptolemy_core::Feature, VerticalError> {
+    store
+        .feature_on_branch(branch_id, feature_id)
+        .await
+        .map_err(|error| match error {
+            StoreError::NotFound(_) => VerticalError::BadRequest(error.to_string()),
+            _ => VerticalError::Store(error),
+        })
+}
+
 async fn survey_compare(
     State(store): State<AppState>,
     actor: Actor,
@@ -195,56 +207,55 @@ async fn survey_compare(
     crate::visibility::ensure_readable(&store, &actor, &[req.branch_id])
         .await
         .map_err(VerticalError::Store)?;
-    // Fetch both surveys
-    let features = store
-        .list_features_paginated(req.branch_id, None, 10000, None)
-        .await
-        .map_err(VerticalError::Store)?;
-
-    let survey_a = features.iter().find(|f| f.id == req.survey_a);
-    let survey_b = features.iter().find(|f| f.id == req.survey_b);
-
-    let (count_a, count_b) = (
-        survey_a
-            .and_then(|f| f.properties.get("point_count"))
+    let survey_a = named_feature(&store, req.branch_id, req.survey_a).await?;
+    let survey_b = named_feature(&store, req.branch_id, req.survey_b).await?;
+    let point_count = |survey: &ptolemy_core::Feature| {
+        survey
+            .properties
+            .get("point_count")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
-        survey_b
-            .and_then(|f| f.properties.get("point_count"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
-    );
-
-    // If both surveys have elevation data, compute diff stats
-    let stats = match (survey_a, survey_b) {
-        (Some(a), Some(b)) => {
-            let mean_a = a
-                .properties
-                .get("mean_elevation")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let mean_b = b
-                .properties
-                .get("mean_elevation")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let diff = mean_b - mean_a;
-            Some(ElevationStats {
-                mean_diff: diff,
-                max_cut: diff.min(0.0).abs(),
-                max_fill: diff.max(0.0),
-                net_volume_m3: diff * (count_b as f64), // simplified estimate
+            .unwrap_or(0) as usize
+    };
+    let mean_elevation = |survey: &ptolemy_core::Feature| {
+        survey
+            .properties
+            .get("mean_elevation")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| {
+                VerticalError::BadRequest(format!("survey {} has no mean_elevation", survey.id))
             })
-        }
-        _ => None,
+    };
+
+    let diff = mean_elevation(&survey_b)? - mean_elevation(&survey_a)?;
+    let shared_area_m2: f64 = sqlx::query_scalar(
+        "SELECT ST_Area(ST_Intersection(
+             ST_MakeValid(ST_GeomFromWKB($1, 4326)),
+             ST_MakeValid(ST_GeomFromWKB($2, 4326))
+         )::geography)",
+    )
+    .bind(&survey_a.geometry_wkb)
+    .bind(&survey_b.geometry_wkb)
+    .fetch_one(store.read_pool())
+    .await
+    .map_err(|e| VerticalError::Store(e.into()))?;
+    if shared_area_m2 == 0.0 {
+        return Err(VerticalError::BadRequest(
+            "the surveys have no polygon area in common, so there is no volume between them".into(),
+        ));
+    }
+    let stats = ElevationStats {
+        mean_diff: diff,
+        max_cut: diff.min(0.0).abs(),
+        max_fill: diff.max(0.0),
+        net_volume_m3: diff * shared_area_m2,
     };
 
     Ok(Json(SurveyCompareResponse {
         survey_a: req.survey_a,
         survey_b: req.survey_b,
-        point_count_a: count_a,
-        point_count_b: count_b,
-        elevation_diff_stats: stats,
+        point_count_a: point_count(&survey_a),
+        point_count_b: point_count(&survey_b),
+        elevation_diff_stats: Some(stats),
     }))
 }
 
@@ -269,14 +280,17 @@ async fn list_surveys(
     State(store): State<AppState>,
     Query(params): Query<SurveyListParams>,
 ) -> Result<Json<Vec<SurveyInfo>>, VerticalError> {
+    let filter = PropertyFilter {
+        contains: None,
+        has_key: Some("survey_name"),
+    };
     let features = store
-        .list_features_paginated(params.branch_id, None, params.limit.clamp(1, 500), None)
+        .list_features_by_properties(params.branch_id, filter, params.limit.clamp(1, 500))
         .await
         .map_err(VerticalError::Store)?;
 
     let surveys: Vec<SurveyInfo> = features
         .into_iter()
-        .filter(|f| f.properties.get("survey_name").is_some())
         .map(|f| {
             let p = &f.properties;
             SurveyInfo {
@@ -320,14 +334,17 @@ async fn list_milestones(
     State(store): State<AppState>,
     Query(params): Query<MilestoneParams>,
 ) -> Result<Json<Vec<Milestone>>, VerticalError> {
+    let filter = PropertyFilter {
+        contains: None,
+        has_key: Some("milestone_name"),
+    };
     let features = store
-        .list_features_paginated(params.branch_id, None, params.limit.clamp(1, 200), None)
+        .list_features_by_properties(params.branch_id, filter, params.limit.clamp(1, 200))
         .await
         .map_err(VerticalError::Store)?;
 
     let milestones: Vec<Milestone> = features
         .into_iter()
-        .filter(|f| f.properties.get("milestone_name").is_some())
         .map(|f| {
             let p = &f.properties;
             Milestone {
@@ -420,15 +437,7 @@ async fn field_ndvi(
     State(store): State<AppState>,
     Query(params): Query<NdviParams>,
 ) -> Result<Json<NdviResponse>, VerticalError> {
-    let features = store
-        .list_features_paginated(params.branch_id, None, 10000, None)
-        .await
-        .map_err(VerticalError::Store)?;
-
-    let field = features
-        .into_iter()
-        .find(|f| f.id == params.field_id)
-        .ok_or_else(|| VerticalError::BadRequest("field not found".into()))?;
+    let field = named_feature(&store, params.branch_id, params.field_id).await?;
 
     let p = &field.properties;
     let mean = p.get("ndvi_mean").and_then(|v| v.as_f64());
@@ -482,23 +491,14 @@ async fn list_towers(
     State(store): State<AppState>,
     Query(params): Query<TowerListParams>,
 ) -> Result<Json<Vec<TowerInfo>>, VerticalError> {
+    let filter = properties_matching(&[("technology", params.technology.as_deref())]);
     let features = store
-        .list_features_paginated(params.branch_id, None, params.limit.clamp(1, 500), None)
+        .list_features_by_properties(params.branch_id, filter, params.limit.clamp(1, 500))
         .await
         .map_err(VerticalError::Store)?;
 
     let towers: Vec<TowerInfo> = features
         .into_iter()
-        .filter(|f| {
-            if let Some(ref tech) = params.technology {
-                f.properties
-                    .get("technology")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s == tech.as_str())
-            } else {
-                true
-            }
-        })
         .map(|f| {
             let p = &f.properties;
             TowerInfo {
@@ -563,16 +563,7 @@ async fn coverage_simulate(
     let area_km2 = std::f64::consts::PI * d_km * d_km;
 
     // Generate coverage circle as GeoJSON
-    let radius_deg = req.radius_m / 111_320.0;
-    let coords: Vec<[f64; 2]> = (0..=32)
-        .map(|i| {
-            let angle = 2.0 * std::f64::consts::PI * (i as f64) / 32.0;
-            [
-                req.tower_lng + radius_deg * angle.cos(),
-                req.tower_lat + radius_deg * angle.sin(),
-            ]
-        })
-        .collect();
+    let coords = circle_ring(req.tower_lng, req.tower_lat, req.radius_m);
 
     let geojson = serde_json::json!({
         "type": "Feature",
@@ -629,27 +620,17 @@ async fn list_incidents(
     State(store): State<AppState>,
     Query(params): Query<IncidentListParams>,
 ) -> Result<Json<Vec<IncidentInfo>>, VerticalError> {
+    let filter = properties_matching(&[
+        ("status", params.status.as_deref()),
+        ("incident_type", params.incident_type.as_deref()),
+    ]);
     let features = store
-        .list_features_paginated(params.branch_id, None, params.limit.clamp(1, 500), None)
+        .list_features_by_properties(params.branch_id, filter, params.limit.clamp(1, 500))
         .await
         .map_err(VerticalError::Store)?;
 
     let incidents: Vec<IncidentInfo> = features
         .into_iter()
-        .filter(|f| {
-            let p = &f.properties;
-            let status_ok = params.status.as_ref().is_none_or(|s| {
-                p.get("status")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v == s.as_str())
-            });
-            let type_ok = params.incident_type.as_ref().is_none_or(|t| {
-                p.get("incident_type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v == t.as_str())
-            });
-            status_ok && type_ok
-        })
         .map(|f| {
             let p = &f.properties;
             IncidentInfo {
@@ -797,16 +778,7 @@ async fn evacuation_route(
     }
 
     // Danger zone circle
-    let radius_deg = req.radius_m / 111_320.0;
-    let coords: Vec<[f64; 2]> = (0..=32)
-        .map(|i| {
-            let angle = 2.0 * std::f64::consts::PI * (i as f64) / 32.0;
-            [
-                req.incident_lng + radius_deg * angle.cos(),
-                req.incident_lat + radius_deg * angle.sin(),
-            ]
-        })
-        .collect();
+    let coords = circle_ring(req.incident_lng, req.incident_lat, req.radius_m);
 
     let danger_zone = serde_json::json!({
         "type": "Feature",
@@ -869,14 +841,33 @@ fn default_limit() -> i64 {
     50
 }
 
-pub(crate) fn haversine_m(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
-    let r = 6_371_000.0;
+const EARTH_RADIUS_METERS: f64 = 6_371_000.0;
+
+fn circle_ring(lng: f64, lat: f64, radius_meters: f64) -> Vec<[f64; 2]> {
+    let angular_radius = radius_meters / EARTH_RADIUS_METERS;
+    let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
+    (0..=32)
+        .map(|i| {
+            let bearing = 2.0 * std::f64::consts::PI * f64::from(i % 32) / 32.0;
+            let sin_ring_lat =
+                sin_lat * angular_radius.cos() + cos_lat * angular_radius.sin() * bearing.cos();
+            let lng_offset = (bearing.sin() * angular_radius.sin() * cos_lat)
+                .atan2(angular_radius.cos() - sin_lat * sin_ring_lat);
+            [
+                lng + lng_offset.to_degrees(),
+                sin_ring_lat.asin().to_degrees(),
+            ]
+        })
+        .collect()
+}
+
+fn haversine_m(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let d_lat = (lat2 - lat1).to_radians();
     let d_lng = (lng2 - lng1).to_radians();
     let a = (d_lat / 2.0).sin().powi(2)
         + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lng / 2.0).sin().powi(2);
     let c = 2.0 * a.sqrt().asin();
-    r * c
+    EARTH_RADIUS_METERS * c
 }
 
 /// Create EWKB point with SRID 4326.

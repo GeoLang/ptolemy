@@ -11,12 +11,12 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use ptolemy_storage::branch_features_subquery;
+use ptolemy_storage::StoreError;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::AppState;
+use crate::{AppState, geoprocessing::live_features};
 
 pub fn analytics_routes() -> Router<AppState> {
     Router::new()
@@ -49,18 +49,18 @@ async fn buffer_analysis(
     Path(branch_id): Path<Uuid>,
     Query(q): Query<BufferQuery>,
 ) -> Result<Json<BufferResult>, AnalyticsError> {
+    let (pool, live) = live_features(&store, branch_id).await?;
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT
+        "{live}
+        SELECT
             ST_AsGeoJSON(ST_Buffer(geometry::geography, $2)::geometry)::jsonb as geojson,
             ST_Area(ST_Buffer(geometry::geography, $2)) as area
-         FROM {} f
-         WHERE f.id = $3 AND f.geometry IS NOT NULL",
-        branch_features_subquery("$1")
+        FROM live WHERE feature_id = $3"
     )))
     .bind(branch_id)
     .bind(q.distance)
     .bind(q.feature_id)
-    .fetch_optional(store.read_pool())
+    .fetch_optional(pool)
     .await?
     .ok_or_else(|| AnalyticsError::NotFound("feature not found".into()))?;
 
@@ -84,31 +84,17 @@ async fn union_analysis(
     State(store): State<AppState>,
     Path(branch_id): Path<Uuid>,
 ) -> Result<Json<UnionResult>, AnalyticsError> {
-    let row = sqlx::query(
-        "WITH RECURSIVE chain AS (
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN branches b ON b.head = c.id WHERE b.id = $1
-          UNION ALL
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN chain ch ON ch.parent_id = c.id
-        ),
-        latest AS (
-            SELECT DISTINCT ON (fv.feature_id) fv.geometry, fv.operation
-            FROM feature_versions fv
-            JOIN chain ch ON fv.changeset_id = ch.id
-            ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
-        ),
-        live AS (
-            SELECT geometry FROM latest WHERE operation != 'delete' AND geometry IS NOT NULL
-        )
+    let (pool, live) = live_features(&store, branch_id).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{live}
         SELECT
             COUNT(*) as cnt,
             ST_AsGeoJSON(ST_Union(geometry))::jsonb as geojson,
             COALESCE(ST_Area(ST_Union(geometry)::geography), 0) as area
-        FROM live",
-    )
+        FROM live"
+    )))
     .bind(branch_id)
-    .fetch_one(store.read_pool())
+    .fetch_one(pool)
     .await?;
 
     Ok(Json(UnionResult {
@@ -153,23 +139,9 @@ async fn coverage_analysis(
             ))
         })?;
 
-    let row = sqlx::query(
-        "WITH RECURSIVE chain AS (
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN branches b ON b.head = c.id WHERE b.id = $1
-          UNION ALL
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN chain ch ON ch.parent_id = c.id
-        ),
-        latest AS (
-            SELECT DISTINCT ON (fv.feature_id) fv.geometry, fv.operation
-            FROM feature_versions fv
-            JOIN chain ch ON fv.changeset_id = ch.id
-            ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
-        ),
-        live AS (
-            SELECT geometry FROM latest WHERE operation != 'delete' AND geometry IS NOT NULL
-        ),
+    let (pool, live) = live_features(&store, branch_id).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{live},
         covered AS (
             SELECT ST_Union(ST_Buffer(geometry::geography, $2)::geometry) as shape FROM live
         )
@@ -177,11 +149,11 @@ async fn coverage_analysis(
             (SELECT COUNT(*) FROM live) as cnt,
             ST_AsGeoJSON(shape)::jsonb as geojson,
             COALESCE(ST_Area(shape::geography), 0) as area
-        FROM covered",
-    )
+        FROM covered"
+    )))
     .bind(branch_id)
     .bind(distance)
-    .fetch_one(store.read_pool())
+    .fetch_one(pool)
     .await?;
 
     Ok(Json(CoverageResult {
@@ -222,23 +194,9 @@ async fn cluster_analysis(
     Path(branch_id): Path<Uuid>,
     Query(q): Query<ClusterQuery>,
 ) -> Result<Json<Vec<Cluster>>, AnalyticsError> {
-    let rows = sqlx::query(
-        "WITH RECURSIVE chain AS (
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN branches b ON b.head = c.id WHERE b.id = $1
-          UNION ALL
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN chain ch ON ch.parent_id = c.id
-        ),
-        latest AS (
-            SELECT DISTINCT ON (fv.feature_id) fv.geometry, fv.operation
-            FROM feature_versions fv
-            JOIN chain ch ON fv.changeset_id = ch.id
-            ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
-        ),
-        live AS (
-            SELECT geometry FROM latest WHERE operation != 'delete' AND geometry IS NOT NULL
-        ),
+    let (pool, live) = live_features(&store, branch_id).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{live},
         clustered AS (
             SELECT ST_ClusterDBSCAN(geometry, $2, $3) OVER () as cid, geometry
             FROM live
@@ -250,12 +208,12 @@ async fn cluster_analysis(
         FROM clustered
         WHERE cid IS NOT NULL
         GROUP BY cid
-        ORDER BY cid",
-    )
+        ORDER BY cid"
+    )))
     .bind(branch_id)
     .bind(q.eps)
     .bind(q.min_points)
-    .fetch_all(store.read_pool())
+    .fetch_all(pool)
     .await?;
 
     Ok(Json(
@@ -283,43 +241,28 @@ async fn anomaly_detection(
     Path(branch_id): Path<Uuid>,
 ) -> Result<Json<Vec<Anomaly>>, AnalyticsError> {
     // Detect: features far from centroid (spatial outliers) and self-intersecting
-    let rows = sqlx::query(
-        "WITH RECURSIVE chain AS (
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN branches b ON b.head = c.id WHERE b.id = $1
-          UNION ALL
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN chain ch ON ch.parent_id = c.id
-        ),
-        latest AS (
-            SELECT DISTINCT ON (fv.feature_id) fv.feature_id, fv.geometry, fv.operation
-            FROM feature_versions fv
-            JOIN chain ch ON fv.changeset_id = ch.id
-            ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
-        ),
-        live AS (
-            SELECT feature_id, geometry FROM latest
-            WHERE operation != 'delete' AND geometry IS NOT NULL
-        ),
+    let (pool, live) = live_features(&store, branch_id).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{live},
         centroid AS (
             SELECT ST_Centroid(ST_Collect(geometry)) as center FROM live
         ),
-        stats AS (
-            SELECT COALESCE(STDDEV(ST_Distance(live.geometry::geography, centroid.center::geography)), 1) as stddev_dist
+        distances AS (
+            SELECT feature_id, ST_Distance(geometry::geography, center::geography) as distance
             FROM live, centroid
         )
         SELECT feature_id, 'spatial_outlier' as atype,
-            'Feature is >3 std deviations from dataset centroid' as descr
-        FROM live, centroid, stats
-        WHERE ST_Distance(live.geometry::geography, centroid.center::geography) > stats.stddev_dist * 3
+            'Distance from the dataset centroid is more than 3 standard deviations above the mean distance' as descr
+        FROM distances
+        WHERE distance > (SELECT AVG(distance) + 3 * STDDEV(distance) FROM distances)
         UNION ALL
         SELECT feature_id, 'self_intersection' as atype,
             'Geometry contains self-intersections' as descr
         FROM live
-        WHERE NOT ST_IsSimple(geometry)",
-    )
+        WHERE NOT ST_IsSimple(geometry)"
+    )))
     .bind(branch_id)
-    .fetch_all(store.read_pool())
+    .fetch_all(pool)
     .await?;
 
     Ok(Json(
@@ -348,33 +291,19 @@ async fn spatial_stats(
     State(store): State<AppState>,
     Path(branch_id): Path<Uuid>,
 ) -> Result<Json<SpatialStats>, AnalyticsError> {
-    let row = sqlx::query(
-        "WITH RECURSIVE chain AS (
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN branches b ON b.head = c.id WHERE b.id = $1
-          UNION ALL
-            SELECT c.id, c.parent_id FROM changesets c
-            JOIN chain ch ON ch.parent_id = c.id
-        ),
-        latest AS (
-            SELECT DISTINCT ON (fv.feature_id) fv.geometry, fv.operation
-            FROM feature_versions fv
-            JOIN chain ch ON fv.changeset_id = ch.id
-            ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
-        ),
-        live AS (
-            SELECT geometry FROM latest WHERE operation != 'delete' AND geometry IS NOT NULL
-        )
+    let (pool, live) = live_features(&store, branch_id).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{live}
         SELECT
             COUNT(*) as cnt,
             COALESCE(SUM(ST_Area(geometry::geography)), 0) as total_area,
             COALESCE(SUM(ST_Length(geometry::geography)), 0) as total_length,
             ST_AsGeoJSON(ST_Extent(geometry))::jsonb as bbox,
             ST_AsGeoJSON(ST_Centroid(ST_Collect(geometry)))::jsonb as centroid
-        FROM live",
-    )
+        FROM live"
+    )))
     .bind(branch_id)
-    .fetch_one(store.read_pool())
+    .fetch_one(pool)
     .await?;
 
     Ok(Json(SpatialStats {
@@ -389,13 +318,20 @@ async fn spatial_stats(
 // ─── Error Handling ─────────────────────────────────────────────────
 
 enum AnalyticsError {
-    Store(sqlx::Error),
+    Db(sqlx::Error),
+    Store(StoreError),
     NotFound(String),
     BadRequest(String),
 }
 
 impl From<sqlx::Error> for AnalyticsError {
     fn from(e: sqlx::Error) -> Self {
+        AnalyticsError::Db(e)
+    }
+}
+
+impl From<StoreError> for AnalyticsError {
+    fn from(e: StoreError) -> Self {
         AnalyticsError::Store(e)
     }
 }
@@ -405,7 +341,8 @@ impl IntoResponse for AnalyticsError {
         let (status, message) = match self {
             AnalyticsError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             AnalyticsError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            AnalyticsError::Store(e) => {
+            AnalyticsError::Store(e) => crate::errors::store_error_status(&e),
+            AnalyticsError::Db(e) => {
                 crate::errors::log_db_error("analytics", &e);
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,

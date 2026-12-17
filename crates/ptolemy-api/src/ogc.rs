@@ -6,7 +6,7 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::IntoResponse,
     routing::get,
@@ -14,6 +14,8 @@ use axum::{
 use ptolemy_storage::AuditEntry;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::{AppState, auth::Actor, routes::MAX_FEATURE_PAGE};
@@ -88,7 +90,6 @@ async fn conformance() -> Json<Conformance> {
         conforms_to: vec![
             "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/core".into(),
             "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/geojson".into(),
-            "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/oas30".into(),
             CRS_CONFORMANCE_CLASS.into(),
         ],
     })
@@ -299,10 +300,132 @@ struct ItemsQuery {
     /// CRS URI the bbox is given in
     #[serde(rename = "bbox-crs")]
     bbox_crs: Option<String>,
+    datetime: Option<String>,
 }
 
 fn default_items_limit() -> i64 {
     100
+}
+
+struct Bbox {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl Bbox {
+    fn parse(value: &str, crs: &RequestedCrs) -> Result<Bbox, OgcError> {
+        let invalid = || {
+            OgcError::BadRequest(format!(
+                "invalid bbox: {value}, expected minx,miny,maxx,maxy"
+            ))
+        };
+        let numbers = value
+            .split(',')
+            .map(|number| number.parse::<f64>().ok().filter(|n| n.is_finite()))
+            .collect::<Option<Vec<f64>>>()
+            .ok_or_else(invalid)?;
+        let [first_min, second_min, first_max, second_max] = numbers[..] else {
+            return Err(invalid());
+        };
+        let bbox = match crs.swap_axes {
+            true => Bbox {
+                min_x: second_min,
+                min_y: first_min,
+                max_x: second_max,
+                max_y: first_max,
+            },
+            false => Bbox {
+                min_x: first_min,
+                min_y: second_min,
+                max_x: first_max,
+                max_y: second_max,
+            },
+        };
+        let is_geographic = crs.swap_axes || crs.srid == STORAGE_SRID;
+        if bbox.min_y > bbox.max_y || (bbox.crosses_antimeridian() && !is_geographic) {
+            return Err(invalid());
+        }
+        Ok(bbox)
+    }
+
+    fn crosses_antimeridian(&self) -> bool {
+        self.min_x > self.max_x
+    }
+}
+
+#[derive(Default)]
+struct TimeRange {
+    start: Option<OffsetDateTime>,
+    end: Option<OffsetDateTime>,
+}
+
+impl TimeRange {
+    fn parse(value: &str) -> Result<TimeRange, OgcError> {
+        let invalid = || {
+            OgcError::BadRequest(format!(
+                "invalid datetime: {value}, expected an RFC 3339 instant or start/end"
+            ))
+        };
+        let instant = |text: &str| OffsetDateTime::parse(text, &Rfc3339).map_err(|_| invalid());
+        let Some((start, end)) = value.split_once('/') else {
+            let at = instant(value)?;
+            return Ok(TimeRange {
+                start: Some(at),
+                end: Some(at),
+            });
+        };
+        let range_end = |text: &str| match text {
+            "" | ".." => Ok(None),
+            text => instant(text).map(Some),
+        };
+        let range = TimeRange {
+            start: range_end(start)?,
+            end: range_end(end)?,
+        };
+        match (range.start, range.end) {
+            (None, None) => Err(invalid()),
+            (Some(start), Some(end)) if start > end => Err(invalid()),
+            _ => Ok(range),
+        }
+    }
+}
+
+type PgQuery<'q> = sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>;
+
+fn bind_items_filter<'q>(
+    query: PgQuery<'q>,
+    branch_id: Uuid,
+    time_range: &TimeRange,
+    bbox: Option<&Bbox>,
+) -> PgQuery<'q> {
+    let query = query
+        .bind(branch_id)
+        .bind(time_range.start)
+        .bind(time_range.end);
+    match bbox {
+        Some(bbox) => query
+            .bind(bbox.min_x)
+            .bind(bbox.min_y)
+            .bind(bbox.max_x)
+            .bind(bbox.max_y),
+        None => query,
+    }
+}
+
+fn items_page_href(dataset_id: Uuid, raw_query: Option<&str>, offset: i64) -> String {
+    let mut parameters: Vec<String> = raw_query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|parameter| !parameter.is_empty() && !parameter.starts_with("offset="))
+        .map(String::from)
+        .collect();
+    parameters.push(format!("offset={offset}"));
+    format!(
+        "/api/v1/ogc/collections/{dataset_id}/items?{}",
+        parameters.join("&")
+    )
 }
 
 #[derive(Serialize)]
@@ -310,6 +433,7 @@ struct FeatureCollection {
     #[serde(rename = "type")]
     fc_type: String,
     features: Vec<serde_json::Value>,
+    links: Vec<Link>,
     #[serde(rename = "numberMatched")]
     number_matched: i64,
     #[serde(rename = "numberReturned")]
@@ -323,23 +447,21 @@ async fn collection_branch(
     dataset_id: Uuid,
     requested: Option<Uuid>,
 ) -> Result<Uuid, OgcError> {
-    if let Some(b) = requested {
-        return Ok(b);
+    match requested {
+        Some(branch_id) => Ok(branch_id),
+        None => Ok(store.main_branch(dataset_id).await?),
     }
-    let row =
-        sqlx::query("SELECT id FROM branches WHERE dataset_id = $1 AND name = 'main' LIMIT 1")
-            .bind(dataset_id)
-            .fetch_optional(store.read_pool())
-            .await?
-            .ok_or_else(|| OgcError::NotFound("no main branch".into()))?;
-    Ok(row.get("id"))
 }
 
 async fn items(
     State(store): State<AppState>,
     Path(dataset_id): Path<Uuid>,
     Query(q): Query<ItemsQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<impl IntoResponse, OgcError> {
+    if q.offset < 0 {
+        return Err(OgcError::BadRequest("offset must not be negative".into()));
+    }
     let limit = q.limit.clamp(1, MAX_FEATURE_PAGE);
     let branch_id = collection_branch(&store, dataset_id, q.branch).await?;
     let dataset_srid = match q.crs.is_some() || q.bbox_crs.is_some() {
@@ -351,23 +473,27 @@ async fn items(
 
     // Parse the bbox first: an external source pushes it down onto the relation's
     // own geometry column, so the source depends on whether there is one.
-    let bbox = match &q.bbox {
-        None => None,
-        Some(bbox_str) => {
-            let parts: Vec<f64> = bbox_str.split(',').filter_map(|s| s.parse().ok()).collect();
-            if parts.len() != 4 {
-                return Err(OgcError::BadRequest("invalid bbox format".into()));
-            }
-            let ordered = match bbox_crs.swap_axes {
-                true => vec![parts[1], parts[0], parts[3], parts[2]],
-                false => parts,
-            };
-            Some(ordered)
-        }
-    };
+    let bbox = q
+        .bbox
+        .as_deref()
+        .map(|value| Bbox::parse(value, &bbox_crs))
+        .transpose()?;
+    let time_range = q
+        .datetime
+        .as_deref()
+        .map(TimeRange::parse)
+        .transpose()?
+        .unwrap_or_default();
 
-    let envelope = format!("ST_MakeEnvelope($2, $3, $4, $5, {})", bbox_crs.srid);
-    let envelope_4326 = match bbox_crs.srid == STORAGE_SRID {
+    let srid = bbox_crs.srid;
+    let envelope = match bbox.as_ref().is_some_and(Bbox::crosses_antimeridian) {
+        true => format!(
+            "ST_Collect(ST_MakeEnvelope($4, $5, 180, $7, {srid}),
+                        ST_MakeEnvelope(-180, $5, $6, $7, {srid}))"
+        ),
+        false => format!("ST_MakeEnvelope($4, $5, $6, $7, {srid})"),
+    };
+    let envelope_4326 = match srid == STORAGE_SRID {
         true => envelope,
         false => format!("ST_Transform({envelope}, {STORAGE_SRID})"),
     };
@@ -384,43 +510,55 @@ async fn items(
         .await?;
     let pool = store.source_pool(external.as_ref()).await?;
 
-    let features = if let Some(parts) = &bbox {
+    let live_in_time_range = "operation != 'delete'
+              AND ($2::timestamptz IS NULL OR valid_to IS NULL OR valid_to > $2)
+              AND ($3::timestamptz IS NULL OR valid_from IS NULL OR valid_from <= $3)";
+    let (filter, filter_parameters) = match &bbox {
         // ST_Intersects raises on mixed srids, and external relations can have srid 0
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{prelude}
-            SELECT feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, properties
-            FROM {source}
-            WHERE operation != 'delete'
+        Some(_) => (
+            format!(
+                "{live_in_time_range}
               AND geometry IS NOT NULL
               AND geometry && {envelope_4326}
-              AND ST_Intersects(ST_SetSRID(geometry, {STORAGE_SRID}), {envelope_4326})
-            ORDER BY feature_id
-            LIMIT $6 OFFSET $7"
-        )))
-        .bind(branch_id)
-        .bind(parts[0])
-        .bind(parts[1])
-        .bind(parts[2])
-        .bind(parts[3])
-        .bind(limit)
-        .bind(q.offset)
-        .fetch_all(pool)
-        .await?
-    } else {
+              AND ST_Intersects(ST_SetSRID(geometry, {STORAGE_SRID}), {envelope_4326})"
+            ),
+            7,
+        ),
+        None => (live_in_time_range.to_string(), 3),
+    };
+
+    let matched: i64 = bind_items_filter(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{prelude}
+            SELECT COUNT(*) as matched FROM {source} WHERE {filter}"
+        ))),
+        branch_id,
+        &time_range,
+        bbox.as_ref(),
+    )
+    .fetch_one(pool)
+    .await?
+    .get("matched");
+
+    let features = bind_items_filter(
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, properties
             FROM {source}
-            WHERE operation != 'delete'
+            WHERE {filter}
             ORDER BY feature_id
-            LIMIT $2 OFFSET $3"
-        )))
-        .bind(branch_id)
-        .bind(limit)
-        .bind(q.offset)
-        .fetch_all(pool)
-        .await?
-    };
+            LIMIT ${limit_parameter} OFFSET ${offset_parameter}",
+            limit_parameter = filter_parameters + 1,
+            offset_parameter = filter_parameters + 2,
+        ))),
+        branch_id,
+        &time_range,
+        bbox.as_ref(),
+    )
+    .bind(limit)
+    .bind(q.offset)
+    .fetch_all(pool)
+    .await?;
 
     let geojson_features: Vec<serde_json::Value> = features
         .iter()
@@ -438,12 +576,24 @@ async fn items(
         .collect();
 
     let count = geojson_features.len();
+    let page_link = |rel: &str, title: &str, offset: i64| Link {
+        href: items_page_href(dataset_id, raw_query.as_deref(), offset),
+        rel: rel.into(),
+        media_type: "application/geo+json".into(),
+        title: title.into(),
+    };
+    let mut links = vec![page_link("self", "This page", q.offset)];
+    let next_offset = q.offset.saturating_add(count as i64);
+    if next_offset < matched {
+        links.push(page_link("next", "Next page", next_offset));
+    }
     Ok((
         content_crs_header(&output_crs),
         Json(FeatureCollection {
             fc_type: "FeatureCollection".into(),
             features: geojson_features,
-            number_matched: count as i64,
+            links,
+            number_matched: matched,
             number_returned: count,
         }),
     ))

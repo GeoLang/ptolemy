@@ -257,8 +257,10 @@ Registering needs role `admin` and `PTOLEMY_EXTERNAL_DATABASE_URL`, see below.
 Registration checks the relation exists, that the column is PostGIS geometry
 and that Ptolemy can select from it, then creates the dataset and its `main`
 branch. Feature listing and paging, bbox, CQL2, OGC items, GeoJSON and CSV
-export and vector tiles all work. Commits, merges, imports, QGIS push, branch
-creation and project attach answer 409.
+export, vector tiles, analytics, geoprocessing, the quality report and the QGIS
+pull all work. Commits, merges, imports, QGIS push, branch creation and project
+attach answer 409. So do `features/at` and the similarity routes, since Ptolemy
+stores no versions or embeddings of the rows.
 
 Non-geometry columns become `properties`. Each row's id is hashed into a stable
 UUID and the original key stays in `properties`. Geometry is served in
@@ -299,9 +301,9 @@ With auth on, a request needs:
   `extractChanges`
 - any valid token for `/permissions`, `/api/v1/workspaces`,
   `/api/v1/projects` and `/api/v1/invitations/accept`
-- role `admin` for webhooks, audit, `/metrics`, the replication feed and peers,
-  a dataset's event history, every PostGIS Topology route except `validate`,
-  and registering an external dataset
+- role `admin` for webhooks, audit, `/metrics`, a dataset's event history,
+  every PostGIS Topology route except `validate`, and registering an external
+  dataset
 - role `editor` or `admin` for everything else
 
 Per-dataset grants and dataset visibility then decide which data a request may
@@ -591,8 +593,8 @@ before the layers draw.
 
 A key a route does not declare is refused: `422` in a JSON body, `400` in a
 query string, naming the key. Exempt are the OIDC callback,
-`/api/v1/ogc/collections/{id}/items`, `/api/v1/stac/search` and the replication
-routes, whose callers are outside this codebase.
+`/api/v1/ogc/collections/{id}/items` and `/api/v1/stac/search`, whose callers
+are outside this codebase.
 
 ### Routes
 
@@ -677,7 +679,7 @@ routes, whose callers are outside this codebase.
 | GET | `/api/v1/ogc/conformance` | OGC conformance |
 | GET | `/api/v1/ogc/collections` | OGC collections |
 | GET | `/api/v1/ogc/collections/{id}` | One OGC collection |
-| GET | `/api/v1/ogc/collections/{id}/items` | OGC feature items, `limit` up to 10000 |
+| GET | `/api/v1/ogc/collections/{id}/items` | OGC feature items in id order. Page with `limit` (up to 10000) and the `next` link, filter with `bbox` and with `datetime` on valid time |
 | GET | `/api/v1/ogc/collections/{id}/items/{fid}` | OGC single feature |
 | GET | `/arcgis/rest/services` | ArcGIS service catalog |
 | GET | `/arcgis/rest/services/{service}/FeatureServer` | ArcGIS service root |
@@ -719,7 +721,7 @@ routes, whose callers are outside this codebase.
 | POST | `/api/v1/networks/{id}/junctions` | Add junction |
 | GET | `/api/v1/networks/{id}/edges` | List edges |
 | POST | `/api/v1/networks/{id}/edges` | Add edge |
-| POST | `/api/v1/networks/{id}/trace` | Upstream or downstream trace, a recursive CTE |
+| POST | `/api/v1/networks/{id}/trace` | Junctions and edges reached from `start_junction`. `direction` is `upstream`, `downstream` or `both`, and `total_cost` is the cheapest cost to the farthest one |
 | POST | `/api/v1/networks/{id}/shortest-path` | Dijkstra shortest path, needs pgRouting |
 | POST | `/api/v1/networks/{id}/astar` | A* shortest path, needs pgRouting |
 | POST | `/api/v1/networks/{id}/isochrone` | Driving distance from a junction, needs pgRouting |
@@ -827,7 +829,7 @@ routes, whose callers are outside this codebase.
 | POST | `/api/v1/branches/{id}/features/filter` | CQL2-JSON filter query, `limit` max 10000 |
 | GET | `/api/v1/tiles/tileMatrixSets` | List tile matrix sets |
 | GET | `/api/v1/tiles/tileMatrixSets/{tms}` | Get tile matrix set |
-| GET | `/api/v1/datasets/{id}/tiles/{tms}/{z}/{x}/{y}` | OGC vector tile |
+| GET | `/api/v1/datasets/{id}/tiles/{tms}/{z}/{x}/{y}` | OGC vector tile of the `main` branch, `WebMercatorQuad` only |
 | **STAC** | | |
 | GET | `/api/v1/stac` | STAC root catalog |
 | GET | `/api/v1/stac/collections` | STAC collections |
@@ -840,7 +842,7 @@ routes, whose callers are outside this codebase.
 | GET | `/api/v1/branches/{id}/export/csv` | Export CSV, `limit` up to 10000, `offset`. `geometry_wkb_hex` is filled where longitude and latitude are only the centroid |
 | GET | `/api/v1/branches/{id}/export/flatgeobuf` | Export FlatGeobuf, `limit` up to 10000 |
 | POST | `/api/v1/branches/{id}/transform` | Transform single geometry CRS |
-| POST | `/api/v1/branches/{id}/import/geojson` | Import a FeatureCollection |
+| POST | `/api/v1/branches/{id}/import/geojson` | Import a FeatureCollection in EPSG:4326 or CRS84. Any other `crs` is refused |
 | POST | `/api/v1/branches/{id}/import/csv` | Import point rows from CSV, or a file from the CSV export with every geometry type. Features get new ids |
 | GET | `/api/v1/crs/search?q=` | Search coordinate systems |
 | GET | `/api/v1/crs/{srid}` | Get CRS details |
@@ -855,7 +857,6 @@ routes, whose callers are outside this codebase.
 | POST | `/api/v1/branches/{id}/geoprocessing/centroid` | Centroids |
 | POST | `/api/v1/branches/{id}/geoprocessing/nearest-neighbor` | Nearest neighbours |
 | POST | `/api/v1/branches/{id}/geoprocessing/distance-matrix` | Pairwise distances |
-| POST | `/api/v1/branches/{id}/geoprocessing/contour` | Contour lines from point values, needs `ST_ContourLines` |
 | POST | `/api/v1/branches/{id}/geoprocessing/merge` | Union named features into one geometry |
 | POST | `/api/v1/branches/{id}/geoprocessing/split` | Split one feature by a GeoJSON line |
 | POST | `/api/v1/branches/{id}/geoprocessing/simplify` | Simplify geometries |
@@ -865,28 +866,19 @@ routes, whose callers are outside this codebase.
 | GET | `/api/v1/qgis/datasets` | Datasets a QGIS client may load |
 | GET | `/api/v1/qgis/branches/{id}/layer` | Layer definition for one branch |
 | POST | `/api/v1/qgis/branches/{id}/transaction` | WFS-T style transaction |
-| GET POST | `/api/v1/qgis/branches/{id}/sync` | Pull a snapshot, or push local edits |
-| GET | `/api/v1/qgis/branches/{id}/conflicts` | Conflicts waiting on this branch |
-| POST | `/api/v1/qgis/branches/{id}/conflicts/resolve` | Resolve one of them |
+| GET POST | `/api/v1/qgis/branches/{id}/sync` | Pull every feature, or push local edits. A pull with `since` at the current head is empty |
 | **Attachments** | | |
 | GET POST | `/api/v1/branches/{id}/features/{feature_id}/attachments` | List or upload a feature's attachments |
 | GET POST | `/api/v1/datasets/{id}/attachments` | List or upload a dataset's attachments |
 | GET DELETE | `/api/v1/attachments/{id}` | Download or delete one attachment |
 | GET | `/api/v1/attachments/{id}/meta` | Attachment metadata without the bytes |
-| **Schema evolution** | | |
-| GET POST | `/api/v1/datasets/{id}/schema/migrations` | List schema migrations, or apply one |
-| GET | `/api/v1/datasets/{id}/schema/version` | Current schema version |
 | **Compaction** | | |
 | POST | `/api/v1/branches/{id}/compact` | Prune old feature versions, keeping the most recent per feature and any a fork or merge reads |
 | GET | `/api/v1/datasets/{id}/compaction-history` | What past compactions removed |
-| **Replication**, admin | | |
-| GET | `/api/v1/replication/feed/{branch_id}` | Ordered change feed a replica consumes |
-| GET POST | `/api/v1/replication/peers` | List or register peers |
-| POST | `/api/v1/replication/peers/{id}/sync` | Record how far a peer has consumed |
 | **Industry verticals** | | |
 | GET | `/api/v1/sensors` | A branch's features read as sensors |
 | GET | `/api/v1/sensors/readings` | Features read as readings of one sensor |
-| POST | `/api/v1/surveys/compare` | Cut, fill and net volume from two features' `mean_elevation` |
+| POST | `/api/v1/surveys/compare` | Cut and fill from two features' `mean_elevation`, and net volume over the area their polygons share |
 | GET | `/api/v1/construction/surveys` | Features read as surveys |
 | GET | `/api/v1/construction/milestones` | Features read as milestones |
 | GET | `/api/v1/fields` | Features read as agricultural fields |
@@ -896,7 +888,7 @@ routes, whose callers are outside this codebase.
 | GET POST | `/api/v1/incidents` | Features read as incidents, or commit one |
 | POST | `/api/v1/incidents/evacuate` | Danger-zone circle and the caller's assembly points by distance |
 | GET | `/api/v1/parcels/search` | Search a branch by bbox, apn, address or owner |
-| GET | `/api/v1/comps/search` | Comparable parcels within a radius of a point |
+| GET | `/api/v1/comps/search` | Comparable parcels within a radius of a point, nearest first |
 | POST | `/api/v1/parcels/split` | Answers the parcel geometry, does not split it |
 | POST | `/api/v1/parcels/merge` | Answers the parcels' geometries, does not merge them |
 
@@ -906,9 +898,6 @@ The geoprocessing routes answer GeoJSON and write no changeset, so commit a
 result yourself to keep it. The vertical routes read conventions over feature
 `properties` on a branch, such as a `sensor_type`, `mean_elevation` or
 `ndvi_mean` property. `POST /api/v1/incidents` is the only one that commits.
-
-Replication is the change feed plus a peer table, and the caller drives it.
-Nothing pulls from a registered peer on its own.
 
 Both imports answer `{imported, skipped, changeset_id, errors}`. Rows that fail
 to parse are skipped and named in `errors`, and the rest land as one changeset.
@@ -937,13 +926,13 @@ and MobilityDB routes.
 
 ## Standards
 
-- **OGC API - Features** Part 1 (core, GeoJSON, OpenAPI 3.0) and Part 2 (CRS by
+- **OGC API - Features** Part 1 (core, GeoJSON) and Part 2 (CRS by
   reference). Every collection offers CRS84, EPSG:4326 and EPSG:3857, plus the
   dataset's own srid. CRS84 is longitude first and a geographic EPSG code
   latitude first, and `bbox-crs` is read the same way.
 - **CQL2-JSON**: comparisons, `and`, `or`, `not`, `like`, `between`, `in`,
   `isNull`, `s_intersects`, `s_within`, `s_contains`
-- **OGC Tiles**: WebMercatorQuad and WorldCRS84Quad
+- **OGC Tiles**: WebMercatorQuad
 - **STAC 1.0** over raster catalogs
 - **ArcGIS Geoservices REST** FeatureServer, see above
 
@@ -978,7 +967,8 @@ The format is picked by extension: `.shp` (with its `.dbf`), `.gpkg`, and
 anything else as GeoJSON. The file is positional, the branch is a uuid, and it
 lands as one commit.
 
-Coordinates must be in EPSG:4326. A GeoPackage layer in another CRS is refused.
+Coordinates must be in EPSG:4326. A GeoPackage layer or a GeoJSON `crs` member
+that says otherwise is refused.
 A shapefile's `.prj` is not read, so reproject it first. Features with no
 geometry are skipped, and the count is printed.
 
@@ -1010,9 +1000,11 @@ ptolemy backup --custom ptolemy_backup.dump
 ptolemy restore ptolemy_backup.dump
 ```
 
-`backup` runs `pg_dump`, plain SQL unless `--custom`. `restore` tries
-`pg_restore` and falls back to plain SQL, so it takes either. `--clean` drops
-existing objects first.
+`backup` runs `pg_dump`, plain SQL unless `--custom`. `restore` takes either, and
+runs `pg_restore` on a custom backup and `psql` on plain SQL. `--clean` drops
+existing objects first and needs a custom backup. Plain SQL goes into an empty
+database. These client tools are not in the container image, and `pg_dump` must
+be at least as new as the server.
 
 ## Tests
 

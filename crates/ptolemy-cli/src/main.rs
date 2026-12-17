@@ -2,13 +2,14 @@
 // License, v. 3.0. If a copy of the AGPL was not distributed with this
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use geo_types::{Coord, Geometry, LineString, MultiPolygon, Polygon};
 use geozero::{CoordDimensions, ToWkb};
 use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType};
 use ptolemy_core::diff::DiffOp;
-use ptolemy_core::geoconvert::{geojson_to_wkb, wkb_to_geojson};
+use ptolemy_core::geoconvert::{ensure_geojson_is_wgs84, geojson_to_wkb, wkb_to_geojson};
 use ptolemy_storage::{PgStore, UserQuotas, with_statement_timeout};
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
@@ -545,40 +546,15 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Backup { output, custom } => {
             let format_flag = if custom { "-Fc" } else { "-Fp" };
-            let status = std::process::Command::new("pg_dump")
-                .args([format_flag, "-f", &output, &cli.database_url])
-                .status()?;
-            if status.success() {
-                println!("Backup written to {output}");
-            } else {
-                anyhow::bail!("pg_dump failed with exit code: {:?}", status.code());
-            }
+            let mut command = std::process::Command::new("pg_dump");
+            command.args([format_flag, "-f", &output, &cli.database_url]);
+            run_postgres_client(command)?;
+            println!("Backup written to {output}");
         }
 
         Commands::Restore { input, clean } => {
-            let path = std::path::Path::new(&input);
-            // Detect format by trying pg_restore first (custom format), fall back to psql (plain SQL)
-            let status = if clean {
-                std::process::Command::new("pg_restore")
-                    .args(["--clean", "--if-exists", "-d", &cli.database_url, &input])
-                    .status()
-            } else {
-                std::process::Command::new("pg_restore")
-                    .args(["-d", &cli.database_url, &input])
-                    .status()
-            };
-
-            match status {
-                Ok(s) if s.success() => println!("Restore complete from {input}"),
-                _ => {
-                    // Fall back to psql for plain SQL files
-                    let content = std::fs::read_to_string(path)?;
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(content))
-                        .execute(store.unguarded_pool())
-                        .await?;
-                    println!("Restore complete from {input} (plain SQL)");
-                }
-            }
+            run_postgres_client(restore_command(&cli.database_url, &input, clean)?)?;
+            println!("Restore complete from {input}");
         }
 
         Commands::ApiKey { cmd } => match cmd {
@@ -651,6 +627,47 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_postgres_client(mut command: std::process::Command) -> anyhow::Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = command.status().with_context(|| {
+        format!("could not run {program}, which is one of the PostgreSQL client tools")
+    })?;
+    anyhow::ensure!(status.success(), "{program} failed: {status}");
+    Ok(())
+}
+
+fn restore_command(
+    database_url: &str,
+    input: &str,
+    clean: bool,
+) -> anyhow::Result<std::process::Command> {
+    use std::io::Read;
+
+    let mut first_bytes = Vec::new();
+    std::fs::File::open(input)
+        .with_context(|| format!("could not open {input}"))?
+        .take(5)
+        .read_to_end(&mut first_bytes)?;
+    // pg_dump starts a custom format file with PGDMP
+    if first_bytes == b"PGDMP" {
+        let mut command = std::process::Command::new("pg_restore");
+        if clean {
+            command.args(["--clean", "--if-exists"]);
+        }
+        command.args(["-d", database_url, input]);
+        return Ok(command);
+    }
+    anyhow::ensure!(
+        !clean,
+        "--clean needs a backup made with --custom, and {input} is plain SQL"
+    );
+    let mut command = std::process::Command::new("psql");
+    command.args(["--no-psqlrc", "--quiet", "--single-transaction"]);
+    // psql carries on after a failed statement and exits 0 without ON_ERROR_STOP
+    command.args(["--set", "ON_ERROR_STOP=1", "-f", input, "-d", database_url]);
+    Ok(command)
+}
+
 fn parse_geom_type(s: &str) -> GeometryType {
     match s {
         "point" => GeometryType::Point,
@@ -687,6 +704,7 @@ fn parse_geojson_to_ops(content: &str) -> anyhow::Result<ParsedFeatures> {
     let features = v["features"].as_array().ok_or_else(|| {
         anyhow::anyhow!("Expected GeoJSON FeatureCollection with 'features' array")
     })?;
+    ensure_geojson_is_wgs84(&v)?;
 
     let mut ops = Vec::with_capacity(features.len());
     let mut skipped_without_geometry = 0;
@@ -1158,6 +1176,75 @@ mod tests {
             }
             _ => panic!("Expected Insert op"),
         }
+    }
+
+    #[test]
+    fn geojson_in_another_crs_is_refused() {
+        let collection = |crs: &str| {
+            json!({
+                "type": "FeatureCollection",
+                "crs": {"type": "name", "properties": {"name": crs}},
+                "features": [{
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [-8837348.0, 5410645.0]},
+                    "properties": {}
+                }]
+            })
+            .to_string()
+        };
+
+        let Err(error) = parse_geojson_to_ops(&collection("EPSG:3857")) else {
+            panic!("Expected the file to be refused");
+        };
+        assert!(error.to_string().contains("EPSG:3857"), "{error}");
+        assert!(parse_geojson_to_ops(&collection("urn:ogc:def:crs:OGC:1.3:CRS84")).is_ok());
+    }
+
+    fn backup_starting_with(bytes: &[u8]) -> TemporaryFile {
+        let path = std::env::temp_dir().join(format!("{}.backup", Uuid::now_v7()));
+        std::fs::write(&path, bytes).unwrap();
+        TemporaryFile(path)
+    }
+
+    fn command_line(command: &std::process::Command) -> Vec<&str> {
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|part| part.to_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_plain_sql_backup_is_restored_by_psql() {
+        let backup = backup_starting_with(b"--\n-- PostgreSQL database dump\n--\n\\restrict abc\n");
+        let input = backup.0.to_str().unwrap();
+
+        let command = restore_command("postgres://db", input, false).unwrap();
+
+        let words = command_line(&command);
+        assert_eq!(words[0], "psql");
+        assert!(words.contains(&"ON_ERROR_STOP=1"), "{words:?}");
+        assert!(words.ends_with(&["-f", input, "-d", "postgres://db"]));
+        assert!(restore_command("postgres://db", input, true).is_err());
+    }
+
+    #[test]
+    fn a_custom_format_backup_is_restored_by_pg_restore() {
+        let backup = backup_starting_with(b"PGDMP\x01\x10\x00");
+        let input = backup.0.to_str().unwrap();
+
+        let command = restore_command("postgres://db", input, true).unwrap();
+
+        assert_eq!(
+            command_line(&command),
+            [
+                "pg_restore",
+                "--clean",
+                "--if-exists",
+                "-d",
+                "postgres://db",
+                input
+            ]
+        );
     }
 
     #[test]

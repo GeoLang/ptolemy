@@ -33,7 +33,8 @@ pub fn vector_routes() -> Router<AppState> {
 /// installed, and every route here reads it. Without the extension the column
 /// is not there and no query below can be answered, so say so rather than fail
 /// on the missing name.
-async fn require_pgvector(store: &AppState) -> Result<(), VectorError> {
+async fn require_embeddings(store: &AppState, branch_id: Uuid) -> Result<(), VectorError> {
+    store.ensure_branch_versioned(branch_id).await?;
     let present: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')")
             .fetch_one(store.read_pool())
@@ -73,7 +74,7 @@ async fn similarity_search(
     Path(branch_id): Path<Uuid>,
     Json(req): Json<SimilaritySearchRequest>,
 ) -> Result<Json<Vec<SimilarityResult>>, VectorError> {
-    require_pgvector(&store).await?;
+    require_embeddings(&store, branch_id).await?;
     let embedding_str = format!(
         "[{}]",
         req.embedding
@@ -134,7 +135,7 @@ async fn find_duplicates(
     Path(branch_id): Path<Uuid>,
     Query(q): Query<DuplicateQuery>,
 ) -> Result<Json<Vec<DuplicatePair>>, VectorError> {
-    require_pgvector(&store).await?;
+    require_embeddings(&store, branch_id).await?;
     let rows = sqlx::query(
         "WITH latest AS (
             SELECT DISTINCT ON (fv.feature_id) fv.feature_id as id, fv.embedding
@@ -182,7 +183,7 @@ async fn generate_embeddings(
     Extension(grant): Extension<WriteGrant>,
     Json(req): Json<EmbedRequest>,
 ) -> Result<Json<serde_json::Value>, VectorError> {
-    require_pgvector(&store).await?;
+    require_embeddings(&store, grant.id()).await?;
     // deterministic property-based embeddings, computed by pgcrypto in the store
     let embedded = store.embed_branch_features(&grant, &req.fields).await?;
     Ok(Json(
@@ -206,7 +207,7 @@ async fn cluster_by_embedding(
     Path(branch_id): Path<Uuid>,
     Json(req): Json<ClusterRequest>,
 ) -> Result<Json<serde_json::Value>, VectorError> {
-    require_pgvector(&store).await?;
+    require_embeddings(&store, branch_id).await?;
     // Use pgvector distance-based partitioning (ntile over embedding distance from centroid)
     let rows = sqlx::query(
         "WITH latest AS (

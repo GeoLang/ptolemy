@@ -412,33 +412,21 @@ pub fn classify(method: &Method, route: &str) -> Access {
         return Access::Admin;
     }
 
-    // /metrics leaks traffic shape and the non-uuid path identifiers the label
-    // normalizer keeps (topology names, room ids). The platform compose publishes
-    // ptolemy's port straight to the host, so a proxy allowlist can't cover it.
+    // /metrics leaks traffic shape. The platform compose publishes ptolemy's port
+    // straight to the host, so a proxy allowlist can't cover it.
     if route == "/metrics" {
         return Access::Admin;
     }
 
     if *method == Method::GET || *method == Method::HEAD || *method == Method::OPTIONS {
-        // Reads that are diagnostics, bulk replication, or unbound topology
-        // geometry, not map data, so the anonymous-viewer decision does not
-        // cover them.
+        // Reads that are diagnostics or unbound topology geometry, not map
+        // data, so the anonymous-viewer decision does not cover them.
 
         // dataset event history is webhook delivery diagnostics: it carries the
         // payloads that were sent and the traffic shape. lrs has
         // /routes/{id}/events, map data with the same suffix, so the dataset
         // prefix is part of the match. Emitting an event stays a normal write.
         if route.starts_with("/api/v1/datasets/") && route.ends_with("/events") {
-            return Access::Admin;
-        }
-        // the change feed dumps every change on a branch for a replication peer,
-        // and registering a peer is already admin-only
-        if route.starts_with("/api/v1/replication/feed") {
-            return Access::Admin;
-        }
-        // listing peers names endpoints and sync state. this has to sit above
-        // the public return; the POST arm below never runs for GET.
-        if route.starts_with("/api/v1/replication/peers") {
             return Access::Admin;
         }
         // topology geometry is keyed by name, not a dataset id, so visibility
@@ -489,11 +477,6 @@ pub fn classify(method: &Method, route: &str) -> Access {
         && (route.ends_with("/query") || route.ends_with("/profile"))
     {
         return Access::Public;
-    }
-
-    // registering a replication peer hands out a data feed, so admin only
-    if route.starts_with("/api/v1/replication/peers") {
-        return Access::Admin;
     }
 
     Access::Write
@@ -1187,7 +1170,6 @@ mod tests {
         for (method, path) in [
             (Method::POST, "/api/v1/datasets/x/webhooks"),
             (Method::DELETE, "/api/v1/webhooks/x"),
-            (Method::POST, "/api/v1/replication/peers"),
         ] {
             assert_eq!(classify(&method, path), Access::Admin, "{method} {path}");
         }
@@ -1202,14 +1184,12 @@ mod tests {
         }
     }
 
-    /// Delivery history and the replication feed are reads, but diagnostics and
-    /// bulk change data rather than map data.
+    /// Delivery history is a read, but diagnostics rather than map data.
     #[test]
     fn classify_diagnostic_reads_are_admin() {
-        for path in ["/api/v1/datasets/x/events", "/api/v1/replication/feed/x"] {
-            assert_eq!(classify(&Method::GET, path), Access::Admin, "GET {path}");
-            assert_eq!(classify(&Method::HEAD, path), Access::Admin, "HEAD {path}");
-        }
+        let path = "/api/v1/datasets/x/events";
+        assert_eq!(classify(&Method::GET, path), Access::Admin, "GET {path}");
+        assert_eq!(classify(&Method::HEAD, path), Access::Admin, "HEAD {path}");
 
         // lrs route events share the suffix but are map data
         assert_eq!(
@@ -1502,22 +1482,6 @@ mod tests {
         ] {
             assert_eq!(classify(&Method::GET, path), Access::Public, "GET {path}");
         }
-    }
-
-    /// Peer listing names endpoints and sync state, so GET is admin too.
-    #[test]
-    fn classify_replication_peers_is_admin() {
-        for method in [Method::GET, Method::HEAD, Method::OPTIONS, Method::POST] {
-            assert_eq!(
-                classify(&method, "/api/v1/replication/peers"),
-                Access::Admin,
-                "{method}"
-            );
-        }
-        assert_eq!(
-            classify(&Method::POST, "/api/v1/replication/peers/{id}/sync"),
-            Access::Admin
-        );
     }
 
     /// Topology reads are keyed by name, so visibility cannot bind them to a

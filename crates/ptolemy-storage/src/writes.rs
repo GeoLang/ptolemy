@@ -586,25 +586,48 @@ impl PgStore {
         geometry_wkb: &[u8],
     ) -> Result<Uuid, StoreError> {
         let id = Uuid::now_v7();
-        sqlx::query(
-            "WITH input AS (
-                 SELECT ST_Force2D(ST_GeomFromWKB($4, 4326)) AS geometry
+        // ST_AddMeasure spaces measures by degrees, which are not equal lengths in metres
+        let inserted = sqlx::query(
+            "WITH steps AS (
+                 SELECT path[1] AS vertex_number, geom AS vertex,
+                        ST_Distance(
+                            lag(geom::geography) OVER (ORDER BY path[1]),
+                            geom::geography
+                        ) AS step
+                 FROM ST_DumpPoints(ST_GeomFromWKB($4, 4326))
+             ), measures AS (
+                 SELECT vertex_number, vertex,
+                        COALESCE(SUM(step) OVER (ORDER BY vertex_number), 0) AS measure
+                 FROM steps
              ), measured AS (
-                 SELECT geometry, ST_Length(geometry::geography) AS total_length
-                 FROM input
+                 SELECT ST_SetSRID(
+                            ST_MakeLine(
+                                ST_MakePointM(ST_X(vertex), ST_Y(vertex), measure)
+                                ORDER BY vertex_number
+                            ),
+                            4326
+                        ) AS geometry,
+                        max(measure) AS total_length
+                 FROM measures
              )
              INSERT INTO routes (id, dataset_id, name, geometry, total_length)
-             SELECT $1, $2, $3,
-                    ST_AddMeasure(geometry, 0, total_length),
-                    total_length
-             FROM measured",
+             SELECT $1, $2, $3, geometry, total_length
+             FROM measured
+             WHERE total_length > 0
+               AND ST_GeometryType(ST_GeomFromWKB($4, 4326)) = 'ST_LineString'",
         )
         .bind(id)
         .bind(grant.id())
         .bind(name)
         .bind(geometry_wkb)
         .execute(&self.pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            return Err(StoreError::Conflict(
+                "a route needs a LineString geometry longer than 0 m".into(),
+            ));
+        }
         Ok(id)
     }
 
@@ -886,32 +909,6 @@ impl PgStore {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
-    }
-
-    /// `grant` is on the branch the conflict belongs to, and the branch is part
-    /// of the WHERE clause, so a conflict id from another branch matches nothing
-    /// and the caller gets the same 404 as for one that does not exist.
-    ///
-    /// `Ok(None)` is no such conflict on that branch. An `Err` also covers the
-    /// instance where `merge_conflicts` was never created, which the caller
-    /// reports rather than failing.
-    pub async fn resolve_merge_conflict(
-        &self,
-        grant: &WriteGrant,
-        conflict_id: Uuid,
-        resolution: &str,
-    ) -> Result<Option<Uuid>, StoreError> {
-        let row = sqlx::query_scalar(
-            "UPDATE merge_conflicts SET resolved = true, resolution = $2, resolved_at = now()
-             WHERE id = $1 AND branch_id = $3
-             RETURNING feature_id",
-        )
-        .bind(conflict_id)
-        .bind(resolution)
-        .bind(grant.id())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
     }
 }
 

@@ -17,6 +17,8 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use crate::auth::route_template;
+
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 
 /// Initialize the Prometheus metrics recorder. Safe to call multiple times (idempotent).
@@ -33,7 +35,9 @@ pub fn init_metrics() -> PrometheusHandle {
 /// Middleware that records request duration and status code.
 pub async fn metrics_middleware(request: Request, next: Next) -> Response {
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let path = route_template(request.extensions())
+        .unwrap_or("unmatched")
+        .to_owned();
     let start = Instant::now();
 
     let response = next.run(request).await;
@@ -43,7 +47,7 @@ pub async fn metrics_middleware(request: Request, next: Next) -> Response {
 
     let labels = [
         ("method", method.to_string()),
-        ("path", normalize_path(&path)),
+        ("path", path),
         ("status", status),
     ];
 
@@ -70,20 +74,4 @@ async fn metrics_handler(handle: PrometheusHandle) -> impl IntoResponse {
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
         output,
     )
-}
-
-/// Normalize paths to collapse UUIDs into `{id}` for sensible cardinality.
-fn normalize_path(path: &str) -> String {
-    let segments: Vec<&str> = path.split('/').collect();
-    segments
-        .iter()
-        .map(|s| {
-            if s.len() == 36 && s.chars().filter(|c| *c == '-').count() == 4 {
-                "{id}"
-            } else {
-                s
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
 }

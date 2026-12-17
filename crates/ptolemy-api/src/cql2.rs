@@ -107,6 +107,7 @@ async fn cql2_filter(
         "SELECT id, dataset_id, properties, ST_AsGeoJSON(geometry)::jsonb as geojson
          FROM {source} f
          WHERE branch_id = $1 AND ({where_clause})
+         ORDER BY id
          LIMIT ${limit_param} OFFSET ${offset_param}"
     );
 
@@ -526,12 +527,6 @@ async fn tile_matrix_sets() -> Json<serde_json::Value> {
                 "title": "Google Maps Compatible",
                 "uri": "http://www.opengis.net/def/tilematrixset/OGC/1.0/WebMercatorQuad",
                 "crs": "http://www.opengis.net/def/crs/EPSG/0/3857"
-            },
-            {
-                "id": "WorldCRS84Quad",
-                "title": "CRS84 for the World",
-                "uri": "http://www.opengis.net/def/tilematrixset/OGC/1.0/WorldCRS84Quad",
-                "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84"
             }
         ]
     }))
@@ -554,17 +549,6 @@ async fn tile_matrix_set(Path(tms): Path<String>) -> Result<Json<serde_json::Val
                 "matrixHeight": 1u64 << z,
             })).collect::<Vec<_>>(),
         }))),
-        "WorldCRS84Quad" => Ok(Json(serde_json::json!({
-            "id": "WorldCRS84Quad",
-            "title": "CRS84 for the World",
-            "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
-            "tileMatrices": (0..18).map(|z| serde_json::json!({
-                "id": z.to_string(),
-                "scaleDenominator": 279541132.0 / (1u64 << z) as f64,
-                "tileWidth": 256,
-                "tileHeight": 256,
-            })).collect::<Vec<_>>(),
-        }))),
         _ => Err(Cql2Error::Bad(format!("unknown tile matrix set: {tms}"))),
     }
 }
@@ -582,24 +566,19 @@ struct TileParams {
 
 async fn ogc_tile(
     State(store): State<AppState>,
-    Path((dataset_id, _tms, z, x, y)): Path<(Uuid, String, i32, i32, i32)>,
+    Path((dataset_id, tms, z, x, y)): Path<(Uuid, String, i32, i32, i32)>,
 ) -> Result<axum::response::Response, Cql2Error> {
-    // the branch join lives in ptolemy's own database, so an external dataset
-    // gets a query that only touches the team's relation
-    let external = store.external_for_dataset(dataset_id).await?;
+    if tms != "WebMercatorQuad" {
+        return Err(Cql2Error::Bad(format!("unknown tile matrix set: {tms}")));
+    }
     // the tile envelope is in 3857 and the exposed geometry in 4326, so the
     // comparison happens in 4326 and only the MVT projection uses 3857. Passing
     // the envelope straight to ST_Intersects made every call fail on mixed SRIDs.
     const TILE_4326: &str = "ST_Transform(ST_TileEnvelope($2, $3, $4), 4326)";
-    let from_clause = match &external {
-        None => {
-            "features f JOIN branches b ON f.branch_id = b.id WHERE b.dataset_id = $1".to_string()
-        }
-        Some(ext) => format!(
-            "{} f WHERE f.dataset_id = $1",
-            ext.features_subquery("NULL", Some(TILE_4326))
-        ),
-    };
+    let main_branch = store.main_branch(dataset_id).await?;
+    let (external, source) = store
+        .features_source_overlapping(main_branch, "$1", Some(TILE_4326))
+        .await?;
     let sql = format!(
         "SELECT ST_AsMVT(tile, 'default', {MVT_TILE_EXTENT}, 'geom') as mvt
          FROM (
@@ -608,13 +587,13 @@ async fn ogc_tile(
                 ST_TileEnvelope($2, $3, $4),
                 {MVT_TILE_EXTENT}, 64, true
             ) as geom, f.properties
-            FROM {from_clause}
-              AND ST_Intersects(f.geometry, {TILE_4326})
+            FROM {source} f
+            WHERE ST_Intersects(f.geometry, {TILE_4326})
          ) tile
          WHERE geom IS NOT NULL"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(dataset_id)
+        .bind(main_branch)
         .bind(z)
         .bind(x)
         .bind(y)
