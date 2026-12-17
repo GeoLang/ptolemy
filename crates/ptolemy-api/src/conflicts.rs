@@ -346,12 +346,21 @@ struct VisualResolveRequest {
 #[serde(deny_unknown_fields)]
 struct VisualResolution {
     feature_id: Uuid,
-    /// "ours", "theirs", "custom", "delete", "auto_merge"
-    strategy: String,
+    strategy: Strategy,
     #[serde(default)]
     custom_geometry_wkb_hex: Option<String>,
     #[serde(default)]
     custom_properties: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Strategy {
+    Ours,
+    Theirs,
+    Custom,
+    Delete,
+    AutoMerge,
 }
 
 async fn resolve_and_merge(
@@ -402,36 +411,32 @@ async fn resolve_and_merge(
                 "success": false,
             })));
         };
-        match res.strategy.as_str() {
-            "ours" => final_ops.push(ours.clone()),
-            "theirs" => final_ops.push(theirs.clone()),
-            "delete" => final_ops.push(DiffOp::Delete { feature_id: fid }),
-            "auto_merge" => {
-                // Take geometry from theirs, merge properties
-                let geom = op_wkb(theirs).map(|w| w.to_vec());
-                let mut merged_props = get_op_props(ours);
-                if let Some(theirs_obj) = get_op_props(theirs).as_object()
-                    && let Some(ours_obj) = merged_props.as_object_mut()
-                {
-                    for (k, v) in theirs_obj {
-                        ours_obj.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
-                }
-                final_ops.push(DiffOp::Update {
-                    feature_id: fid,
-                    geometry_wkb: geom,
-                    properties: Some(merged_props),
-                    // the geometry is theirs wholesale, so its original is too
-                    native: op_native(theirs).cloned(),
-                    valid_from: None,
-                    valid_to: None,
-                });
+        match res.strategy {
+            Strategy::Ours => final_ops.push(ours.clone()),
+            Strategy::Theirs => final_ops.push(theirs.clone()),
+            Strategy::Delete => final_ops.push(DiffOp::Delete { feature_id: fid }),
+            Strategy::AutoMerge => {
+                let merged = ptolemy_storage::merge_updates(ours, theirs, sides.at_base.get(&fid))
+                    .ok_or_else(|| {
+                        ConflictError::BadRequest(format!(
+                            "auto_merge cannot combine feature {fid}: one side added or deleted \
+                             it, or both changed its geometry or its validity times. Use ours, \
+                             theirs, delete or custom"
+                        ))
+                    })?;
+                final_ops.push(merged.op);
             }
-            "custom" => {
+            Strategy::Custom => {
                 let wkb = res
                     .custom_geometry_wkb_hex
                     .as_ref()
-                    .and_then(|h| hex::decode(h).ok());
+                    .map(hex::decode)
+                    .transpose()
+                    .map_err(|error| {
+                        ConflictError::BadRequest(format!(
+                            "custom_geometry_wkb_hex of feature {fid} is not hex: {error}"
+                        ))
+                    })?;
                 final_ops.push(DiffOp::Update {
                     feature_id: fid,
                     geometry_wkb: wkb,
@@ -441,10 +446,6 @@ async fn resolve_and_merge(
                     valid_from: None,
                     valid_to: None,
                 });
-            }
-            _ => {
-                // Default: take ours
-                final_ops.push(ours.clone());
             }
         }
     }
@@ -496,13 +497,6 @@ fn op_wkb(op: &DiffOp) -> Option<&[u8]> {
     }
 }
 
-fn op_native(op: &DiffOp) -> Option<&ptolemy_core::NativeGeometry> {
-    match op {
-        DiffOp::Insert { native, .. } | DiffOp::Update { native, .. } => native.as_ref(),
-        DiffOp::Delete { .. } => None,
-    }
-}
-
 fn get_op_props(op: &DiffOp) -> serde_json::Value {
     match op {
         DiffOp::Insert { properties, .. } => properties.clone(),
@@ -536,6 +530,7 @@ async fn get_feature_base_geojson(store: &AppState, feature_id: Uuid) -> Option<
 // ─── Error Handling ─────────────────────────────────────────────────
 
 enum ConflictError {
+    BadRequest(String),
     Db(sqlx::Error),
     Store(ptolemy_storage::StoreError),
 }
@@ -555,6 +550,7 @@ impl From<ptolemy_storage::StoreError> for ConflictError {
 impl IntoResponse for ConflictError {
     fn into_response(self) -> axum::response::Response {
         let (status, message) = match self {
+            ConflictError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ConflictError::Db(e) => {
                 crate::errors::log_db_error("conflicts", &e);
                 (

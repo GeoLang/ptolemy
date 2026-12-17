@@ -314,7 +314,7 @@ const BODY: &[(&str, &str)] = &[
     ),
     (
         "POST /api/v1/branches/{target_id}/merge/{source_id}/resolve",
-        r#"{"resolutions":[{"feature_id":"{{features}}","strategy":"sweep"}],"author":"sweep"}"#,
+        r#"{"resolutions":[{"feature_id":"{{features}}","strategy":"ours"}],"author":"sweep"}"#,
     ),
     (
         "POST /api/v1/coverage/simulate",

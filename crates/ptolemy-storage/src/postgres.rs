@@ -3613,10 +3613,13 @@ pub fn merge_choice<'a>(
                 MergeChoice::Apply(ours)
             } else if op_matches_content(ours, at_base) {
                 MergeChoice::Apply(theirs)
-            } else if let Some(merged) = merge_disjoint_updates(ours, theirs, at_base) {
-                MergeChoice::ApplyMerged(merged)
             } else {
-                MergeChoice::Conflict { ours, theirs }
+                match merge_updates(ours, theirs, at_base) {
+                    Some(merged) if merged.keys_changed_by_both.is_empty() => {
+                        MergeChoice::ApplyMerged(merged.op)
+                    }
+                    _ => MergeChoice::Conflict { ours, theirs },
+                }
             }
         }
         (None, None) => MergeChoice::Nothing,
@@ -4025,14 +4028,20 @@ fn native_from_row(
     }
 }
 
-/// Combine two Updates that touched different attributes, or None if they
-/// both changed the same field, the geometry, or something else that cannot
-/// be auto-merged.
-fn merge_disjoint_updates(
+pub struct MergedUpdate {
+    pub op: DiffOp,
+    /// `op` has our value for these.
+    pub keys_changed_by_both: Vec<String>,
+}
+
+/// Combine two Updates, each property and the geometry from the side that
+/// changed it. None if either side is not an Update, or both moved the geometry
+/// or the validity times.
+pub fn merge_updates(
     ours: &DiffOp,
     theirs: &DiffOp,
     at_base: Option<&VersionContent>,
-) -> Option<DiffOp> {
+) -> Option<MergedUpdate> {
     let (
         DiffOp::Update {
             feature_id,
@@ -4076,19 +4085,22 @@ fn merge_disjoint_updates(
     )?
     .copied();
 
-    let properties = merge_properties(
+    let merged = merge_properties(
         ours_p.as_ref(),
         theirs_p.as_ref(),
         at_base.map(|b| &b.properties),
-    )?;
+    );
 
-    Some(DiffOp::Update {
-        feature_id: *feature_id,
-        geometry_wkb,
-        properties: Some(properties),
-        native,
-        valid_from,
-        valid_to,
+    Some(MergedUpdate {
+        op: DiffOp::Update {
+            feature_id: *feature_id,
+            geometry_wkb,
+            properties: Some(merged.properties),
+            native,
+            valid_from,
+            valid_to,
+        },
+        keys_changed_by_both: merged.keys_changed_by_both,
     })
 }
 
@@ -4107,18 +4119,24 @@ fn pick_side<'a, T: PartialEq>(
     }
 }
 
+struct MergedProperties {
+    properties: serde_json::Value,
+    keys_changed_by_both: Vec<String>,
+}
+
 fn merge_properties(
     ours: Option<&serde_json::Value>,
     theirs: Option<&serde_json::Value>,
     base: Option<&serde_json::Value>,
-) -> Option<serde_json::Value> {
+) -> MergedProperties {
+    let mut keys_changed_by_both = Vec::new();
     let ours_obj = ours.and_then(|v| v.as_object());
     let theirs_obj = theirs.and_then(|v| v.as_object());
     let base_obj = base.and_then(|v| v.as_object());
-    match (ours_obj, theirs_obj) {
-        (None, None) => Some(base.cloned().unwrap_or(serde_json::json!({}))),
-        (Some(a), None) => Some(serde_json::Value::Object(a.clone())),
-        (None, Some(b)) => Some(serde_json::Value::Object(b.clone())),
+    let properties = match (ours_obj, theirs_obj) {
+        (None, None) => base.cloned().unwrap_or(serde_json::json!({})),
+        (Some(a), None) => serde_json::Value::Object(a.clone()),
+        (None, Some(b)) => serde_json::Value::Object(b.clone()),
         (Some(a), Some(b)) => {
             let mut keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
             if let Some(base_obj) = base_obj {
@@ -4133,14 +4151,21 @@ fn merge_properties(
                     (a, b) if a == b => ov.or(tv),
                     (_, b) if ov == bv => b,
                     (a, _) if tv == bv => a,
-                    _ => return None,
+                    (a, _) => {
+                        keys_changed_by_both.push(key.clone());
+                        a
+                    }
                 };
                 if let Some(v) = chosen {
                     out.insert(key.clone(), v.clone());
                 }
             }
-            Some(serde_json::Value::Object(out))
+            serde_json::Value::Object(out)
         }
+    };
+    MergedProperties {
+        properties,
+        keys_changed_by_both,
     }
 }
 
@@ -4303,7 +4328,9 @@ mod merge_attribute_tests {
         };
         let ours = upd(json!({"name": "Central Park", "capacity": 100}));
         let theirs = upd(json!({"name": "Park", "capacity": 250}));
-        let merged = merge_disjoint_updates(&ours, &theirs, Some(&base)).unwrap();
+        let merged = merge_updates(&ours, &theirs, Some(&base)).unwrap();
+        assert!(merged.keys_changed_by_both.is_empty());
+        let merged = merged.op;
         let DiffOp::Update { properties, .. } = merged else {
             panic!("expected update");
         };
@@ -4323,7 +4350,10 @@ mod merge_attribute_tests {
         };
         let ours = upd(json!({"name": "A"}));
         let theirs = upd(json!({"name": "B"}));
-        assert!(merge_disjoint_updates(&ours, &theirs, Some(&base)).is_none());
+        assert!(matches!(
+            merge_choice(Some(&ours), Some(&theirs), Some(&base)),
+            MergeChoice::Conflict { .. }
+        ));
     }
 }
 

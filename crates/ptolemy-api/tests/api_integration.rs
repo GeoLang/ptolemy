@@ -1521,6 +1521,132 @@ async fn test_resolve_target_side_delete_propagates_as_delete() {
     );
 }
 
+/// A feature edited on `main` and on a fork of it, as (main, fork, feature).
+async fn diverged_feature(
+    app: &axum::Router,
+    base: Value,
+    on_main: Value,
+    on_fork: Value,
+) -> (Uuid, Uuid, Uuid) {
+    let ds_id = create_dataset(app).await;
+    let main_id = create_branch(app, ds_id, "main").await;
+    let feature = Uuid::now_v7();
+    let edit = |kind: &str, content: &Value| {
+        let mut op = content.clone();
+        op["type"] = json!(kind);
+        op["feature_id"] = json!(feature.to_string());
+        json!([op])
+    };
+    commit_features(app, main_id, edit("insert", &base)).await;
+    let fork_id = create_fork(app, ds_id, "fork", main_id).await;
+    commit_features(app, fork_id, edit("update", &on_fork)).await;
+    commit_features(app, main_id, edit("update", &on_main)).await;
+    (main_id, fork_id, feature)
+}
+
+async fn resolve_one(
+    app: &axum::Router,
+    target_id: Uuid,
+    source_id: Uuid,
+    resolution: Value,
+) -> (StatusCode, Value) {
+    post_json(
+        app,
+        &format!("/api/v1/branches/{target_id}/merge/{source_id}/resolve"),
+        json!({"resolutions": [resolution], "author": "test"}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_auto_merge_keeps_the_edits_of_both_sides() {
+    let (app, _) = setup_app().await;
+    let (main_id, fork_id, feature) = diverged_feature(
+        &app,
+        json!({"geometry_wkb_hex": point_wkb(1.0, 1.0),
+               "properties": {"name": "base", "lanes": 2, "surface": "gravel", "toll": true}}),
+        json!({"geometry_wkb_hex": point_wkb(5.0, 5.0),
+               "properties": {"name": "main", "lanes": 2, "surface": "gravel", "toll": true}}),
+        json!({"geometry_wkb_hex": point_wkb(1.0, 1.0),
+               "properties": {"name": "fork", "lanes": 4, "surface": "gravel", "lit": true}}),
+    )
+    .await;
+
+    let (status, body) = resolve_one(
+        &app,
+        main_id,
+        fork_id,
+        json!({"feature_id": feature.to_string(), "strategy": "auto_merge"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, body) = get_json(&app, &format!("/api/v1/branches/{main_id}/features")).await;
+    let merged = &body["features"][0];
+    assert_eq!(
+        merged["properties"],
+        json!({"name": "main", "lanes": 4, "surface": "gravel", "lit": true}),
+        "{body}"
+    );
+    assert_eq!(
+        merged["geometry_wkb"],
+        json!(hex::decode(point_wkb(5.0, 5.0)).unwrap()),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn test_auto_merge_refuses_a_geometry_moved_on_both_sides() {
+    let (app, _) = setup_app().await;
+    let at = |x: f64| json!({"geometry_wkb_hex": point_wkb(x, 1.0), "properties": {"name": "a"}});
+    let (main_id, fork_id, feature) = diverged_feature(&app, at(1.0), at(2.0), at(3.0)).await;
+
+    let (status, body) = resolve_one(
+        &app,
+        main_id,
+        fork_id,
+        json!({"feature_id": feature.to_string(), "strategy": "auto_merge"}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("auto_merge"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_refuses_an_unknown_strategy_and_a_geometry_that_is_not_hex() {
+    let (app, _) = setup_app().await;
+    let named =
+        |name: &str| json!({"geometry_wkb_hex": point_wkb(1.0, 1.0), "properties": {"name": name}});
+    let (main_id, fork_id, feature) =
+        diverged_feature(&app, named("base"), named("main"), named("fork")).await;
+
+    let (status, body) = resolve_one(
+        &app,
+        main_id,
+        fork_id,
+        json!({"feature_id": feature.to_string(), "strategy": "thiers"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, body) = resolve_one(
+        &app,
+        main_id,
+        fork_id,
+        json!({"feature_id": feature.to_string(), "strategy": "custom",
+               "custom_geometry_wkb_hex": "not hex", "custom_properties": {"name": "custom"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (_, body) = get_json(&app, &format!("/api/v1/branches/{main_id}/features")).await;
+    assert_eq!(body["features"][0]["properties"]["name"], "main", "{body}");
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // OGC API Features Tests
 // ═══════════════════════════════════════════════════════════════════════

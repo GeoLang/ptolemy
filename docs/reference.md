@@ -210,7 +210,10 @@ Three-way merge from the common ancestor:
    precision counts. There is no tolerance.
 
 Conflicts can be resolved through `/api/v1/branches/{target}/merge/{source}/resolve`,
-per feature `ours`, `theirs`, `custom`, `delete` or `auto_merge`.
+per feature `ours`, `theirs`, `custom`, `delete` or `auto_merge`. `ours` is the target.
+`auto_merge` takes each property and the geometry from the side that changed it, and the
+target's value for a property both sides changed. It answers `400` when both sides changed
+the geometry or the validity times, or one side deleted the feature.
 
 A merge or a resolve answers `409` when the target gets a commit while it runs.
 Send it again.

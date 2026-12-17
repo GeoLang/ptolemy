@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: **`auto_merge` keeps the edits of both sides**. It kept the target's old
+  value of a property only the source had changed, and undid a geometry change made
+  on the target. A property both sides changed keeps the target's value. An unknown
+  strategy was taken as `ours` and a custom geometry that is not hex was dropped.
+  Both are now refused.
 - 2026-12-17: **ArcGIS attachment writes check the branch permission**. A user with
   write on the dataset but not on `main` could add, replace and delete attachments
   there. A user with write on `main` alone now can, as on the native route.
