@@ -6,6 +6,20 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: **a merge no longer overwrites a commit that lands while it
+  runs**. Merge, conflict resolve, QGIS push, sync push with a
+  `base_changeset`, ArcGIS `applyEdits` with updates and geometry repair now
+  answer `409` when the branch got a newer commit after they read it.
+- 2026-12-17: **compacting a branch keeps the versions its forks read**. It
+  deleted every version past the kept count, so features disappeared from
+  branches forked earlier. Versions a fork or a merge reads now stay.
+- 2026-12-17: **a feature inserted and then edited on a branch can be merged**.
+  The diff listed it as an update and the merge answered `500`. The diff now
+  lists an insert. Updating a feature the branch does not have answers `404`
+  instead of `500`.
+- 2026-12-17: **`fork_from_branch` must be a branch of the same dataset**. It
+  took any branch id, so a caller could copy a dataset they cannot read.
+  Another dataset's branch now answers `404`.
 - 2026-11-04: **webhooks refuse private addresses**. A subscription could name
   any http or https url, so the delivery worker posted to loopback, private and
   cloud metadata addresses and followed redirects. `POST

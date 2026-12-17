@@ -457,12 +457,15 @@ async fn resolve_and_merge(
     });
 
     let changeset = store
-        .commit_merge(
+        .commit_onto(
             target_id,
             &message,
             actor.or_body(&req.author),
             &final_ops,
-            Some(source_head),
+            ptolemy_storage::CommitParents {
+                expected_head: ptolemy_storage::ExpectedHead::At(Some(target_head)),
+                merge_parent: Some(source_head),
+            },
             &actor.writer(),
         )
         .await?;

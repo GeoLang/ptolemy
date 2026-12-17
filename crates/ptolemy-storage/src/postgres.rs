@@ -1165,20 +1165,30 @@ impl PgStore {
         operations: &[DiffOp],
         writer: &Writer,
     ) -> Result<Changeset, StoreError> {
-        self.commit_merge(branch_id, message, author, operations, None, writer)
+        let parents = CommitParents {
+            expected_head: ExpectedHead::Any,
+            merge_parent: None,
+        };
+        self.commit_onto(branch_id, message, author, operations, parents, writer)
             .await
     }
 
-    /// A commit that also records `merge_parent`, the source branch head it
+    /// A commit refused when the branch head is not `expected_head`, so a commit
+    /// that landed after the caller read the branch is never overwritten.
+    ///
+    /// It also records `merge_parent`, the source branch head it
     /// brought in. Every later merge base walk sees that head as reached, so
     /// merging the same branch again starts from it instead of from the fork.
-    pub async fn commit_merge(
+    pub async fn commit_onto(
         &self,
         branch_id: Uuid,
         message: &str,
         author: &str,
         operations: &[DiffOp],
-        merge_parent: Option<Uuid>,
+        CommitParents {
+            expected_head,
+            merge_parent,
+        }: CommitParents,
         writer: &Writer,
     ) -> Result<Changeset, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1213,6 +1223,14 @@ impl PgStore {
                     return Err(denied_branch(branch_id));
                 }
             }
+        }
+
+        if let ExpectedHead::At(expected) = expected_head
+            && expected != parent_id
+        {
+            return Err(StoreError::Conflict(format!(
+                "branch {branch_id} has a newer commit, read it again and retry"
+            )));
         }
 
         // Create changeset.
@@ -1277,63 +1295,32 @@ impl PgStore {
                     valid_to,
                 } => {
                     // fill omitted fields from this branch's own chain, never other branches
-                    let geom = if let Some(wkb) = geometry_wkb {
-                        wkb.clone()
-                    } else {
-                        let row = sqlx::query(
-                            "WITH RECURSIVE chain AS (
-                                SELECT id, parent_id FROM changesets WHERE id = $2
-                              UNION ALL
-                                SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
-                            )
-                            SELECT ST_AsBinary(fv.geometry) as geom FROM feature_versions fv
-                            JOIN chain ch ON fv.changeset_id = ch.id
-                            WHERE fv.feature_id = $1 AND fv.operation != 'delete'
-                            ORDER BY fv.id DESC LIMIT 1",
+                    let previous = sqlx::query(
+                        "WITH RECURSIVE chain AS (
+                            SELECT id, parent_id FROM changesets WHERE id = $2
+                          UNION ALL
+                            SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
                         )
-                        .bind(feature_id)
-                        .bind(changeset_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        row.get::<Vec<u8>, _>("geom")
-                    };
-                    let props = if let Some(p) = properties {
-                        p.clone()
-                    } else {
-                        let row = sqlx::query(
-                            "WITH RECURSIVE chain AS (
-                                SELECT id, parent_id FROM changesets WHERE id = $2
-                              UNION ALL
-                                SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
-                            )
-                            SELECT fv.properties FROM feature_versions fv
-                            JOIN chain ch ON fv.changeset_id = ch.id
-                            WHERE fv.feature_id = $1 AND fv.operation != 'delete'
-                            ORDER BY fv.id DESC LIMIT 1",
-                        )
-                        .bind(feature_id)
-                        .bind(changeset_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        row.get::<serde_json::Value, _>("properties")
-                    };
+                        SELECT ST_AsBinary(fv.geometry) as geom, fv.properties,
+                               fv.valid_from, fv.valid_to
+                        FROM feature_versions fv
+                        JOIN chain ch ON fv.changeset_id = ch.id
+                        WHERE fv.feature_id = $1 AND fv.operation != 'delete'
+                        ORDER BY fv.id DESC LIMIT 1",
+                    )
+                    .bind(feature_id)
+                    .bind(changeset_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("feature {feature_id} on branch {branch_id}"))
+                    })?;
+                    let geom = geometry_wkb.clone().unwrap_or_else(|| previous.get("geom"));
+                    let props = properties
+                        .clone()
+                        .unwrap_or_else(|| previous.get("properties"));
                     let (from, to) = if valid_from.is_none() && valid_to.is_none() {
-                        let row = sqlx::query(
-                            "WITH RECURSIVE chain AS (
-                                SELECT id, parent_id FROM changesets WHERE id = $2
-                              UNION ALL
-                                SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
-                            )
-                            SELECT fv.valid_from, fv.valid_to FROM feature_versions fv
-                            JOIN chain ch ON fv.changeset_id = ch.id
-                            WHERE fv.feature_id = $1 AND fv.operation != 'delete'
-                            ORDER BY fv.id DESC LIMIT 1",
-                        )
-                        .bind(feature_id)
-                        .bind(changeset_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        (row.get("valid_from"), row.get("valid_to"))
+                        (previous.get("valid_from"), previous.get("valid_to"))
                     } else {
                         (*valid_from, *valid_to)
                     };
@@ -1692,6 +1679,16 @@ impl PgStore {
             .await?
         };
 
+        let updated: Vec<Uuid> = rows
+            .iter()
+            .filter(|row| row.get::<String, _>("operation") == "update")
+            .map(|row| row.get("feature_id"))
+            .collect();
+        let held_at_start = match from_changeset {
+            Some(from_id) => self.contents_at(from_id, &updated).await?,
+            None => std::collections::HashMap::new(),
+        };
+
         let operations = rows
             .into_iter()
             .map(|row| {
@@ -1700,18 +1697,18 @@ impl PgStore {
                 // carried so replaying this diff (merge) keeps the original
                 let native = native_from_row(&row, "native_wkb", "native_srid", "native_crs_wkt");
                 match op.as_str() {
-                    "insert" => DiffOp::Insert {
+                    "update" if held_at_start.contains_key(&feature_id) => DiffOp::Update {
                         feature_id,
-                        geometry_wkb: row.get("geometry_wkb"),
-                        properties: row.get("properties"),
+                        geometry_wkb: Some(row.get("geometry_wkb")),
+                        properties: Some(row.get("properties")),
                         native,
                         valid_from: row.get("valid_from"),
                         valid_to: row.get("valid_to"),
                     },
-                    "update" => DiffOp::Update {
+                    "insert" | "update" => DiffOp::Insert {
                         feature_id,
-                        geometry_wkb: Some(row.get("geometry_wkb")),
-                        properties: Some(row.get("properties")),
+                        geometry_wkb: row.get("geometry_wkb"),
+                        properties: row.get("properties"),
                         native,
                         valid_from: row.get("valid_from"),
                         valid_to: row.get("valid_to"),
@@ -1914,12 +1911,15 @@ impl PgStore {
 
         // No conflicts — create merge commit on target branch
         let changeset = self
-            .commit_merge(
+            .commit_onto(
                 target_branch_id,
                 &format!("Merge branch '{}' into '{}'", source.name, target.name),
                 author,
                 &merged_ops,
-                Some(source_head),
+                CommitParents {
+                    expected_head: ExpectedHead::At(Some(target_head)),
+                    merge_parent: Some(source_head),
+                },
                 writer,
             )
             .await?;
@@ -2545,6 +2545,7 @@ impl PgStore {
         author: &str,
         writer: &Writer,
     ) -> Result<Option<(Changeset, usize)>, StoreError> {
+        let head = self.get_branch(branch_id).await?.head;
         // Find features with invalid geometries
         let rows = sqlx::query(
             "WITH RECURSIVE chain AS (
@@ -2589,11 +2590,15 @@ impl PgStore {
 
         let count = ops.len();
         let changeset = self
-            .commit(
+            .commit_onto(
                 branch_id,
                 &format!("Auto-repair: fixed {} invalid geometries", count),
                 author,
                 &ops,
+                CommitParents {
+                    expected_head: ExpectedHead::At(head),
+                    merge_parent: None,
+                },
                 writer,
             )
             .await?;
@@ -3404,17 +3409,45 @@ impl PgStore {
         .execute(&self.pool)
         .await?;
 
-        // Delete old versions, keeping the N most recent per feature
+        // Delete old versions, keeping the N most recent per feature and any version
+        // a fork or a merge still reads from this branch's history
         let deleted = sqlx::query(
-            "WITH ranked AS (
-                SELECT fv.id,
-                    ROW_NUMBER() OVER (PARTITION BY fv.feature_id ORDER BY fv.created_at DESC, fv.id DESC) as rn
+            "WITH RECURSIVE chain AS (
+                SELECT c.id, c.parent_id, c.branch_id, 0 AS commits_after
+                FROM changesets c JOIN branches b ON b.head = c.id
+                WHERE b.id = $1
+              UNION ALL
+                SELECT c.id, c.parent_id, c.branch_id, ch.commits_after + 1
+                FROM changesets c JOIN chain ch ON ch.parent_id = c.id
+            ),
+            own AS (SELECT id, commits_after FROM chain WHERE branch_id = $1),
+            read_by_other_branches AS (
+                SELECT own.commits_after FROM own
+                WHERE EXISTS (SELECT 1 FROM branches b WHERE b.head = own.id AND b.id <> $1)
+                   OR EXISTS (SELECT 1 FROM changesets c
+                              WHERE c.parent_id = own.id AND c.branch_id <> $1)
+                   OR EXISTS (SELECT 1 FROM changesets c WHERE c.merge_parent_id = own.id)
+            ),
+            ranked AS (
+                SELECT fv.id, own.commits_after,
+                    ROW_NUMBER() OVER newest_first AS rn,
+                    LAG(own.commits_after) OVER newest_first AS next_version_commits_after
                 FROM feature_versions fv
-                JOIN changesets c ON fv.changeset_id = c.id
-                WHERE c.branch_id = $1
+                JOIN own ON fv.changeset_id = own.id
+                WINDOW newest_first AS (
+                    PARTITION BY fv.feature_id ORDER BY fv.created_at DESC, fv.id DESC
+                )
             )
             DELETE FROM feature_versions
-            WHERE id IN (SELECT id FROM ranked WHERE rn > $2)",
+            WHERE id IN (
+                SELECT r.id FROM ranked r
+                WHERE r.rn > $2
+                  AND NOT EXISTS (
+                      SELECT 1 FROM read_by_other_branches o
+                      WHERE o.commits_after <= r.commits_after
+                        AND o.commits_after > r.next_version_commits_after
+                  )
+            )",
         )
         .bind(branch_id)
         .bind(keep_latest)
@@ -3504,6 +3537,18 @@ pub struct AuditEntry {
 }
 
 // ─── Merge types ────────────────────────────────────────────────────]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedHead {
+    Any,
+    At(Option<Uuid>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CommitParents {
+    pub expected_head: ExpectedHead,
+    pub merge_parent: Option<Uuid>,
+}
+
 #[derive(Debug)]
 pub enum MergeResult {
     Success(Changeset),

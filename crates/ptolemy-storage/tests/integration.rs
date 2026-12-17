@@ -9,6 +9,7 @@ use ptolemy_core::dataset::{Dataset, GeometryType};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
 use ptolemy_storage::permission::{Reader, Writer};
 use ptolemy_storage::postgres::{MergeResult, PgStore};
+use ptolemy_storage::{CommitParents, ExpectedHead, StoreError};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
@@ -1477,6 +1478,207 @@ async fn test_diff_round_trip_after_merge() {
         snapshot(&store, main.id).await,
         "diff(a,b) applied to a must equal b"
     );
+}
+
+fn insert_named(feature_id: Uuid, name: &str) -> DiffOp {
+    DiffOp::Insert {
+        feature_id,
+        geometry_wkb: point_wkb(0.0, 0.0),
+        properties: json!({"name": name}),
+        native: None,
+        valid_from: None,
+        valid_to: None,
+    }
+}
+
+fn rename(feature_id: Uuid, name: &str) -> DiffOp {
+    DiffOp::Update {
+        feature_id,
+        geometry_wkb: None,
+        properties: Some(json!({"name": name})),
+        native: None,
+        valid_from: None,
+        valid_to: None,
+    }
+}
+
+async fn commit_one(store: &PgStore, branch_id: Uuid, operation: DiffOp) -> Uuid {
+    store
+        .commit(branch_id, "edit", "alice", &[operation], &W)
+        .await
+        .unwrap()
+        .id
+}
+
+async fn name_on(store: &PgStore, branch_id: Uuid, feature_id: Uuid) -> serde_json::Value {
+    snapshot(store, branch_id).await[&feature_id].1["name"].clone()
+}
+
+#[tokio::test]
+async fn test_merge_brings_in_a_feature_inserted_and_then_edited_on_the_source() {
+    let store = setup().await;
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let fork_point = commit_one(&store, main.id, insert_named(Uuid::now_v7(), "base")).await;
+    let dev = fork_branch(&store, ds.id, main.id, "dev").await;
+
+    let added = Uuid::now_v7();
+    commit_one(&store, dev.id, insert_named(added, "draft")).await;
+    let dev_head = commit_one(&store, dev.id, rename(added, "final")).await;
+
+    let diff = store.diff(Some(fork_point), dev_head).await.unwrap();
+    assert!(
+        matches!(diff.operations[..], [DiffOp::Insert { feature_id, .. }] if feature_id == added),
+        "{:?}",
+        diff.operations
+    );
+    let merged = store.merge(dev.id, main.id, "alice", &W).await.unwrap();
+    assert!(matches!(merged, MergeResult::Success(_)), "{merged:?}");
+    assert_eq!(name_on(&store, main.id, added).await, "final");
+}
+
+#[tokio::test]
+async fn test_update_of_a_feature_the_branch_never_had_is_not_found() {
+    let store = setup().await;
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let head = commit_one(&store, main.id, insert_named(Uuid::now_v7(), "base")).await;
+
+    let refused = store
+        .commit(
+            main.id,
+            "edit",
+            "alice",
+            &[rename(Uuid::now_v7(), "ghost")],
+            &W,
+        )
+        .await;
+
+    assert!(
+        matches!(refused, Err(StoreError::NotFound(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        store.get_branch(main.id).await.unwrap().head,
+        Some(head),
+        "a refused commit leaves the head where it was"
+    );
+}
+
+#[tokio::test]
+async fn test_commit_onto_a_head_that_moved_is_a_conflict() {
+    let store = setup().await;
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let feature = Uuid::now_v7();
+    let read_head = commit_one(&store, main.id, insert_named(feature, "base")).await;
+    let newer_head = commit_one(&store, main.id, rename(feature, "newer")).await;
+    let commit_onto = async |head: Uuid| {
+        let parents = CommitParents {
+            expected_head: ExpectedHead::At(Some(head)),
+            merge_parent: None,
+        };
+        store
+            .commit_onto(
+                main.id,
+                "edit",
+                "bob",
+                &[rename(feature, "mine")],
+                parents,
+                &W,
+            )
+            .await
+    };
+
+    let refused = commit_onto(read_head).await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert_eq!(name_on(&store, main.id, feature).await, "newer");
+
+    commit_onto(newer_head).await.unwrap();
+    assert_eq!(name_on(&store, main.id, feature).await, "mine");
+}
+
+#[tokio::test]
+async fn test_merge_is_refused_when_a_commit_lands_while_it_runs() {
+    let store = std::sync::Arc::new(setup().await);
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    commit_one(&store, main.id, insert_named(Uuid::now_v7(), "base")).await;
+    let dev = fork_branch(&store, ds.id, main.id, "dev").await;
+    commit_one(&store, dev.id, insert_named(Uuid::now_v7(), "dev")).await;
+
+    let mut landing = store.read_pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM branches WHERE id = $1 FOR UPDATE")
+        .bind(main.id)
+        .fetch_one(&mut *landing)
+        .await
+        .unwrap();
+    let merge = tokio::spawn({
+        let store = store.clone();
+        async move { store.merge(dev.id, main.id, "alice", &W).await }
+    });
+    loop {
+        let merge_waits_for_branch: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted)")
+                .fetch_one(store.read_pool())
+                .await
+                .unwrap();
+        if merge_waits_for_branch {
+            break;
+        }
+        assert!(!merge.is_finished(), "the merge never took the branch lock");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let landed = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO changesets (id, branch_id, parent_id, message, author)
+         SELECT $1, id, head, 'landed first', 'bob' FROM branches WHERE id = $2",
+    )
+    .bind(landed)
+    .bind(main.id)
+    .execute(&mut *landing)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE branches SET head = $1 WHERE id = $2")
+        .bind(landed)
+        .bind(main.id)
+        .execute(&mut *landing)
+        .await
+        .unwrap();
+    landing.commit().await.unwrap();
+
+    let refused = merge.await.unwrap();
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert_eq!(store.get_branch(main.id).await.unwrap().head, Some(landed));
+}
+
+#[tokio::test]
+async fn test_compaction_keeps_the_versions_other_branches_read() {
+    let store = setup().await;
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let feature = Uuid::now_v7();
+    commit_one(&store, main.id, insert_named(feature, "v1")).await;
+    let unedited = fork_branch(&store, ds.id, main.id, "unedited").await;
+    commit_one(&store, main.id, rename(feature, "v2")).await;
+    commit_one(&store, main.id, rename(feature, "v3")).await;
+    let edited = fork_branch(&store, ds.id, main.id, "edited").await;
+    commit_one(&store, edited.id, insert_named(Uuid::now_v7(), "other")).await;
+    commit_one(&store, main.id, rename(feature, "v4")).await;
+    commit_one(&store, main.id, rename(feature, "v5")).await;
+
+    let result = store.compact_versions(main.id, 1, &W).await.unwrap();
+
+    assert_eq!(result.versions_removed, 2, "v2 and v4 have no reader");
+    assert_eq!(name_on(&store, unedited.id, feature).await, "v1");
+    assert_eq!(name_on(&store, edited.id, feature).await, "v3");
+    assert_eq!(name_on(&store, main.id, feature).await, "v5");
 }
 
 #[tokio::test]

@@ -1926,17 +1926,23 @@ async fn apply_edits(
         .collect::<Result<_, _>>()?;
     let mut named: Vec<i64> = update_ids.clone();
     named.extend(deletes.iter().copied());
+
+    // held past the commit, or a second batch reads the ids and attributes this one is changing
+    let mut oid_lock: Option<OidLock> = None;
+    if !adds.is_empty() || !updates.is_empty() {
+        oid_lock = Some(lock_oids(&store, layer.branch_id).await?);
+    }
+    let expected_head = if updates.is_empty() {
+        ptolemy_storage::ExpectedHead::Any
+    } else {
+        ptolemy_storage::ExpectedHead::At(store.get_branch(layer.branch_id).await?.head)
+    };
     let held = features_by_oid(&store, &layer, &named).await?;
 
     let mut ops: Vec<DiffOp> = Vec::new();
     let mut add_ids: Vec<i64> = Vec::new();
 
-    // held past the commit, so no second batch reads the highest id this one is
-    // about to raise. Nothing but an add reads it, so nothing else waits.
-    let mut oid_lock: Option<OidLock> = None;
-
     if !adds.is_empty() {
-        oid_lock = Some(lock_oids(&store, layer.branch_id).await?);
         let mut next = max_oid(&store, &layer).await? + 1;
         for feature in &adds {
             let mut properties = attributes_of(feature)?;
@@ -2013,11 +2019,15 @@ async fn apply_edits(
     }
 
     store
-        .commit(
+        .commit_onto(
             layer.branch_id,
             "arcgis applyEdits",
             actor.or_body("arcgis"),
             &ops,
+            ptolemy_storage::CommitParents {
+                expected_head,
+                merge_parent: None,
+            },
             &actor.writer(),
         )
         .await

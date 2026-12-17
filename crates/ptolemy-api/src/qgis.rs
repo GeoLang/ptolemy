@@ -629,11 +629,15 @@ async fn qgis_push(
     }
 
     let changeset = store
-        .commit(
+        .commit_onto(
             branch_id,
             &req.message,
             actor.or_body(&req.author),
             &ops,
+            ptolemy_storage::CommitParents {
+                expected_head: ptolemy_storage::ExpectedHead::At(branch.head),
+                merge_parent: None,
+            },
             &actor.writer(),
         )
         .await?;

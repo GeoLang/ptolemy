@@ -273,6 +273,11 @@ async fn create_branch(
     // If forking, copy the head from the source branch
     let head = if let Some(source_id) = req.fork_from_branch {
         let source = store.get_branch(source_id).await?;
+        if source.dataset_id != dataset_id {
+            return Err(
+                ptolemy_storage::StoreError::NotFound(format!("branch {source_id}")).into(),
+            );
+        }
         source.head
     } else {
         None

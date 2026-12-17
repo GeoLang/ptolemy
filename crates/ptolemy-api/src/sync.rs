@@ -276,12 +276,20 @@ async fn sync_push(
         })
         .collect();
 
+    let expected_head = match req.base_changeset {
+        Some(_) => ptolemy_storage::ExpectedHead::At(branch.head),
+        None => ptolemy_storage::ExpectedHead::Any,
+    };
     let changeset = store
-        .commit(
+        .commit_onto(
             req.branch_id,
             &req.message,
             actor.or_body(&req.author),
             &ops?,
+            ptolemy_storage::CommitParents {
+                expected_head,
+                merge_parent: None,
+            },
             &actor.writer(),
         )
         .await?;

@@ -212,6 +212,9 @@ Three-way merge from the common ancestor:
 Conflicts can be resolved through `/api/v1/branches/{target}/merge/{source}/resolve`,
 per feature `ours`, `theirs`, `custom`, `delete` or `auto_merge`.
 
+A merge or a resolve answers `409` when the target gets a commit while it runs.
+Send it again.
+
 ### Your data is PostGIS
 
 Every feature version is a row in `feature_versions` with a GiST-indexed
@@ -618,7 +621,7 @@ routes, whose callers are outside this codebase.
 | GET | `/api/v1/datasets/{id}` | Get dataset |
 | PATCH | `/api/v1/datasets/{id}` | Set dataset visibility (dataset admin) |
 | GET | `/api/v1/datasets/{id}/branches` | List branches |
-| POST | `/api/v1/datasets/{id}/branches` | Create branch, optionally from `fork_from_branch` |
+| POST | `/api/v1/datasets/{id}/branches` | Create branch, optionally from `fork_from_branch`, a branch of the same dataset |
 | GET | `/api/v1/branches/{id}` | Get branch |
 | GET | `/api/v1/branches/{id}/history` | Last 100 changesets |
 | GET | `/api/v1/branches/{id}/features` | List features, `cursor`, `limit` up to 10000, `valid_at` |
@@ -871,7 +874,7 @@ routes, whose callers are outside this codebase.
 | GET POST | `/api/v1/datasets/{id}/schema/migrations` | List schema migrations, or apply one |
 | GET | `/api/v1/datasets/{id}/schema/version` | Current schema version |
 | **Compaction** | | |
-| POST | `/api/v1/branches/{id}/compact` | Prune old feature versions, keeping the most recent per feature |
+| POST | `/api/v1/branches/{id}/compact` | Prune old feature versions, keeping the most recent per feature and any a fork or merge reads |
 | GET | `/api/v1/datasets/{id}/compaction-history` | What past compactions removed |
 | **Replication**, admin | | |
 | GET | `/api/v1/replication/feed/{branch_id}` | Ordered change feed a replica consumes |

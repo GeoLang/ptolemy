@@ -1241,6 +1241,23 @@ async fn test_cql2_filter() {
 }
 
 #[tokio::test]
+async fn test_fork_from_a_branch_of_another_dataset_is_not_found() {
+    let (app, _) = setup_app().await;
+    let source_dataset = create_dataset(&app).await;
+    let source_branch = create_branch(&app, source_dataset, "main").await;
+    let target_dataset = create_dataset(&app).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/datasets/{target_dataset}/branches"),
+        json!({"name": "copy", "created_by": "test", "fork_from_branch": source_branch}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
 async fn test_cql2_filter_sees_inherited_features_on_fork() {
     let (app, _) = setup_app().await;
     let ds_id = create_dataset(&app).await;
