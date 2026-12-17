@@ -385,6 +385,7 @@ async fn items(
     let pool = store.source_pool(external.as_ref()).await?;
 
     let features = if let Some(parts) = &bbox {
+        // ST_Intersects raises on mixed srids, and external relations can have srid 0
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, properties
@@ -392,6 +393,8 @@ async fn items(
             WHERE operation != 'delete'
               AND geometry IS NOT NULL
               AND geometry && {envelope_4326}
+              AND ST_Intersects(ST_SetSRID(geometry, {STORAGE_SRID}), {envelope_4326})
+            ORDER BY feature_id
             LIMIT $6 OFFSET $7"
         )))
         .bind(branch_id)
@@ -409,6 +412,7 @@ async fn items(
             SELECT feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, properties
             FROM {source}
             WHERE operation != 'delete'
+            ORDER BY feature_id
             LIMIT $2 OFFSET $3"
         )))
         .bind(branch_id)

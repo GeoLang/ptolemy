@@ -1728,6 +1728,90 @@ async fn test_ogc_items_bbox_crs() {
 }
 
 #[tokio::test]
+async fn test_ogc_items_bbox_keeps_what_crosses_the_box() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let around_the_box = vec![
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (100.0, 80.0),
+        (0.0, 80.0),
+        (0.0, 0.0),
+    ];
+    // this triangle's envelope covers the box, its area stays below it
+    let beside_the_box = vec![(0.0, 0.0), (100.0, 0.0), (0.0, 10.0), (0.0, 0.0)];
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            {
+                "type": "insert",
+                "geometry_wkb_hex": polygon_wkb(&[around_the_box]),
+                "properties": {"name": "around"}
+            },
+            {
+                "type": "insert",
+                "geometry_wkb_hex": polygon_wkb(&[beside_the_box]),
+                "properties": {"name": "beside"}
+            }
+        ]),
+    )
+    .await;
+
+    let (status, body) = get_json(
+        &app,
+        &format!("/api/v1/ogc/collections/{dataset_id}/items?bbox=60,8,61,9"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<&str> = body["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| feature["properties"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["around"], "{body}");
+}
+
+#[tokio::test]
+async fn test_ogc_items_page_in_feature_id_order() {
+    let (app, state) = setup_app().await;
+    // postgres reads this table in row order, and the md5 feature ids are in another order
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS ext_pages CASCADE;
+         CREATE TABLE ext_pages (id integer PRIMARY KEY, geom geometry(Point, 4326));
+         INSERT INTO ext_pages (id, geom)
+           SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 25) i;",
+    )
+    .execute(state.external_pool().await.unwrap())
+    .await
+    .unwrap();
+    let (status, body) = register_external(&app, "ext_pages", "id", "geom").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let dataset_id = body["id"].as_str().unwrap();
+
+    for bbox in ["", "&bbox=-1,-1,30,30"] {
+        let mut ids = Vec::new();
+        for offset in [0, 10, 20] {
+            let (status, body) = get_json(
+                &app,
+                &format!(
+                    "/api/v1/ogc/collections/{dataset_id}/items?limit=10&offset={offset}{bbox}"
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            for feature in body["features"].as_array().unwrap() {
+                ids.push(feature["id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(ids.len(), 25, "{bbox}");
+        assert!(ids.is_sorted_by(|a, b| a < b), "{bbox}: {ids:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_ogc_items_rejects_unsupported_crs() {
     let (app, _) = setup_app().await;
     let dataset_id = crs_dataset(&app).await;
@@ -10308,6 +10392,160 @@ async fn test_import_csv_is_readable_on_the_branch() {
     assert_eq!(features[0]["properties"]["height"], 10.0);
     assert_eq!(features[0]["geometry"]["coordinates"], json!([1.5, 2.5]));
     assert_eq!(features[1]["geometry"]["coordinates"], json!([3.5, 4.5]));
+}
+
+#[tokio::test]
+async fn test_import_csv_keeps_quoted_commas_and_codes() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/import/csv"),
+        json!({"csv": concat!(
+            "id,pop,code,reading,note,longitude,latitude\n",
+            "1,\"1,234\",00123,NaN,\"two\nlines, \"\"quoted\"\"\",-79,43\n",
+            "2,1,234,00124,1.5,unquoted comma,-79,43\n",
+            "3,5,00125,2.5,,NaN,43\n",
+        )}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 1, "{body}");
+    assert_eq!(
+        body["errors"],
+        json!([
+            "row 2: more columns than the header",
+            "row 3: invalid longitude"
+        ]),
+        "{body}"
+    );
+
+    let features = exported_features(&app, branch_id).await;
+    assert_eq!(features.len(), 1);
+    assert_eq!(features[0]["geometry"]["coordinates"], json!([-79, 43]));
+    let properties = &features[0]["properties"];
+    assert_eq!(properties["id"], 1.0);
+    assert_eq!(properties["pop"], "1,234");
+    assert_eq!(properties["code"], "00123");
+    assert_eq!(properties["reading"], "NaN");
+    assert_eq!(properties["note"], "two\nlines, \"quoted\"");
+}
+
+async fn exported_csv(app: &axum::Router, branch_id: Uuid) -> String {
+    let (status, bytes) = get_bytes(app, &format!("/api/v1/branches/{branch_id}/export/csv")).await;
+    assert_eq!(status, StatusCode::OK);
+    String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn test_exported_csv_imports_back_unchanged() {
+    let (app, _) = setup_app().await;
+    let source_dataset = create_dataset(&app).await;
+    let source = create_branch(&app, source_dataset, "main").await;
+    // wkb has no flag for an empty point, so postgis writes one as NaN NaN
+    let empty_point = point_wkb(f64::NAN, f64::NAN);
+    let triangle = polygon_wkb(&[vec![(0.0, 0.0), (4.0, 0.0), (0.0, 2.0), (0.0, 0.0)]]);
+    commit_features(
+        &app,
+        source,
+        json!([
+            {
+                "type": "insert",
+                "geometry_wkb_hex": point_wkb(-79.38318400000001, 43.65322600000001),
+                "properties": {"name": "Oak, \"old\"\n2nd line", "code": "00123", "floors": 3,
+                               "tags": ["a", "b"], "owner": null}
+            },
+            {
+                "type": "insert",
+                "geometry_wkb_hex": triangle,
+                "properties": {"name": "triangle"}
+            },
+            {
+                "type": "insert",
+                "geometry_wkb_hex": empty_point,
+                "properties": {"name": "unplaced"}
+            }
+        ]),
+    )
+    .await;
+
+    let csv = exported_csv(&app, source).await;
+    let target_dataset = create_dataset(&app).await;
+    let target = create_branch(&app, target_dataset, "main").await;
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{target}/import/csv"),
+        json!({"csv": csv}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 3, "{body}");
+    assert_eq!(body["skipped"], 0, "{body}");
+
+    let without_ids = |csv: &str| -> Vec<String> {
+        csv.lines()
+            .map(|line| line.split_once(',').unwrap().1.to_string())
+            .collect()
+    };
+    assert_eq!(
+        without_ids(&exported_csv(&app, target).await),
+        without_ids(&csv)
+    );
+    let content = |features: Vec<Value>| -> Vec<(Value, Value)> {
+        features
+            .into_iter()
+            .map(|feature| (feature["geometry"].clone(), feature["properties"].clone()))
+            .collect()
+    };
+    let exported = content(exported_features(&app, source).await);
+    assert_eq!(exported.len(), 3);
+    assert_eq!(content(exported_features(&app, target).await), exported);
+}
+
+#[tokio::test]
+async fn test_csv_row_with_no_geometry_is_never_placed_at_zero() {
+    let (app, state) = setup_app().await;
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS ext_unplaced CASCADE;
+         CREATE TABLE ext_unplaced (id integer PRIMARY KEY, geom geometry(Point, 4326));
+         INSERT INTO ext_unplaced (id, geom) VALUES
+           (1, ST_SetSRID(ST_MakePoint(10, 20), 4326)),
+           (2, NULL);",
+    )
+    .execute(state.external_pool().await.unwrap())
+    .await
+    .unwrap();
+    let (status, body) = register_external(&app, "ext_unplaced", "id", "geom").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let dataset_id = body["id"].as_str().unwrap();
+    let (_, branches) = get_json(&app, &format!("/api/v1/datasets/{dataset_id}/branches")).await;
+    let source = Uuid::parse_str(branches[0]["id"].as_str().unwrap()).unwrap();
+
+    let csv = exported_csv(&app, source).await;
+    let unplaced = csv
+        .lines()
+        .find(|line| line.contains(r#""id"": 2"#))
+        .unwrap_or_else(|| panic!("row 2 is not in {csv}"));
+    let after_id = unplaced.split_once(',').unwrap().1;
+    assert!(after_id.starts_with(",,"), "{unplaced}");
+
+    let target_dataset = create_dataset(&app).await;
+    let target = create_branch(&app, target_dataset, "main").await;
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{target}/import/csv"),
+        json!({"csv": csv}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 1, "{body}");
+    assert_eq!(body["skipped"], 1, "{body}");
+    let error = body["errors"][0].as_str().unwrap();
+    assert!(error.ends_with("no geometry"), "{body}");
+    let features = exported_features(&app, target).await;
+    assert_eq!(features[0]["geometry"]["coordinates"], json!([10, 20]));
 }
 
 #[tokio::test]

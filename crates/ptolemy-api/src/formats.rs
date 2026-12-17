@@ -112,6 +112,23 @@ async fn export_geojson(
 
 // ─── Export: CSV ────────────────────────────────────────────────────
 
+const EXPORTED_CSV_HEADER: [&str; 5] = [
+    "id",
+    "longitude",
+    "latitude",
+    "properties",
+    "geometry_wkb_hex",
+];
+
+fn point_wkb(longitude: f64, latitude: f64) -> Vec<u8> {
+    // wkb starts with 1 for little-endian, then the geometry type, 1 for a point
+    let mut wkb = vec![1];
+    wkb.extend_from_slice(&1u32.to_le_bytes());
+    wkb.extend_from_slice(&longitude.to_le_bytes());
+    wkb.extend_from_slice(&latitude.to_le_bytes());
+    wkb
+}
+
 async fn export_csv(
     State(store): State<AppState>,
     Path(branch_id): Path<Uuid>,
@@ -126,7 +143,7 @@ async fn export_csv(
     let (external, source) = store.features_source(branch_id).await?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, ST_X(ST_Centroid(geometry)) as lng, ST_Y(ST_Centroid(geometry)) as lat,
-                properties::text as props
+                ST_AsBinary(geometry, 'NDR') as geometry_wkb, properties::text as props
          FROM {source} f WHERE branch_id = $1 ORDER BY id LIMIT $2 OFFSET $3"
     )))
     .bind(branch_id)
@@ -135,20 +152,33 @@ async fn export_csv(
     .fetch_all(store.source_pool(external.as_ref()).await?)
     .await?;
 
-    let mut csv = String::from("id,longitude,latitude,properties\n");
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    writer
+        .write_record(EXPORTED_CSV_HEADER)
+        .map_err(|e| FormatError::Encode(e.to_string()))?;
     for r in &rows {
-        let id: Uuid = r.get("id");
-        let lng: Option<f64> = r.get("lng");
-        let lat: Option<f64> = r.get("lat");
-        let props: Option<String> = r.get("props");
-        csv.push_str(&format!(
-            "{},{},{},\"{}\"\n",
-            id,
-            lng.unwrap_or(0.0),
-            lat.unwrap_or(0.0),
-            props.unwrap_or_default().replace('"', "\"\"")
-        ));
+        let longitude: Option<f64> = r.get("lng");
+        let latitude: Option<f64> = r.get("lat");
+        let geometry_wkb: Option<Vec<u8>> = r.get("geometry_wkb");
+        let centroid_wkb = longitude.zip(latitude).map(|(x, y)| point_wkb(x, y));
+        let geometry_wkb_hex = if geometry_wkb == centroid_wkb {
+            String::new()
+        } else {
+            geometry_wkb.map(hex::encode).unwrap_or_default()
+        };
+        writer
+            .write_record([
+                r.get::<Uuid, _>("id").to_string(),
+                longitude.map(|x| x.to_string()).unwrap_or_default(),
+                latitude.map(|y| y.to_string()).unwrap_or_default(),
+                r.get("props"),
+                geometry_wkb_hex,
+            ])
+            .map_err(|e| FormatError::Encode(e.to_string()))?;
     }
+    let csv = writer
+        .into_inner()
+        .map_err(|e| FormatError::Encode(e.to_string()))?;
 
     Ok((
         StatusCode::OK,
@@ -384,6 +414,59 @@ struct ImportCsvRequest {
     author: String,
 }
 
+struct CsvFeature {
+    geometry_wkb: Vec<u8>,
+    properties: serde_json::Value,
+}
+
+fn csv_point_wkb(longitude: &str, latitude: &str) -> Result<Vec<u8>, String> {
+    if longitude.is_empty() && latitude.is_empty() {
+        return Err("no geometry".into());
+    }
+    let coordinate = |text: &str, name: &str| {
+        text.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("invalid {name}"))
+    };
+    Ok(point_wkb(
+        coordinate(longitude, "longitude")?,
+        coordinate(latitude, "latitude")?,
+    ))
+}
+
+fn exported_csv_feature(record: &csv::StringRecord) -> Result<CsvFeature, String> {
+    let cells: Vec<&str> = record.iter().collect();
+    let [_, longitude, latitude, properties, geometry_wkb_hex] = cells[..] else {
+        return Err("not enough columns".into());
+    };
+    let geometry_wkb = match geometry_wkb_hex {
+        "" => csv_point_wkb(longitude, latitude)?,
+        encoded => hex::decode(encoded).map_err(|_| "invalid geometry_wkb_hex")?,
+    };
+    let properties = serde_json::from_str(properties).map_err(|_| "properties is not JSON")?;
+    Ok(CsvFeature {
+        geometry_wkb,
+        properties,
+    })
+}
+
+fn csv_value(text: &str) -> serde_json::Value {
+    let shortest = match text.contains('.') {
+        true => text.trim_end_matches('0').trim_end_matches('.'),
+        false => text,
+    };
+    text.parse::<f64>()
+        .ok()
+        // codes such as 00123 and 12E4 parse as numbers but print back as other text
+        .filter(|number| number.to_string() == shortest)
+        .and_then(serde_json::Number::from_f64)
+        .map_or_else(
+            || serde_json::Value::String(text.to_string()),
+            serde_json::Value::Number,
+        )
+}
+
 async fn import_csv(
     State(store): State<AppState>,
     Path(branch_id): Path<Uuid>,
@@ -393,15 +476,17 @@ async fn import_csv(
     store
         .ensure_branch_writable(branch_id, &actor.writer())
         .await?;
-    let lines: Vec<&str> = req.csv.lines().collect();
-    if lines.is_empty() {
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(req.csv.as_bytes());
+    let headers = reader
+        .headers()
+        .map_err(|e| FormatError::Bad(e.to_string()))?
+        .clone();
+    if headers.is_empty() {
         return Err(FormatError::Bad("empty CSV".into()));
     }
-
-    let headers: Vec<&str> = lines[0]
-        .split(',')
-        .map(|h| h.trim().trim_matches('"'))
-        .collect();
 
     // Find lng/lat columns
     let lng_col = req.lng_column.as_deref().unwrap_or("");
@@ -434,75 +519,57 @@ async fn import_csv(
         }
     };
 
-    if lines.len() > 50_001 {
+    let records = reader
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| FormatError::Bad(e.to_string()))?;
+    if records.len() > 50_000 {
         return Err(FormatError::Bad("maximum 50,000 rows per import".into()));
     }
 
-    let mut ops = Vec::with_capacity(lines.len().saturating_sub(1));
+    let is_export = headers.iter().eq(EXPORTED_CSV_HEADER);
+    let point_feature = |record: &csv::StringRecord| {
+        let (Some(longitude), Some(latitude)) = (record.get(lng_idx), record.get(lat_idx)) else {
+            return Err("not enough columns".to_string());
+        };
+        let properties = headers
+            .iter()
+            .zip(record)
+            .enumerate()
+            .filter(|(i, _)| *i != lng_idx && *i != lat_idx)
+            .map(|(_, (header, text))| (header.to_string(), csv_value(text)))
+            .collect();
+        Ok(CsvFeature {
+            geometry_wkb: csv_point_wkb(longitude, latitude)?,
+            properties: serde_json::Value::Object(properties),
+        })
+    };
+
+    let mut ops = Vec::with_capacity(records.len());
     let mut errors = Vec::new();
 
-    for (row_num, line) in lines.iter().enumerate().skip(1) {
-        let cols: Vec<&str> = line
-            .split(',')
-            .map(|c| c.trim().trim_matches('"'))
-            .collect();
-        if cols.len() <= lng_idx.max(lat_idx) {
-            errors.push(format!("row {row_num}: not enough columns"));
-            continue;
+    for (index, record) in records.iter().enumerate() {
+        let feature = if record.len() > headers.len() {
+            Err("more columns than the header".to_string())
+        } else if is_export {
+            exported_csv_feature(record)
+        } else {
+            point_feature(record)
+        };
+        match feature {
+            Ok(CsvFeature {
+                geometry_wkb,
+                properties,
+            }) => ops.push(ptolemy_core::diff::DiffOp::Insert {
+                feature_id: Uuid::now_v7(),
+                geometry_wkb,
+                properties,
+                native: None,
+                valid_from: None,
+                valid_to: None,
+            }),
+            Err(reason) => errors.push(format!("row {}: {reason}", index + 1)),
         }
-
-        let lng: f64 = match cols[lng_idx].parse() {
-            Ok(v) => v,
-            Err(_) => {
-                errors.push(format!("row {row_num}: invalid longitude"));
-                continue;
-            }
-        };
-        let lat: f64 = match cols[lat_idx].parse() {
-            Ok(v) => v,
-            Err(_) => {
-                errors.push(format!("row {row_num}: invalid latitude"));
-                continue;
-            }
-        };
-
-        // Build properties from all other columns
-        let mut props = serde_json::Map::new();
-        for (i, header) in headers.iter().enumerate() {
-            if i != lng_idx
-                && i != lat_idx
-                && let Some(&val) = cols.get(i)
-            {
-                props.insert(
-                    header.to_string(),
-                    if let Ok(n) = val.parse::<f64>() {
-                        serde_json::Value::Number(
-                            serde_json::Number::from_f64(n)
-                                .unwrap_or_else(|| serde_json::Number::from(0)),
-                        )
-                    } else {
-                        serde_json::Value::String(val.to_string())
-                    },
-                );
-            }
-        }
-
-        let point = serde_json::json!({"type": "Point", "coordinates": [lng, lat]});
-        let geometry_wkb = match ptolemy_core::geoconvert::geojson_to_wkb(&point) {
-            Ok(wkb) => wkb,
-            Err(e) => {
-                errors.push(format!("row {row_num}: {e}"));
-                continue;
-            }
-        };
-        ops.push(ptolemy_core::diff::DiffOp::Insert {
-            feature_id: Uuid::now_v7(),
-            geometry_wkb,
-            properties: serde_json::Value::Object(props),
-            native: None,
-            valid_from: None,
-            valid_to: None,
-        });
     }
 
     let changeset_id = commit_imported(
@@ -661,6 +728,31 @@ mod tests {
     use super::*;
 
     const FGB_MAGIC: &[u8] = b"fgb\x03fgb\x00";
+
+    #[test]
+    fn csv_value_keeps_text_a_number_cannot_hold() {
+        for text in [
+            "00123",
+            "12E4",
+            "NaN",
+            "inf",
+            "+5",
+            "1,234",
+            "",
+            "12345678901234567890",
+        ] {
+            assert_eq!(csv_value(text), serde_json::json!(text), "{text}");
+        }
+        for (text, number) in [
+            ("10", 10.0),
+            ("-0.25", -0.25),
+            ("1.50", 1.5),
+            ("3.00", 3.0),
+            ("-79.38318400000001", -79.38318400000001),
+        ] {
+            assert_eq!(csv_value(text), serde_json::json!(number), "{text}");
+        }
+    }
 
     fn point_feature() -> serde_json::Value {
         serde_json::json!({

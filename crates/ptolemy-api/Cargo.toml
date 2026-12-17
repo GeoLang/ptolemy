@@ -11,6 +11,7 @@ ptolemy-storage = { path = "../ptolemy-storage" }
 axum = { workspace = true, features = ["multipart"] }
 axum-extra.workspace = true
 base64 = "0.22"
+csv = "1.4"
 futures = "0.3"
 getrandom.workspace = true
 flatgeobuf = { version = "6.0.1", default-features = false }

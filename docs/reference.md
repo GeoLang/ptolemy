@@ -834,11 +834,11 @@ routes, whose callers are outside this codebase.
 | GET | `/api/v1/stac/search` | STAC search |
 | **Format & CRS** | | |
 | GET | `/api/v1/branches/{id}/export/geojson` | Export GeoJSON, `limit` up to 10000, `offset` |
-| GET | `/api/v1/branches/{id}/export/csv` | Export CSV, `limit` up to 10000, `offset` |
+| GET | `/api/v1/branches/{id}/export/csv` | Export CSV, `limit` up to 10000, `offset`. `geometry_wkb_hex` is filled where longitude and latitude are only the centroid |
 | GET | `/api/v1/branches/{id}/export/flatgeobuf` | Export FlatGeobuf, `limit` up to 10000 |
 | POST | `/api/v1/branches/{id}/transform` | Transform single geometry CRS |
 | POST | `/api/v1/branches/{id}/import/geojson` | Import a FeatureCollection |
-| POST | `/api/v1/branches/{id}/import/csv` | Import point rows from CSV |
+| POST | `/api/v1/branches/{id}/import/csv` | Import point rows from CSV, or a file from the CSV export with every geometry type. Features get new ids |
 | GET | `/api/v1/crs/search?q=` | Search coordinate systems |
 | GET | `/api/v1/crs/{srid}` | Get CRS details |
 | **Geoprocessing** | | |

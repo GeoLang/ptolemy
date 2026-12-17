@@ -6,6 +6,20 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: **CSV import reads quoted fields**. A comma inside quotes shifted
+  the row, so `1,"1,234",-79,43` was stored at longitude 234. `NaN` became 0
+  and `00123` became 123. Text that does not print back the same as a number
+  stays text, and a row with more columns than the header is skipped and
+  reported.
+- 2026-12-17: **an exported CSV imports back**. The import stored the
+  `properties` JSON cut at its first comma. The export has a new last column,
+  `geometry_wkb_hex`, filled where longitude and latitude are only the centroid,
+  so lines and polygons return whole. A feature with no geometry has blank
+  coordinates instead of `0,0`. The import skips and reports such a row.
+- 2026-12-17: **`/ogc/collections/{id}/items` pages in feature id order**. Pages
+  had no order, so a client could miss a feature or get it twice. `bbox` now
+  keeps features that intersect the box, where it kept any feature whose
+  envelope overlapped it.
 - 2026-12-17: **lettre 0.11.26, which sends invitations, fixes
   SMTP command and header injection through line breaks**.
 - 2026-12-17: **the CLI no longer writes geometries as `POINT(0 0)`**.
