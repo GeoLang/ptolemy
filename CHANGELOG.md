@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-20: **topology rules**. `/api/v1/datasets/{id}/topology-rules` stores
+  seven rules: polygons must not overlap or have gaps, polygons must be covered
+  by one feature or by the union of another dataset, lines must not cross
+  themselves or dangle, and line ends must be covered by points of another
+  dataset. Each rule has a tolerance in its own CRS. Every write is checked
+  against them and refused with 422, and creating a rule over features that
+  break it answers 409. `/api/v1/checks/{id}/topology-rules` checks unstored
+  rules. Migration 045 creates `topology_rules`.
 - 2026-12-20: **every write is checked against the dataset's rules**. Branch
   commit, batch commit, merge, conflict resolution, imports, sync push, the QGIS
   writes, ArcGIS `applyEdits`, repair, incidents and the CLI check the schema,

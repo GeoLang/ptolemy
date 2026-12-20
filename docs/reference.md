@@ -493,7 +493,54 @@ edits and can be called any number of times for any branches. `POST
 order they arrived, answers `{"violations": [{"branch_id", "feature_id",
 "field", "rule", "message"}]}`, rolls back and deletes the check. Edits to one
 branch are visible to the checks of later branches. Checks older than a day are
-deleted when the next one is created.
+deleted when the next one is created. `POST /api/v1/checks/{id}/topology-rules`
+takes an array of topology rule bodies, each with a `dataset_id`. The run checks
+each one over every feature of its dataset on each branch the check edits, so a
+check that inserts a new dataset's source features finds the overlaps in the
+source data. A rule for a dataset the check edits no branch of answers 409.
+
+### Topology rules
+
+`POST /api/v1/datasets/{id}/topology-rules` takes `{"rule", "tolerance",
+"tolerance_srid" or "tolerance_crs_wkt", "subtype_code", "covering_dataset_id",
+"covering_subtype_code"}`. Every write checks the features it inserts, updates
+or deletes, and refuses with 422 in the same lines as the schema checks.
+
+| `rule` | ArcGIS rule | Fails when |
+|---|---|---|
+| `polygons_must_not_overlap` | Must Not Overlap | two polygons share area |
+| `polygons_must_not_have_gaps` | Must Not Have Gaps | the union of the polygons has a hole, a hole inside one polygon included |
+| `must_be_covered_by_feature` | Must Be Covered By | a polygon is not inside a single covering polygon |
+| `must_be_covered_by_dataset` | Must Be Covered By Feature Class Of | a polygon is not inside the union of the covering polygons |
+| `lines_must_not_self_intersect` | Must Not Self-Intersect | a line is not simple |
+| `lines_must_not_have_dangles` | Must Not Have Dangles | a line end touches no other line |
+| `line_endpoints_must_be_covered_by` | Endpoint Must Be Covered By | a line end has no covering point on it |
+
+The three covering rules need `covering_dataset_id`, and the others refuse it.
+The covering features are read from the covering dataset's `main`, whatever
+branch is written. A commit to that `main` checks the covered features on every
+branch of the covered dataset, and the message ends with `on branch <uuid>`.
+A covering dataset with no `main` refuses the write with 409. `subtype_code`
+and `covering_subtype_code` limit each side to one subtype.
+
+`tolerance` is in the units of the CRS named by exactly one of `tolerance_srid`
+and `tolerance_crs_wkt`, and every check runs in that CRS. A feature's
+`native_geometry` is used as stored when its CRS is the rule's, otherwise its
+EPSG:4326 geometry is transformed with projicio. An overlap or gap counts when
+it is still there after a negative buffer of `tolerance`, a polygon is covered
+by the covering geometry buffered by `tolerance`, and a line end connects within
+`tolerance`. Self-intersection is always exact. A tolerance of 0 makes every
+check exact.
+
+Creating a rule refuses the wrong geometry family on either side, an unknown
+subtype code and a CRS projicio cannot read with 409, then checks every branch
+of the dataset and answers 409 listing the features that break it. A duplicate
+rule answers 409. Ptolemy stores no topology errors and no exceptions.
+
+A gap is reported against the edited feature nearest to it, with a point inside
+it in EPSG:4326. A hole that features outside the edited area partly fill is
+not seen. Deleting a line checks the ends of other lines near it only, not
+their far ends.
 
 ## Audit log
 
@@ -692,6 +739,7 @@ are outside this codebase.
 | POST | `/api/v1/branches/{id}/batch` | Batch commit, checked the same way |
 | POST | `/api/v1/checks` | Create a check of edits that is never written |
 | POST | `/api/v1/checks/{id}/edits` | Append edits for one branch to a check |
+| POST | `/api/v1/checks/{id}/topology-rules` | Add unstored topology rules to a check |
 | POST | `/api/v1/checks/{id}/run` | Run a check, answer every violation, delete it |
 | DELETE | `/api/v1/checks/{id}` | Delete a check that was not run |
 | POST | `/api/v1/branches/{target}/merge/{source}` | Merge branches |
@@ -806,6 +854,9 @@ are outside this codebase.
 | POST | `/api/v1/datasets/{id}/subtypes` | Create subtype, `is_default` makes it the dataset's default |
 | GET | `/api/v1/subtypes/{id}` | Get subtype |
 | DELETE | `/api/v1/subtypes/{id}` | Delete subtype |
+| GET | `/api/v1/datasets/{id}/topology-rules` | List topology rules |
+| POST | `/api/v1/datasets/{id}/topology-rules` | Create topology rule, refused over features that break it |
+| DELETE | `/api/v1/topology-rules/{id}` | Delete topology rule |
 | GET | `/api/v1/datasets/{id}/attribute-rules` | List attribute rules |
 | POST | `/api/v1/datasets/{id}/attribute-rules` | Create attribute rule |
 | GET | `/api/v1/attribute-rules/{id}` | Get rule |
@@ -996,7 +1047,6 @@ and MobilityDB routes.
 |-----------|-------|
 | Rate limiting | None. Put a proxy in front |
 | Feature locking | None. Use branches and the merge conflict flow |
-| Topology rule engine | None. PostGIS Topology under `/api/v1/topologies` is a separate subsystem |
 | Attribute rules | Stored and served, enforced nowhere. There is no expression engine |
 | Multi-tenancy | None. One instance is one tenant |
 | Parcel split and merge | `POST /api/v1/parcels/split` and `/parcels/merge` answer the input geometry as hex WKB and a message telling the caller to do it elsewhere. The geoprocessing `split` and `merge` routes do compute a geometry |

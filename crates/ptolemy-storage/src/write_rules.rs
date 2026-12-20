@@ -19,6 +19,10 @@ use uuid::Uuid;
 use crate::postgres::{
     PgStore, StoreError, branch_features_subquery, op_feature_id, parse_geometry_type,
 };
+use crate::topology::{
+    CommittedBranch, Scope, Touched, check_commit, check_rule, validate_topology_rule,
+};
+use ptolemy_core::topology::{TopologyRule, TopologyRuleBody};
 
 pub(crate) struct LockedBranch {
     pub branch_id: Uuid,
@@ -104,21 +108,75 @@ pub(crate) async fn apply_operations(
 ) -> Result<Vec<ValidationError>, StoreError> {
     let rules = dataset_write_rules(conn, changeset.dataset_id).await?;
     let mut violations = Vec::new();
+    let mut touched = Touched {
+        ids: Vec::new(),
+        new_geometries: Vec::new(),
+        parent_geometries: Vec::new(),
+    };
     for op in operations {
-        let mut version = resolve(conn, changeset, op).await?;
+        let feature_id = op_feature_id(op);
+        let previous = match op {
+            DiffOp::Insert { .. } => None,
+            DiffOp::Update { .. } | DiffOp::Delete { .. } => {
+                previous_version(conn, changeset, feature_id).await?
+            }
+        };
+        let mut version = resolve(changeset, op, previous.as_ref())?;
+        if let Some(parent) = previous
+            .as_ref()
+            .and_then(|row| row.get::<Option<Vec<u8>>, _>("geom"))
+        {
+            touched.parent_geometries.push((feature_id, parent));
+        }
+        if version.operation != VersionOperation::Delete {
+            touched.ids.push(feature_id);
+            if let Some(geometry) = &version.geometry_wkb {
+                touched.new_geometries.push((feature_id, geometry.clone()));
+            }
+        }
         if version.operation == VersionOperation::Insert {
             rules.apply_insert_defaults(&mut version.properties);
         }
         violations.extend(rules.check(&version));
         insert_version(conn, changeset, &version).await?;
     }
+    let committed = CommittedBranch {
+        branch_id: changeset.branch_id,
+        dataset_id: changeset.dataset_id,
+    };
+    violations.extend(check_commit(conn, committed, &touched).await?);
     Ok(violations)
 }
 
-async fn resolve(
+async fn previous_version(
     conn: &mut PgConnection,
     changeset: &OpenChangeset,
+    feature_id: Uuid,
+) -> Result<Option<PgRow>, StoreError> {
+    // fill omitted fields from this branch's own chain, never other branches
+    Ok(sqlx::query(
+        "WITH RECURSIVE chain AS (
+            SELECT id, parent_id FROM changesets WHERE id = $2
+          UNION ALL
+            SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
+        )
+        SELECT ST_AsBinary(fv.geometry) as geom, fv.properties,
+               fv.valid_from, fv.valid_to
+        FROM feature_versions fv
+        JOIN chain ch ON fv.changeset_id = ch.id
+        WHERE fv.feature_id = $1 AND fv.operation != 'delete'
+        ORDER BY fv.id DESC LIMIT 1",
+    )
+    .bind(feature_id)
+    .bind(changeset.changeset_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+fn resolve(
+    changeset: &OpenChangeset,
     op: &DiffOp,
+    previous: Option<&PgRow>,
 ) -> Result<ResolvedVersion, StoreError> {
     match op {
         DiffOp::Insert {
@@ -145,25 +203,7 @@ async fn resolve(
             valid_from,
             valid_to,
         } => {
-            // fill omitted fields from this branch's own chain, never other branches
-            let previous = sqlx::query(
-                "WITH RECURSIVE chain AS (
-                    SELECT id, parent_id FROM changesets WHERE id = $2
-                  UNION ALL
-                    SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
-                )
-                SELECT ST_AsBinary(fv.geometry) as geom, fv.properties,
-                       fv.valid_from, fv.valid_to
-                FROM feature_versions fv
-                JOIN chain ch ON fv.changeset_id = ch.id
-                WHERE fv.feature_id = $1 AND fv.operation != 'delete'
-                ORDER BY fv.id DESC LIMIT 1",
-            )
-            .bind(feature_id)
-            .bind(changeset.changeset_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| {
+            let previous = previous.ok_or_else(|| {
                 StoreError::NotFound(format!(
                     "feature {feature_id} on branch {}",
                     changeset.branch_id
@@ -480,6 +520,37 @@ impl PgStore {
         Ok(())
     }
 
+    pub async fn add_rule_check_topology_rules(
+        &self,
+        check_id: Uuid,
+        rules: &[TopologyRule],
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM rule_checks WHERE id = $1 FOR UPDATE")
+            .bind(check_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+        let mut encoded = Vec::with_capacity(rules.len());
+        for rule in rules {
+            validate_topology_rule(&mut tx, rule).await?;
+            let mut value = serde_json::to_value(TopologyRuleBody::from(rule))
+                .map_err(|e| StoreError::Db(sqlx::Error::Encode(e.into())))?;
+            value["dataset_id"] = serde_json::json!(rule.dataset_id);
+            encoded.push(value);
+        }
+        sqlx::query(
+            "INSERT INTO rule_check_topology_rules (check_id, rule)
+             SELECT $1, rule FROM unnest($2::jsonb[]) AS rule",
+        )
+        .bind(check_id)
+        .bind(&encoded)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn delete_rule_check(&self, check_id: Uuid) -> Result<(), StoreError> {
         let deleted = sqlx::query("DELETE FROM rule_checks WHERE id = $1")
             .bind(check_id)
@@ -556,6 +627,43 @@ impl PgStore {
                     branch_id: *branch_id,
                     violation,
                 });
+            }
+        }
+        let staged: Vec<serde_json::Value> =
+            sqlx::query_scalar("SELECT rule FROM rule_check_topology_rules WHERE check_id = $1")
+                .bind(check_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        for mut value in staged {
+            let unreadable =
+                |e: String| stored_value_error(format!("staged rule of {check_id}: {e}"));
+            let dataset_id: Uuid = serde_json::from_value(value["dataset_id"].take())
+                .map_err(|e| unreadable(e.to_string()))?;
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("dataset_id");
+            }
+            let rule = serde_json::from_value::<TopologyRuleBody>(value)
+                .map_err(|e| unreadable(e.to_string()))?
+                .into_rule(dataset_id)
+                .map_err(unreadable)?;
+            let branches: Vec<Uuid> = locked
+                .iter()
+                .filter(|row| row.get::<Uuid, _>("dataset_id") == dataset_id)
+                .map(|row| row.get("id"))
+                .collect();
+            if branches.is_empty() {
+                return Err(StoreError::Conflict(format!(
+                    "the check sends a {} rule for dataset {dataset_id} and edits no branch of it",
+                    rule.kind.as_str()
+                )));
+            }
+            for branch_id in branches {
+                for violation in check_rule(&mut tx, &rule, branch_id, Scope::Branch).await? {
+                    violations.push(BranchViolation {
+                        branch_id,
+                        violation,
+                    });
+                }
             }
         }
         tx.rollback().await?;

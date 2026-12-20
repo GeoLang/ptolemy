@@ -334,6 +334,14 @@ const BODY: &[(&str, &str)] = &[
         r#"{"branch_id":"{{branches}}","operations":[]}"#,
     ),
     (
+        "POST /api/v1/checks/{id}/topology-rules",
+        r#"[{"dataset_id":"{{datasets}}","rule":"polygons_must_not_overlap","tolerance":0,"tolerance_srid":4326}]"#,
+    ),
+    (
+        "POST /api/v1/datasets/{id}/topology-rules",
+        r#"{"rule":"polygons_must_not_overlap","tolerance":0,"tolerance_srid":4326}"#,
+    ),
+    (
         "POST /api/v1/datasets/{id}/attribute-rules",
         r#"{"name":"sweep","rule_type":"sweep","trigger_event":"sweep","expression":"sweep"}"#,
     ),
@@ -787,7 +795,7 @@ impl Sweep {
             uri = format!("{uri}?{}", self.substitute(query));
         }
         let body = self.substitute(body);
-        let content_type = if body.starts_with('{') {
+        let content_type = if body.starts_with(['{', '[']) {
             "application/json"
         } else {
             "application/x-www-form-urlencoded"

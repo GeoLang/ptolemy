@@ -13,6 +13,7 @@ pub mod feature;
 pub mod geoconvert;
 pub mod review;
 pub mod schema;
+pub mod topology;
 
 pub use branch::Branch;
 pub use changeset::Changeset;

@@ -50,7 +50,9 @@ async fn setup_with_analyze_threshold(rows: usize) -> PgStore {
 
     // Clean slate
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS rule_check_operations CASCADE;
+        "DROP TABLE IF EXISTS rule_check_topology_rules CASCADE;
+         DROP TABLE IF EXISTS topology_rules CASCADE;
+         DROP TABLE IF EXISTS rule_check_operations CASCADE;
          DROP TABLE IF EXISTS rule_checks CASCADE;
          DROP TABLE IF EXISTS project_state CASCADE;
          DROP TABLE IF EXISTS project_invitations CASCADE;

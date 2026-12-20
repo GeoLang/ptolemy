@@ -7,6 +7,7 @@ pub mod grant;
 pub mod permission;
 pub mod postgres;
 pub mod quota;
+pub mod topology;
 pub mod workspace;
 pub mod write_rules;
 pub mod writes;

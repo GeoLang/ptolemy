@@ -597,48 +597,48 @@ move, and `MergeResult` is unchanged.
 
 ### Parts
 
-- [ ] Migration 045 and the topology rule routes.
-- [ ] Rule creation checks every branch.
-- [ ] `topology_candidates`, filled in the rule's CRS through projicio or
+- [x] Migration 045 and the topology rule routes.
+- [x] Rule creation checks every branch.
+- [x] `topology_candidates`, filled in the rule's CRS through projicio or
       from `native_geometry`.
-- [ ] The seven checks with tolerance, scoped to touched features.
-- [ ] Covering `main` lookup and the covered-branch checks on a commit to it.
-- [ ] The multi-branch lock for rules with a covering dataset.
-- [ ] `POST /api/v1/checks/{id}/topology-rules`.
-- [ ] `docs/reference.md`: the "Topology rule engine" row of "Not built".
+- [x] The seven checks with tolerance, scoped to touched features.
+- [x] Covering `main` lookup and the covered-branch checks on a commit to it.
+- [x] The multi-branch lock for rules with a covering dataset.
+- [x] `POST /api/v1/checks/{id}/topology-rules`.
+- [x] `docs/reference.md`: the "Topology rule engine" row of "Not built".
 
 ### Tests
 
 In `api_integration.rs`:
 
-- [ ] An overlapping polygon refused, naming both ids. Polygons sharing an
+- [x] An overlapping polygon refused, naming both ids. Polygons sharing an
       edge accepted.
-- [ ] Deleting an inner polygon refused as a gap. A donut refused. The outer
+- [x] Deleting an inner polygon refused as a gap. A donut refused. The outer
       edge never reported.
-- [ ] A polygon spanning two covering polygons passes
+- [x] A polygon spanning two covering polygons passes
       `must_be_covered_by_dataset` and is refused by
       `must_be_covered_by_feature`.
-- [ ] A polygon outside the covering dataset refused on a `dev` branch, read
+- [x] A polygon outside the covering dataset refused on a `dev` branch, read
       against the covering `main`. Shrinking a covering polygon on `main`
       from under a covered polygon on `dev` refused. A covering dataset with
       no `main` refused.
-- [ ] A self-intersecting line refused. A dangle refused, a closed line and a
+- [x] A self-intersecting line refused. A dangle refused, a closed line and a
       T junction accepted. Deleting a line that leaves a neighbour dangling
       refused.
-- [ ] A line end with no point refused. Deleting the point under a line end
+- [x] A line end with no point refused. Deleting the point under a line end
       refused.
-- [ ] Tolerance in a UTM CRS: two polygons in EPSG:32632 that overlap by
+- [x] Tolerance in a UTM CRS: two polygons in EPSG:32632 that overlap by
       0.0005 m pass with a tolerance of 0.001 and fail with 0.0001, once
       with `native_geometry` in EPSG:32632 and once with EPSG:4326 only.
-- [ ] A rule with `subtype_code` ignores features of other subtypes.
-- [ ] Two branches each add one polygon, the two overlap, and the merge is
+- [x] A rule with `subtype_code` ignores features of other subtypes.
+- [x] Two branches each add one polygon, the two overlap, and the merge is
       refused with the target head unchanged.
-- [ ] Rule creation refused over violating data on any branch, listing the
+- [x] Rule creation refused over violating data on any branch, listing the
       features, and over the wrong geometry family.
-- [ ] A check on a new dataset with no rows: source polygons as inserts on
+- [x] A check on a new dataset with no rows: source polygons as inserts on
       `main` plus an unstored overlap rule answer the overlaps, and nothing
       is written.
-- [ ] `test_topology_validate` still passes.
+- [x] `test_topology_validate` still passes.
 
 ## Stage 3: Arcade engine and single-feature rules
 

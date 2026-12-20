@@ -235,3 +235,141 @@ impl GeomProcessor for ShapeProcessor {
         Ok(())
     }
 }
+
+pub fn map_wkb_coordinates(
+    wkb: &[u8],
+    map: &mut impl FnMut(f64, f64) -> Result<(f64, f64), String>,
+) -> Result<Vec<u8>, DataStoreError> {
+    let mut out = Vec::with_capacity(wkb.len());
+    let rest = copy_geometry(wkb, &mut out, map)?;
+    if !rest.is_empty() {
+        return Err(DataStoreError::Internal(format!(
+            "wkb has {} bytes after its geometry",
+            rest.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn copy_geometry<'a>(
+    wkb: &'a [u8],
+    out: &mut Vec<u8>,
+    map: &mut impl FnMut(f64, f64) -> Result<(f64, f64), String>,
+) -> Result<&'a [u8], DataStoreError> {
+    let (&byte_order, rest) = wkb.split_first().ok_or_else(short_wkb)?;
+    let little_endian = match byte_order {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(DataStoreError::Internal(format!("wkb byte order {other}")));
+        }
+    };
+    out.push(byte_order);
+    let (type_id, rest) = read_u32(rest, little_endian)?;
+    write_u32(out, type_id, little_endian);
+    // ISO wkb adds 1000 for Z, 2000 for M and 3000 for both
+    let dimensions = match type_id / 1000 {
+        0 => 2,
+        1 | 2 => 3,
+        3 => 4,
+        _ => return Err(unsupported_wkb(type_id)),
+    };
+    match type_id % 1000 {
+        1 => copy_points(rest, 1, dimensions, little_endian, out, map),
+        2 => {
+            let (count, rest) = read_u32(rest, little_endian)?;
+            write_u32(out, count, little_endian);
+            copy_points(rest, count, dimensions, little_endian, out, map)
+        }
+        3 => {
+            let (rings, mut rest) = read_u32(rest, little_endian)?;
+            write_u32(out, rings, little_endian);
+            for _ in 0..rings {
+                let (count, after_count) = read_u32(rest, little_endian)?;
+                write_u32(out, count, little_endian);
+                rest = copy_points(after_count, count, dimensions, little_endian, out, map)?;
+            }
+            Ok(rest)
+        }
+        4..=7 => {
+            let (parts, mut rest) = read_u32(rest, little_endian)?;
+            write_u32(out, parts, little_endian);
+            for _ in 0..parts {
+                rest = copy_geometry(rest, out, map)?;
+            }
+            Ok(rest)
+        }
+        _ => Err(unsupported_wkb(type_id)),
+    }
+}
+
+fn copy_points<'a>(
+    mut wkb: &'a [u8],
+    count: u32,
+    dimensions: usize,
+    little_endian: bool,
+    out: &mut Vec<u8>,
+    map: &mut impl FnMut(f64, f64) -> Result<(f64, f64), String>,
+) -> Result<&'a [u8], DataStoreError> {
+    for _ in 0..count {
+        let (x, rest) = read_f64(wkb, little_endian)?;
+        let (y, rest) = read_f64(rest, little_endian)?;
+        // wkb writes an empty point as NaN coordinates
+        let (x, y) = if x.is_nan() || y.is_nan() {
+            (x, y)
+        } else {
+            map(x, y).map_err(DataStoreError::Internal)?
+        };
+        write_f64(out, x, little_endian);
+        write_f64(out, y, little_endian);
+        let extra = (dimensions - 2) * 8;
+        let (kept, rest) = rest.split_at_checked(extra).ok_or_else(short_wkb)?;
+        out.extend_from_slice(kept);
+        wkb = rest;
+    }
+    Ok(wkb)
+}
+
+fn read_u32(wkb: &[u8], little_endian: bool) -> Result<(u32, &[u8]), DataStoreError> {
+    let (bytes, rest) = wkb.split_first_chunk::<4>().ok_or_else(short_wkb)?;
+    let value = if little_endian {
+        u32::from_le_bytes(*bytes)
+    } else {
+        u32::from_be_bytes(*bytes)
+    };
+    Ok((value, rest))
+}
+
+fn read_f64(wkb: &[u8], little_endian: bool) -> Result<(f64, &[u8]), DataStoreError> {
+    let (bytes, rest) = wkb.split_first_chunk::<8>().ok_or_else(short_wkb)?;
+    let value = if little_endian {
+        f64::from_le_bytes(*bytes)
+    } else {
+        f64::from_be_bytes(*bytes)
+    };
+    Ok((value, rest))
+}
+
+fn write_u32(out: &mut Vec<u8>, value: u32, little_endian: bool) {
+    out.extend_from_slice(&if little_endian {
+        value.to_le_bytes()
+    } else {
+        value.to_be_bytes()
+    });
+}
+
+fn write_f64(out: &mut Vec<u8>, value: f64, little_endian: bool) {
+    out.extend_from_slice(&if little_endian {
+        value.to_le_bytes()
+    } else {
+        value.to_be_bytes()
+    });
+}
+
+fn short_wkb() -> DataStoreError {
+    DataStoreError::Internal("wkb ends inside a geometry".into())
+}
+
+fn unsupported_wkb(type_id: u32) -> DataStoreError {
+    DataStoreError::Unsupported(format!("wkb geometry type {type_id}"))
+}

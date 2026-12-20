@@ -20,8 +20,12 @@ use uuid::Uuid;
 
 use crate::grant::WriteGrant;
 use crate::postgres::{PgStore, StoreError};
-use crate::write_rules::{check_stored_features, dataset_write_rules, stored_features_conflict};
+use crate::topology::{Scope, check_rule, validate_topology_rule};
+use crate::write_rules::{
+    BranchViolation, check_stored_features, dataset_write_rules, stored_features_conflict,
+};
 use ptolemy_core::schema::{Domain, DomainConstraint, Subtype};
+use ptolemy_core::topology::{TopologyRule, TopologyRuleBody};
 
 // ─── Relationships ──────────────────────────────────────────────────
 
@@ -1340,6 +1344,94 @@ impl EventRetentionDays {
 
     pub fn days(&self) -> i32 {
         self.0
+    }
+}
+
+// ─── Topology rules ─────────────────────────────────────────────────
+
+impl PgStore {
+    pub async fn create_topology_rule(
+        &self,
+        grant: &WriteGrant,
+        rule: &TopologyRule,
+    ) -> Result<Uuid, StoreError> {
+        let rule = TopologyRule {
+            dataset_id: grant.id(),
+            ..rule.clone()
+        };
+        let mut tx = self.pool.begin().await?;
+        let branch_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM branches
+             WHERE dataset_id = $1 OR (dataset_id = $2 AND name = 'main')
+             ORDER BY id FOR UPDATE",
+        )
+        .bind(rule.dataset_id)
+        .bind(rule.covering.map(|covering| covering.dataset_id))
+        .fetch_all(&mut *tx)
+        .await?;
+        validate_topology_rule(&mut tx, &rule).await?;
+        let body = TopologyRuleBody::from(&rule);
+        let id = Uuid::now_v7();
+        let inserted = sqlx::query(
+            "INSERT INTO topology_rules (id, dataset_id, rule, subtype_code, covering_dataset_id,
+                                         covering_subtype_code, tolerance, tolerance_srid, tolerance_crs_wkt)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(rule.dataset_id)
+        .bind(rule.kind.as_str())
+        .bind(body.subtype_code)
+        .bind(body.covering_dataset_id)
+        .bind(body.covering_subtype_code)
+        .bind(body.tolerance)
+        .bind(body.tolerance_srid)
+        .bind(&body.tolerance_crs_wkt)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            return Err(StoreError::AlreadyExists(format!(
+                "the dataset already has a {} rule on these datasets and subtypes",
+                rule.kind.as_str()
+            )));
+        }
+        let dataset_branches: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM branches WHERE dataset_id = $1 AND id = ANY($2) ORDER BY id",
+        )
+        .bind(rule.dataset_id)
+        .bind(&branch_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut violations = Vec::new();
+        for branch_id in dataset_branches {
+            for violation in check_rule(&mut tx, &rule, branch_id, Scope::Branch).await? {
+                violations.push(BranchViolation {
+                    branch_id,
+                    violation,
+                });
+            }
+        }
+        if !violations.is_empty() {
+            return Err(stored_features_conflict(&violations));
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn delete_topology_rule(&self, grant: &WriteGrant) -> Result<(), StoreError> {
+        let deleted = sqlx::query("DELETE FROM topology_rules WHERE id = $1")
+            .bind(grant.id())
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if deleted == 0 {
+            return Err(StoreError::NotFound(format!(
+                "topology rule {}",
+                grant.id()
+            )));
+        }
+        Ok(())
     }
 }
 

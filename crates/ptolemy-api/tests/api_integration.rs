@@ -67,7 +67,9 @@ async fn fresh_store(rows: usize) -> PgStore {
     // table, not one dataset: a settled row another test left behind would be
     // counted by this one's sweep.
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS rule_check_operations CASCADE;
+        "DROP TABLE IF EXISTS rule_check_topology_rules CASCADE;
+         DROP TABLE IF EXISTS topology_rules CASCADE;
+         DROP TABLE IF EXISTS rule_check_operations CASCADE;
          DROP TABLE IF EXISTS rule_checks CASCADE;
          DROP TABLE IF EXISTS webhook_deliveries CASCADE;
          DROP TABLE IF EXISTS events CASCADE;
@@ -22447,4 +22449,737 @@ async fn test_deleted_check_cannot_run() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+// ─── Topology rules ─────────────────────────────────────────────────
+
+async fn add_topology_rule(app: &axum::Router, dataset_id: Uuid, rule: Value) -> Uuid {
+    let (status, body) = post_json(
+        app,
+        &format!("/api/v1/datasets/{dataset_id}/topology-rules"),
+        rule,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+fn exact_rule(rule: &str) -> Value {
+    json!({"rule": rule, "tolerance": 0.0, "tolerance_srid": 4326})
+}
+
+fn covering_rule(rule: &str, covering_dataset_id: Uuid) -> Value {
+    json!({"rule": rule, "tolerance": 0.0, "tolerance_srid": 4326,
+           "covering_dataset_id": covering_dataset_id})
+}
+
+fn rectangle(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> String {
+    polygon_wkb(&[vec![
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+        (min_x, min_y),
+    ]])
+}
+
+fn polygon_at(feature_id: Uuid, polygon: String) -> Value {
+    insert_at(feature_id, polygon, json!({}))
+}
+
+fn line_at(feature_id: Uuid, points: &[(f64, f64)]) -> Value {
+    insert_at(feature_id, line_string_wkb_hex(points), json!({}))
+}
+
+fn deletion(feature_id: Uuid) -> Value {
+    json!({"type": "delete", "feature_id": feature_id})
+}
+
+#[tokio::test]
+async fn test_topology_rule_routes_list_refuse_a_duplicate_and_delete() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    create_branch(&app, dataset_id, "main").await;
+    let rules = format!("/api/v1/datasets/{dataset_id}/topology-rules");
+    let rule_id =
+        add_topology_rule(&app, dataset_id, exact_rule("polygons_must_not_overlap")).await;
+
+    let (status, body) = get_json(&app, &rules).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body[0]["id"], rule_id.to_string(), "{body}");
+    assert_eq!(body[0]["rule"], "polygons_must_not_overlap", "{body}");
+    assert_eq!(body[0]["tolerance_srid"], 4326, "{body}");
+
+    let (status, body) = post_json(&app, &rules, exact_rule("polygons_must_not_overlap")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = post_json(
+        &app,
+        &rules,
+        json!({"rule": "polygons_must_not_overlap", "tolerance": 0.0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let rule = format!("/api/v1/topology-rules/{rule_id}");
+    let (status, body) = request_as(&app, "DELETE", &rule, None, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = request_as(&app, "DELETE", &rule, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (_, body) = get_json(&app, &rules).await;
+    assert_eq!(body, json!([]));
+}
+
+#[tokio::test]
+async fn test_overlapping_polygon_is_refused_naming_both_and_a_shared_edge_passes() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(&app, dataset_id, exact_rule("polygons_must_not_overlap")).await;
+    let (west, east, middle) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            polygon_at(west, rectangle(0.0, 0.0, 1.0, 1.0)),
+            polygon_at(east, rectangle(1.0, 0.0, 2.0, 1.0)),
+        ]),
+    )
+    .await;
+
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([polygon_at(middle, rectangle(0.5, 0.0, 1.5, 1.0))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![
+            broke(middle, "polygons_must_not_overlap"),
+            broke(middle, "polygons_must_not_overlap"),
+        ],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("overlaps feature {west}")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("overlaps feature {east}")),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_deleting_an_inner_polygon_and_a_donut_are_gaps_and_the_outer_edge_is_not() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(&app, dataset_id, exact_rule("polygons_must_not_have_gaps")).await;
+    let (frame, inner, donut) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            polygon_at(
+                frame,
+                polygon_wkb(&[square_ring(0.0, 3.0), square_ring(1.0, 2.0)])
+            ),
+            polygon_at(inner, polygon_wkb(&[square_ring(1.0, 2.0)])),
+            polygon_at(Uuid::now_v7(), polygon_wkb(&[square_ring(5.0, 6.0)])),
+        ]),
+    )
+    .await;
+
+    let message = refused_commit(&app, branch_id, json!([deletion(inner)])).await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(inner, "polygons_must_not_have_gaps")],
+        "{message}"
+    );
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([polygon_at(
+            donut,
+            polygon_wkb(&[square_ring(10.0, 13.0), square_ring(11.0, 12.0)])
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(donut, "polygons_must_not_have_gaps")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_polygon_across_two_covering_polygons_is_covered_by_the_dataset_not_by_a_feature() {
+    let (app, _) = setup_app().await;
+    let zones = create_dataset_of(&app, "polygon").await;
+    let zones_main = create_branch(&app, zones, "main").await;
+    commit_features(
+        &app,
+        zones_main,
+        json!([
+            polygon_at(Uuid::now_v7(), rectangle(0.0, 0.0, 1.0, 1.0)),
+            polygon_at(Uuid::now_v7(), rectangle(1.0, 0.0, 2.0, 1.0)),
+        ]),
+    )
+    .await;
+    let across = rectangle(0.5, 0.25, 1.5, 0.75);
+
+    let by_dataset = create_dataset_of(&app, "polygon").await;
+    let by_dataset_main = create_branch(&app, by_dataset, "main").await;
+    add_topology_rule(
+        &app,
+        by_dataset,
+        covering_rule("must_be_covered_by_dataset", zones),
+    )
+    .await;
+    commit_features(
+        &app,
+        by_dataset_main,
+        json!([polygon_at(Uuid::now_v7(), across.clone())]),
+    )
+    .await;
+
+    let by_feature = create_dataset_of(&app, "polygon").await;
+    let by_feature_main = create_branch(&app, by_feature, "main").await;
+    add_topology_rule(
+        &app,
+        by_feature,
+        covering_rule("must_be_covered_by_feature", zones),
+    )
+    .await;
+    let parcel = Uuid::now_v7();
+    let message = refused_commit(&app, by_feature_main, json!([polygon_at(parcel, across)])).await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(parcel, "must_be_covered_by_feature")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_covered_branch_is_read_against_the_covering_main() {
+    let (app, _) = setup_app().await;
+    let zones = create_dataset_of(&app, "polygon").await;
+    let zones_main = create_branch(&app, zones, "main").await;
+    let zone = Uuid::now_v7();
+    commit_features(
+        &app,
+        zones_main,
+        json!([polygon_at(zone, rectangle(0.0, 0.0, 2.0, 1.0))]),
+    )
+    .await;
+    let parcels = create_dataset_of(&app, "polygon").await;
+    let parcels_main = create_branch(&app, parcels, "main").await;
+    let parcels_dev = create_fork(&app, parcels, "dev", parcels_main).await;
+    add_topology_rule(
+        &app,
+        parcels,
+        covering_rule("must_be_covered_by_dataset", zones),
+    )
+    .await;
+
+    let outside = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        parcels_dev,
+        json!([polygon_at(outside, rectangle(5.0, 5.0, 6.0, 6.0))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(outside, "must_be_covered_by_dataset")],
+        "{message}"
+    );
+
+    let parcel = Uuid::now_v7();
+    commit_features(
+        &app,
+        parcels_dev,
+        json!([polygon_at(parcel, rectangle(1.25, 0.25, 1.75, 0.75))]),
+    )
+    .await;
+    let message = refused_commit(
+        &app,
+        zones_main,
+        json!([{"type": "update", "feature_id": zone,
+                "geometry_wkb_hex": rectangle(0.0, 0.0, 1.0, 1.0)}]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(parcel, "must_be_covered_by_dataset")],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("on branch {parcels_dev}")),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_covering_dataset_with_no_main_refuses_the_commit() {
+    let (app, _) = setup_app().await;
+    let zones = create_dataset_of(&app, "polygon").await;
+    let parcels = create_dataset_of(&app, "polygon").await;
+    let parcels_main = create_branch(&app, parcels, "main").await;
+    add_topology_rule(
+        &app,
+        parcels,
+        covering_rule("must_be_covered_by_dataset", zones),
+    )
+    .await;
+    let before = history_len(&app, parcels_main).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{parcels_main}/commit"),
+        json!({"message": "m", "author": "test",
+               "operations": [polygon_at(Uuid::now_v7(), rectangle(0.0, 0.0, 1.0, 1.0))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let message = error_text(&body);
+    assert!(
+        message.contains(&zones.to_string()) && message.contains("no main"),
+        "{message}"
+    );
+    assert_eq!(history_len(&app, parcels_main).await, before);
+}
+
+#[tokio::test]
+async fn test_self_intersecting_line_is_refused() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "linestring").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(
+        &app,
+        dataset_id,
+        exact_rule("lines_must_not_self_intersect"),
+    )
+    .await;
+    commit_features(
+        &app,
+        branch_id,
+        json!([line_at(
+            Uuid::now_v7(),
+            &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]
+        )]),
+    )
+    .await;
+
+    let bowtie = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([line_at(
+            bowtie,
+            &[(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0)]
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(bowtie, "lines_must_not_self_intersect")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_dangles_are_refused_and_closed_lines_and_t_junctions_pass() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "linestring").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(&app, dataset_id, exact_rule("lines_must_not_have_dangles")).await;
+    let (base, right_side) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            line_at(base, &[(0.0, 0.0), (2.0, 0.0)]),
+            line_at(right_side, &[(2.0, 0.0), (1.0, 2.0)]),
+            line_at(Uuid::now_v7(), &[(1.0, 2.0), (0.0, 0.0)]),
+            line_at(Uuid::now_v7(), &[(1.0, 0.0), (1.0, 2.0)]),
+            line_at(
+                Uuid::now_v7(),
+                &[(10.0, 10.0), (11.0, 10.0), (11.0, 11.0), (10.0, 10.0)]
+            ),
+        ]),
+    )
+    .await;
+
+    let spur = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([line_at(spur, &[(2.0, 0.0), (3.0, 0.0)])]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(spur, "lines_must_not_have_dangles")],
+        "{message}"
+    );
+    assert!(message.contains("POINT(3 0)"), "{message}");
+
+    let message = refused_commit(&app, branch_id, json!([deletion(right_side)])).await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(base, "lines_must_not_have_dangles")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_line_end_with_no_point_is_refused_and_so_is_deleting_the_point() {
+    let (app, _) = setup_app().await;
+    let valves = create_dataset_of(&app, "point").await;
+    let valves_main = create_branch(&app, valves, "main").await;
+    let east_valve = Uuid::now_v7();
+    commit_features(
+        &app,
+        valves_main,
+        json!([
+            insert_at(Uuid::now_v7(), point_wkb(0.0, 0.0), json!({})),
+            insert_at(east_valve, point_wkb(1.0, 0.0), json!({})),
+        ]),
+    )
+    .await;
+    let pipes = create_dataset_of(&app, "linestring").await;
+    let pipes_main = create_branch(&app, pipes, "main").await;
+    add_topology_rule(
+        &app,
+        pipes,
+        covering_rule("line_endpoints_must_be_covered_by", valves),
+    )
+    .await;
+    let pipe = Uuid::now_v7();
+    commit_features(
+        &app,
+        pipes_main,
+        json!([line_at(pipe, &[(0.0, 0.0), (1.0, 0.0)])]),
+    )
+    .await;
+
+    let open_pipe = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        pipes_main,
+        json!([line_at(open_pipe, &[(0.0, 0.0), (0.0, 1.0)])]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(open_pipe, "line_endpoints_must_be_covered_by")],
+        "{message}"
+    );
+
+    let message = refused_commit(&app, valves_main, json!([deletion(east_valve)])).await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(pipe, "line_endpoints_must_be_covered_by")],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("on branch {pipes_main}")),
+        "{message}"
+    );
+}
+
+async fn utm_polygon_at(
+    state: &AppState,
+    feature_id: Uuid,
+    utm_polygon: String,
+    with_native: bool,
+) -> Value {
+    let storage_wkb: Vec<u8> =
+        sqlx::query_scalar("SELECT ST_AsBinary(ST_Transform(ST_GeomFromWKB($1, 32632), 4326))")
+            .bind(hex::decode(&utm_polygon).unwrap())
+            .fetch_one(state.read_pool())
+            .await
+            .unwrap();
+    let mut operation = polygon_at(feature_id, wkb_hex(&storage_wkb));
+    if with_native {
+        operation["native_geometry_wkb_hex"] = json!(utm_polygon);
+        operation["native_srid"] = json!(32632);
+    }
+    operation
+}
+
+async fn second_utm_square_status(tolerance: f64, with_native: bool) -> (StatusCode, Value) {
+    let (app, state) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(
+        &app,
+        dataset_id,
+        json!({"rule": "polygons_must_not_overlap", "tolerance": tolerance,
+               "tolerance_srid": 32632}),
+    )
+    .await;
+    let first = utm_polygon_at(
+        &state,
+        Uuid::now_v7(),
+        rectangle(500_000.0, 5_000_000.0, 500_010.0, 5_000_010.0),
+        with_native,
+    )
+    .await;
+    commit_features(&app, branch_id, json!([first])).await;
+    // overlaps the first 10 m square by 0.0005 m
+    let second = utm_polygon_at(
+        &state,
+        Uuid::now_v7(),
+        rectangle(500_009.999_5, 5_000_000.0, 500_020.0, 5_000_010.0),
+        with_native,
+    )
+    .await;
+    post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/commit"),
+        json!({"message": "m", "author": "test", "operations": [second]}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_overlap_tolerance_is_in_metres_of_the_rule_crs() {
+    for with_native in [true, false] {
+        let (status, body) = second_utm_square_status(0.001, with_native).await;
+        assert_eq!(status, StatusCode::CREATED, "native {with_native}: {body}");
+        let (status, body) = second_utm_square_status(0.0001, with_native).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "native {with_native}: {body}"
+        );
+        assert!(
+            error_text(&body).contains("polygons_must_not_overlap"),
+            "native {with_native}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_rule_with_a_subtype_ignores_other_subtypes() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "parcel", "code": 1, "is_default": true}),
+    )
+    .await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "easement", "code": 2}),
+    )
+    .await;
+    add_topology_rule(
+        &app,
+        dataset_id,
+        json!({"rule": "polygons_must_not_overlap", "subtype_code": 1,
+               "tolerance": 0.0, "tolerance_srid": 4326}),
+    )
+    .await;
+    let parcel = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(parcel, rectangle(0.0, 0.0, 1.0, 1.0), json!({"kind": 1})),
+            insert_at(
+                Uuid::now_v7(),
+                rectangle(0.5, 0.0, 1.5, 1.0),
+                json!({"kind": 2})
+            ),
+        ]),
+    )
+    .await;
+
+    let overlapping_parcel = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(
+            overlapping_parcel,
+            rectangle(0.5, 0.5, 1.5, 1.5),
+            json!({"kind": 1})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(overlapping_parcel, "polygons_must_not_overlap")],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("overlaps feature {parcel}")),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_merge_of_two_overlapping_additions_is_refused() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(&app, dataset_id, exact_rule("polygons_must_not_overlap")).await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    let (on_main, on_dev) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        main_id,
+        json!([polygon_at(on_main, rectangle(0.0, 0.0, 1.0, 1.0))]),
+    )
+    .await;
+    commit_features(
+        &app,
+        dev_id,
+        json!([polygon_at(on_dev, rectangle(0.5, 0.5, 1.5, 1.5))]),
+    )
+    .await;
+    let head = branch_head(&app, main_id).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{main_id}/merge/{dev_id}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(&body);
+    // the merge commit writes the target's own insert again, so both are touched
+    assert_eq!(
+        violations_in(message),
+        vec![
+            broke(on_main, "polygons_must_not_overlap"),
+            broke(on_dev, "polygons_must_not_overlap"),
+        ],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("overlaps feature {on_main}")),
+        "{message}"
+    );
+    assert_eq!(branch_head(&app, main_id).await, head);
+}
+
+#[tokio::test]
+async fn test_topology_rule_is_refused_over_violating_features_on_any_branch() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    let on_main = Uuid::now_v7();
+    commit_features(
+        &app,
+        main_id,
+        json!([polygon_at(on_main, rectangle(0.0, 0.0, 1.0, 1.0))]),
+    )
+    .await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    let on_dev = Uuid::now_v7();
+    commit_features(
+        &app,
+        dev_id,
+        json!([polygon_at(on_dev, rectangle(0.5, 0.5, 1.5, 1.5))]),
+    )
+    .await;
+    let rules = format!("/api/v1/datasets/{dataset_id}/topology-rules");
+
+    let (status, body) = post_json(&app, &rules, exact_rule("polygons_must_not_overlap")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        stored_violations_in(message),
+        vec![
+            (dev_id, on_main, "polygons_must_not_overlap".to_string()),
+            (dev_id, on_dev, "polygons_must_not_overlap".to_string()),
+        ],
+        "{message}"
+    );
+    let (_, body) = get_json(&app, &rules).await;
+    assert_eq!(body, json!([]));
+
+    let (status, body) = post_json(&app, &rules, exact_rule("lines_must_not_have_dangles")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error_text(&body).contains("line geometries"), "{body}");
+    let lines = create_dataset_of(&app, "linestring").await;
+    let (status, body) = post_json(
+        &app,
+        &rules,
+        covering_rule("must_be_covered_by_dataset", lines),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error_text(&body).contains(&lines.to_string()), "{body}");
+}
+
+#[tokio::test]
+async fn test_check_answers_overlaps_in_source_data_for_an_empty_dataset_and_writes_nothing() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    let head = branch_head(&app, main_id).await;
+    let (status, body) = post_json(&app, "/api/v1/checks", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let check_id = body["id"].as_str().unwrap().to_string();
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    add_check_edits(
+        &app,
+        &check_id,
+        main_id,
+        json!([
+            polygon_at(first, rectangle(0.0, 0.0, 1.0, 1.0)),
+            polygon_at(second, rectangle(0.5, 0.5, 1.5, 1.5)),
+            polygon_at(Uuid::now_v7(), rectangle(5.0, 5.0, 6.0, 6.0)),
+        ]),
+    )
+    .await;
+    let mut rule = exact_rule("polygons_must_not_overlap");
+    rule["dataset_id"] = json!(dataset_id);
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/checks/{check_id}/topology-rules"),
+        json!([rule]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, body) =
+        post_json(&app, &format!("/api/v1/checks/{check_id}/run"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found: Vec<(String, String, String)> = body["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|violation| {
+            (
+                violation["branch_id"].as_str().unwrap().to_string(),
+                violation["feature_id"].as_str().unwrap().to_string(),
+                violation["rule"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let overlap = |feature_id: Uuid| {
+        (
+            main_id.to_string(),
+            feature_id.to_string(),
+            "polygons_must_not_overlap".to_string(),
+        )
+    };
+    assert_eq!(found, vec![overlap(first), overlap(second)], "{body}");
+    assert_eq!(branch_head(&app, main_id).await, head);
+    let (_, rules) = get_json(
+        &app,
+        &format!("/api/v1/datasets/{dataset_id}/topology-rules"),
+    )
+    .await;
+    assert_eq!(rules, json!([]));
 }

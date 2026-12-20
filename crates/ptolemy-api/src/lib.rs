@@ -38,6 +38,7 @@ pub mod sfcgal;
 pub mod stac;
 pub mod sync;
 pub mod topology;
+pub mod topology_rules;
 pub mod trajectory;
 pub mod vector_search;
 pub mod verticals;
@@ -151,6 +152,7 @@ pub fn app_with_config(
         .nest("/api/v1", relationships::relationship_routes())
         .nest("/api/v1", cartography::cartography_routes())
         .nest("/api/v1", topology::topology_routes())
+        .nest("/api/v1", topology_rules::topology_rule_routes())
         .nest("/api/v1", sfcgal::sfcgal_routes())
         .nest("/api/v1", h3::h3_routes())
         .nest("/api/v1", vector_search::vector_routes())

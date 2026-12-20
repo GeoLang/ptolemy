@@ -11,6 +11,7 @@ use crate::permission::{
     write_allowed,
 };
 use crate::quota::{UserQuotas, lock_user_quota, quota_refusal};
+use crate::topology::{CommittedBranch, lock_commit_branches};
 use crate::workspace::{effective_project_role_sql, parse_effective_role};
 use crate::write_rules::{
     DOMAIN_COLUMNS, LockedBranch, OpenChangeset, apply_operations, check_branch_features,
@@ -127,12 +128,12 @@ pub fn branch_features_subquery(branch_expr: &str) -> String {
               SELECT DISTINCT ON (fv.feature_id)
                      fv.feature_id AS id, fv.dataset_id, fv.operation,
                      fv.geometry, fv.properties, fv.created_at,
-                     fv.valid_from, fv.valid_to
+                     fv.valid_from, fv.valid_to, fv.native_geometry, fv.native_crs_wkt
                 FROM feature_versions fv JOIN chain ch ON fv.changeset_id = ch.id
                ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
           )
           SELECT id, {branch_expr}::uuid AS branch_id, dataset_id, geometry,
-                 properties, created_at, valid_from, valid_to
+                 properties, created_at, valid_from, valid_to, native_geometry, native_crs_wkt
             FROM live WHERE operation <> 'delete')"
     )
 }
@@ -906,6 +907,7 @@ impl PgStore {
                  UNION ALL SELECT dataset_id FROM label_rules WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM domains WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM subtypes WHERE id = ANY($1)
+                 UNION ALL SELECT dataset_id FROM topology_rules WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM attribute_rules WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM trajectories WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM webhooks WHERE id = ANY($1)
@@ -997,6 +999,7 @@ impl PgStore {
                  UNION ALL SELECT NULL::uuid, dataset_id FROM label_rules WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM domains WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM subtypes WHERE id = $1
+                 UNION ALL SELECT NULL::uuid, dataset_id FROM topology_rules WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM attribute_rules WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM trajectories WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM webhooks WHERE id = $1
@@ -1166,6 +1169,21 @@ impl PgStore {
         writer: &Writer,
     ) -> Result<Changeset, StoreError> {
         let mut tx = self.pool.begin().await?;
+
+        let unlocked_dataset_id: Uuid =
+            sqlx::query_scalar("SELECT dataset_id FROM branches WHERE id = $1")
+                .bind(branch_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::NotFound(format!("branch {branch_id}")))?;
+        lock_commit_branches(
+            &mut tx,
+            CommittedBranch {
+                branch_id,
+                dataset_id: unlocked_dataset_id,
+            },
+        )
+        .await?;
 
         // Get current branch head. The external and permission checks ride along
         // on the row lock, so no commit can slip past them.
