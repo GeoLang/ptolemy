@@ -21779,6 +21779,107 @@ async fn test_merge_refuses_merged_properties_that_break_a_subtypes_domain() {
 }
 
 #[tokio::test]
+async fn test_resolve_refuses_a_custom_resolution_that_breaks_a_domain() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    add_domain(
+        &app,
+        dataset_id,
+        coded_string_domain("surface", &["paved", "gravel", "dirt"]),
+    )
+    .await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "surface", "field_type": "string", "required": false, "domain": "surface"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        main_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"surface": "paved"})
+        )]),
+    )
+    .await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    commit_features(
+        &app,
+        main_id,
+        json!([{"type": "update", "feature_id": feature_id, "properties": {"surface": "gravel"}}]),
+    )
+    .await;
+    commit_features(
+        &app,
+        dev_id,
+        json!([{"type": "update", "feature_id": feature_id, "properties": {"surface": "dirt"}}]),
+    )
+    .await;
+    let before = history_len(&app, main_id).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{main_id}/merge/{dev_id}/resolve"),
+        json!({
+            "resolutions": [{
+                "feature_id": feature_id,
+                "strategy": "custom",
+                "custom_properties": {"surface": "mud"},
+            }],
+            "author": "test",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        violations_in(message),
+        vec![broke(feature_id, "domain")],
+        "{message}"
+    );
+    assert!(message.contains("mud"), "{message}");
+    assert_eq!(history_len(&app, main_id).await, before);
+    assert_eq!(
+        properties_of(&app, main_id, feature_id).await,
+        json!({"surface": "gravel"})
+    );
+}
+
+#[tokio::test]
+async fn test_incident_on_a_polygon_dataset_is_refused() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let before = history_len(&app, branch_id).await;
+
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/incidents",
+        json!({
+            "branch_id": branch_id,
+            "incident_type": "fire",
+            "severity": "high",
+            "lat": 1.0,
+            "lng": 2.0,
+            "description": "d",
+            "author": "test",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(&body);
+    let broken = violations_in(message);
+    assert_eq!(broken.len(), 1, "{message}");
+    assert_eq!(broken[0].1, "geometry_type", "{message}");
+    assert_eq!(history_len(&app, branch_id).await, before);
+}
+
+#[tokio::test]
 async fn test_repair_of_a_polygon_with_a_spike_commits_a_polygon() {
     let (app, state) = setup_app().await;
     let dataset_id = create_dataset_of(&app, "polygon").await;

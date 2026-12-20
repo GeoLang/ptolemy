@@ -348,28 +348,30 @@ PostGIS, built from `setup_app`, `create_dataset`, `create_branch`,
 `post_form`. Each refused write asserts the status, that the message names
 the feature id and the rule, and that `history_len` did not change.
 
-- [ ] A coded-value and a range domain through branch commit, once on the
+- [x] A coded-value and a range domain through branch commit, once on the
       field's own domain and once on a subtype's assigned domain.
-- [ ] An unknown subtype code refused. An insert without the subtype field
+- [x] An unknown subtype code refused. An insert without the subtype field
       gets the default subtype and its default values. No defaults on
       update. A dataset with subtypes and no default refuses that insert.
-- [ ] A date field: a value that is not RFC 3339 refused, `min` and `max`
+- [x] A date field: a value that is not RFC 3339 refused, `min` and `max`
       as dates, a date range domain, and the field served as
       `esriFieldTypeDate` with epoch milliseconds.
-- [ ] A point into a polygon dataset refused, a MultiPolygon accepted.
-- [ ] An update that carries only a geometry, which skips the check today.
-- [ ] One bad feature through batch commit, GeoJSON import, CSV import, sync
+- [x] A point into a polygon dataset refused, a MultiPolygon accepted.
+- [x] An update that carries only a geometry, which skips the check today.
+- [x] One bad feature through batch commit, GeoJSON import, CSV import, sync
       push, QGIS transaction, QGIS push and `applyEdits`, one test per path.
-- [ ] A merge whose two sides pass alone and whose merged properties break a
+- [x] A merge whose two sides pass alone and whose merged properties break a
       subtype's domain.
-- [ ] Repair of a self-intersecting polygon commits a polygon.
-- [ ] A schema with a field domain, and a subtype, each refused with 409 over
+- [x] Repair of a self-intersecting polygon commits a polygon.
+- [x] A schema with a field domain, and a subtype, each refused with 409 over
       stored features on a second branch that break them, listing each one.
-- [ ] The other rule edit refusals.
-- [ ] `quality_report` lists a feature stored before the rules existed.
-- [ ] A check sent in three `/edits` bodies over two datasets answers every
+- [x] The other rule edit refusals.
+- [x] `quality_report` lists a feature stored before the rules existed.
+- [x] A check sent in three `/edits` bodies over two datasets answers every
       violation and leaves `history_len` and the branch heads unchanged.
       The same edits committed fail with the same violations.
+- [x] A custom resolution through `resolve_and_merge` that breaks a domain,
+      and an incident on a polygon dataset, each refused.
 
 ## Stage 2: topology rules
 
