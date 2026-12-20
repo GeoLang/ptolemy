@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ptolemy-arcade = { path = "../ptolemy-arcade" }
 ptolemy-core = { path = "../ptolemy-core" }
 projicio-core.workspace = true
 serde.workspace = true

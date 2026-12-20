@@ -5,6 +5,7 @@
 //! PostgreSQL/PostGIS backend for the versioned feature store.
 
 use crate::analyze::Analyzer;
+use crate::attribute_rules::CalculationRules;
 use crate::grant::WriteGrant;
 use crate::permission::{
     Check, Reader, Scope, Writer, permission_level, stronger_permission, visible_datasets_sql,
@@ -50,6 +51,8 @@ pub enum StoreError {
     Forbidden(String),
     #[error("{}", violation_lines(.0))]
     RuleViolations(Vec<ValidationError>),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// Columns every read query needs from `latest`. Public so a handler that builds
@@ -350,8 +353,8 @@ impl PgStore {
         sqlx::query(
             "INSERT INTO datasets (id, name, srid, geometry_type, created_at, created_by,
                                    external_table, external_id_column, external_geometry_column,
-                                   visibility)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                                   visibility, native_srid, native_crs_wkt)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(ds.id)
         .bind(&ds.name)
@@ -363,6 +366,8 @@ impl PgStore {
         .bind(ds.external.as_ref().map(|e| e.id_column()))
         .bind(ds.external.as_ref().map(|e| e.geometry_column()))
         .bind(ds.visibility.as_str())
+        .bind(ds.native_srid)
+        .bind(&ds.native_crs_wkt)
         .execute(&mut *tx)
         .await
         .map_err(|error| dataset_insert_error(error, &ds.name))?;
@@ -695,7 +700,7 @@ impl PgStore {
         let row = sqlx::query(
             "SELECT id, name, srid, geometry_type, created_at, created_by,
                     external_table, external_id_column, external_geometry_column, visibility,
-                    project_id
+                    project_id, native_srid, native_crs_wkt
              FROM datasets WHERE id = $1",
         )
         .bind(id)
@@ -713,7 +718,7 @@ impl PgStore {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT d.id, d.name, d.srid, d.geometry_type, d.created_at, d.created_by,
                     d.external_table, d.external_id_column, d.external_geometry_column,
-                    d.visibility, d.project_id
+                    d.visibility, d.project_id, d.native_srid, d.native_crs_wkt
              FROM datasets d WHERE {visible} ORDER BY d.name"
         )))
         .bind(reader.bypass)
@@ -1142,11 +1147,12 @@ impl PgStore {
         operations: &[DiffOp],
         writer: &Writer,
     ) -> Result<Changeset, StoreError> {
-        let parents = CommitParents {
+        let options = CommitOptions {
             expected_head: ExpectedHead::Any,
             merge_parent: None,
+            calculation_rules: CalculationRules::Run,
         };
-        self.commit_onto(branch_id, message, author, operations, parents, writer)
+        self.commit_onto(branch_id, message, author, operations, options, writer)
             .await
     }
 
@@ -1162,10 +1168,11 @@ impl PgStore {
         message: &str,
         author: &str,
         operations: &[DiffOp],
-        CommitParents {
+        CommitOptions {
             expected_head,
             merge_parent,
-        }: CommitParents,
+            calculation_rules,
+        }: CommitOptions,
         writer: &Writer,
     ) -> Result<Changeset, StoreError> {
         let mut tx = self.pool.begin().await?;
@@ -1238,7 +1245,8 @@ impl PgStore {
             operations,
         )
         .await?;
-        let violations = apply_operations(&mut tx, &changeset, operations).await?;
+        let violations =
+            apply_operations(&mut tx, &changeset, operations, calculation_rules).await?;
         if !violations.is_empty() {
             return Err(StoreError::RuleViolations(violations));
         }
@@ -1799,9 +1807,10 @@ impl PgStore {
                 &format!("Merge branch '{}' into '{}'", source.name, target.name),
                 author,
                 &merged_ops,
-                CommitParents {
+                CommitOptions {
                     expected_head: ExpectedHead::At(Some(target_head)),
                     merge_parent: Some(source_head),
+                    calculation_rules: CalculationRules::Run,
                 },
                 writer,
             )
@@ -2567,9 +2576,10 @@ impl PgStore {
                 &format!("Auto-repair: fixed {} invalid geometries", count),
                 author,
                 &ops,
-                CommitParents {
+                CommitOptions {
                     expected_head: ExpectedHead::At(head),
                     merge_parent: None,
+                    calculation_rules: CalculationRules::Run,
                 },
                 writer,
             )
@@ -3342,9 +3352,10 @@ pub struct PropertyFilter {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct CommitParents {
+pub struct CommitOptions {
     pub expected_head: ExpectedHead,
     pub merge_parent: Option<Uuid>,
+    pub calculation_rules: CalculationRules,
 }
 
 #[derive(Debug)]
@@ -4025,6 +4036,8 @@ fn dataset_from_row(row: sqlx::postgres::PgRow) -> Result<Dataset, StoreError> {
         // the column has a CHECK constraint, so an unknown value cannot be stored
         visibility: Visibility::parse(&visibility).unwrap_or_default(),
         project_id: row.get("project_id"),
+        native_srid: row.get("native_srid"),
+        native_crs_wkt: row.get("native_crs_wkt"),
     })
 }
 

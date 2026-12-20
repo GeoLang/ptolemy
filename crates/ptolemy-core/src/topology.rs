@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::GeometryType;
+use crate::dataset::Crs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,21 +85,6 @@ impl TopologyRuleKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum RuleCrs {
-    Epsg(i32),
-    Wkt(String),
-}
-
-impl RuleCrs {
-    pub fn user_input(&self) -> String {
-        match self {
-            RuleCrs::Epsg(srid) => format!("EPSG:{srid}"),
-            RuleCrs::Wkt(wkt) => wkt.clone(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Covering {
     pub dataset_id: Uuid,
@@ -112,7 +98,7 @@ pub struct TopologyRule {
     pub subtype_code: Option<i32>,
     pub covering: Option<Covering>,
     pub tolerance: f64,
-    pub crs: RuleCrs,
+    pub crs: Crs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,8 +127,8 @@ impl TopologyRuleBody {
             ));
         }
         let crs = match (self.tolerance_srid, self.tolerance_crs_wkt) {
-            (Some(srid), None) => RuleCrs::Epsg(srid),
-            (None, Some(wkt)) => RuleCrs::Wkt(wkt),
+            (Some(srid), None) => Crs::Epsg(srid),
+            (None, Some(wkt)) => Crs::Wkt(wkt),
             _ => {
                 return Err(
                     "a topology rule needs exactly one of tolerance_srid or tolerance_crs_wkt"
@@ -180,8 +166,8 @@ impl TopologyRuleBody {
 impl From<&TopologyRule> for TopologyRuleBody {
     fn from(rule: &TopologyRule) -> TopologyRuleBody {
         let (tolerance_srid, tolerance_crs_wkt) = match &rule.crs {
-            RuleCrs::Epsg(srid) => (Some(*srid), None),
-            RuleCrs::Wkt(wkt) => (None, Some(wkt.clone())),
+            Crs::Epsg(srid) => (Some(*srid), None),
+            Crs::Wkt(wkt) => (None, Some(wkt.clone())),
         };
         TopologyRuleBody {
             rule: rule.kind,

@@ -253,6 +253,8 @@ impl DataStore for MongoStore {
                     external: None,
                     visibility: Default::default(),
                     project_id: None,
+                    native_srid: None,
+                    native_crs_wkt: None,
                 });
             }
             Ok(out)

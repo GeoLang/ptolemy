@@ -354,6 +354,7 @@ fn write_rules(geometry_type: GeometryType) -> DatasetWriteRules {
 fn subtype(code: i32, default_values: Value, domain_assignments: &[(&str, Uuid)]) -> Subtype {
     Subtype {
         code,
+        name: format!("subtype {code}"),
         default_values: default_values.as_object().unwrap().clone(),
         domain_assignments: domain_assignments
             .iter()
@@ -1509,6 +1510,8 @@ fn test_dataset_creation() {
         external: None,
         visibility: Default::default(),
         project_id: None,
+        native_srid: None,
+        native_crs_wkt: None,
     };
     let json = serde_json::to_string(&ds).unwrap();
     let back: Dataset = serde_json::from_str(&json).unwrap();

@@ -454,6 +454,7 @@ pub fn value_fits(value: &Value, field_type: &FieldType) -> bool {
 #[derive(Debug, Clone)]
 pub struct Subtype {
     pub code: i32,
+    pub name: String,
     pub default_values: Map<String, Value>,
     pub domain_assignments: HashMap<String, Uuid>,
 }

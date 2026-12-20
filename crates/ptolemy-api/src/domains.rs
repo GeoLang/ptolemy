@@ -15,9 +15,8 @@ use ptolemy_core::schema::{
     CodedValue, Domain as DomainRule, DomainConstraint, DomainFieldType, Subtype as SubtypeRule,
 };
 use ptolemy_storage::{
-    WriteGrant,
-    write_rules::DOMAIN_COLUMNS,
-    writes::{AttributeRuleInput, AttributeRulePatch, SubtypeInput},
+    AttributeRuleDefinition, AttributeRulePatch, StoredAttributeRule, WriteGrant,
+    write_rules::DOMAIN_COLUMNS, writes::SubtypeInput,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -231,9 +230,9 @@ async fn create_subtype(
             &grant,
             &SubtypeInput {
                 subtype_field: &req.subtype_field,
-                name: &req.name,
                 subtype: &SubtypeRule {
                     code: req.code,
+                    name: req.name,
                     default_values: req.default_values,
                     domain_assignments: req.domain_assignments,
                 },
@@ -275,119 +274,35 @@ async fn delete_subtype(
 
 // ─── Attribute Rules ────────────────────────────────────────────────
 
-#[derive(Serialize)]
-struct AttributeRule {
-    id: Uuid,
-    name: String,
-    rule_type: String,
-    trigger_event: String,
-    expression: String,
-    error_message: Option<String>,
-    enabled: bool,
-}
-
 async fn list_rules(
     State(store): State<AppState>,
     Path(dataset_id): Path<Uuid>,
-) -> Result<Json<Vec<AttributeRule>>, DomainError> {
-    let rows = sqlx::query(
-        "SELECT id, name, rule_type, trigger_event, expression, error_message, enabled
-         FROM attribute_rules WHERE dataset_id = $1 ORDER BY name",
-    )
-    .bind(dataset_id)
-    .fetch_all(store.read_pool())
-    .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| AttributeRule {
-                id: r.get("id"),
-                name: r.get("name"),
-                rule_type: r.get("rule_type"),
-                trigger_event: r.get("trigger_event"),
-                expression: r.get("expression"),
-                error_message: r.get("error_message"),
-                enabled: r.get("enabled"),
-            })
-            .collect(),
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateRuleRequest {
-    name: String,
-    rule_type: String,
-    trigger_event: String,
-    expression: String,
-    error_message: Option<String>,
+) -> Result<Json<Vec<StoredAttributeRule>>, DomainError> {
+    Ok(Json(store.attribute_rules(dataset_id).await?))
 }
 
 async fn create_rule(
     State(store): State<AppState>,
     Extension(grant): Extension<WriteGrant>,
-    Json(req): Json<CreateRuleRequest>,
+    Json(definition): Json<AttributeRuleDefinition>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), DomainError> {
-    let id = store
-        .create_attribute_rule(
-            &grant,
-            &AttributeRuleInput {
-                name: &req.name,
-                rule_type: &req.rule_type,
-                trigger_event: &req.trigger_event,
-                expression: &req.expression,
-                error_message: req.error_message.as_deref(),
-            },
-        )
-        .await?;
+    let id = store.create_attribute_rule(&grant, &definition).await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
 }
 
 async fn get_rule(
     State(store): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<AttributeRule>, DomainError> {
-    let r = sqlx::query(
-        "SELECT id, name, rule_type, trigger_event, expression, error_message, enabled
-         FROM attribute_rules WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(store.read_pool())
-    .await?
-    .ok_or(DomainError::NotFound)?;
-    Ok(Json(AttributeRule {
-        id: r.get("id"),
-        name: r.get("name"),
-        rule_type: r.get("rule_type"),
-        trigger_event: r.get("trigger_event"),
-        expression: r.get("expression"),
-        error_message: r.get("error_message"),
-        enabled: r.get("enabled"),
-    }))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateRuleRequest {
-    expression: Option<String>,
-    error_message: Option<String>,
-    enabled: Option<bool>,
+) -> Result<Json<StoredAttributeRule>, DomainError> {
+    Ok(Json(store.attribute_rule(id).await?))
 }
 
 async fn update_rule(
     State(store): State<AppState>,
     Extension(grant): Extension<WriteGrant>,
-    Json(req): Json<UpdateRuleRequest>,
+    Json(patch): Json<AttributeRulePatch>,
 ) -> Result<StatusCode, DomainError> {
-    store
-        .update_attribute_rule(
-            &grant,
-            &AttributeRulePatch {
-                expression: req.expression.as_deref(),
-                error_message: req.error_message.as_deref(),
-                enabled: req.enabled,
-            },
-        )
-        .await?;
+    store.update_attribute_rule(&grant, patch).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

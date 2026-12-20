@@ -2722,6 +2722,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ptolemy-arcade"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "ptolemy-core",
+ "serde_json",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ptolemy-cli"
 version = "0.1.0"
 dependencies = [

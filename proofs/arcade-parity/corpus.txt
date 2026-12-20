@@ -1,0 +1,475 @@
+1 + 1
+---
+7 % 3
+---
+-7 % 3
+---
+2 * 3 + 4 / 8 - 1
+---
+"a" + "b"
+---
+"a" + 1
+---
+1 + "2"
+---
+"3" * "4"
+---
+true + 1
+---
+null + 1
+---
+10 == "10"
+---
+10 != "10"
+---
+"10" < 9
+---
+"b" > "a"
+---
+null == null
+---
+1 / 0
+---
+-1 / 0
+---
+0 / 0
+---
+5 & 3
+---
+5 | 3
+---
+5 ^ 3
+---
+~5
+---
+1 << 4
+---
+-16 >> 2
+---
+-16 >>> 28
+---
+!true
+---
+true && false || true
+---
+var x = 1; x += 4; x *= 3; x -= 2; x /= 2; x
+---
+var i = 5; i++; i++; i--; i
+---
+var s = 0; for (var i = 0; i < 10; i++) { s += i } s
+---
+var s = 0; for (var i = 0; i < 10; i++) { if (i == 3) { continue } if (i == 6) { break } s += i } s
+---
+var n = 0; while (n < 7) { n += 2 } n
+---
+var keys = ""; for (var k in {"a": 1, "b": 2}) { keys += k } keys
+---
+var total = 0; for (var k in [10, 20, 30]) { total += k } total
+---
+var total = 0; for (var v of [10, 20, 30]) { total += v } total
+---
+if (true) { var inner = 5 } inner
+---
+function twice(x) { return x * 2 } twice(21)
+---
+function fact(n) { if (n <= 1) { return 1 } return n * fact(n - 1) } fact(10)
+---
+var MiXeD = 3; mixed + MIXED
+---
+UPPER("abc")
+---
+var d = {"Key": 1}; d.key + d["KEY"]
+---
+var d = {"a": {"b": 2}}; d.a.b
+---
+var d = {"a": 1}; d?.missing
+---
+var n = null; n?.field
+---
+var a = [1, 2, 3]; a[0] + a[-1]
+---
+`total ${1 + 2} items`
+---
+'single' + "double"
+---
+/* block */ 1 // line
+---
+if ("text") { 1 } else { 2 }
+---
+var a = [1]; var b = a; Push(b, 2); Count(a)
+---
+[1, 2] == [1, 2]
+---
+var a = [1, 2]; var b = a; a == b
+---
+Boolean("true")
+---
+Boolean(0)
+---
+Boolean("yes")
+---
+Decode(2, 1, "one", 2, "two", "other")
+---
+Decode(9, 1, "one", 2, "two", "other")
+---
+DefaultValue(null, "fallback")
+---
+DefaultValue("", "fallback")
+---
+DefaultValue([1, 2], 5, "missing")
+---
+Equals(1, 1)
+---
+Equals("a", "A")
+---
+IIf(1 > 2, "yes", "no")
+---
+IsEmpty("")
+---
+IsEmpty(" ")
+---
+IsEmpty(null)
+---
+IsEmpty([])
+---
+IsNan(0 / 0)
+---
+IsNan("a")
+---
+TypeOf(1)
+---
+TypeOf("a")
+---
+TypeOf([])
+---
+TypeOf({})
+---
+TypeOf(true)
+---
+TypeOf(Date(2024, 0, 1))
+---
+When(false, "a", true, "b", "c")
+---
+When(false, "a", "c")
+---
+Abs(-3.5)
+---
+Acos(0.5)
+---
+Asin(0.5)
+---
+Atan(1)
+---
+Atan2(1, -1)
+---
+Average(1, 2, 3, 4)
+---
+Average([1, 2, 3, 4])
+---
+Ceil(2.1)
+---
+Ceil(2.123, 2)
+---
+Constrain(15, 0, 10)
+---
+Constrain(-5, 0, 10)
+---
+Cos(1)
+---
+Exp(2)
+---
+Floor(-2.5)
+---
+Floor(2.987, 1)
+---
+Log(10)
+---
+Max(1, 5, 3)
+---
+Max([1, 5, 3])
+---
+Mean([2, 4])
+---
+Min(4, -1, 3)
+---
+Number("12.5")
+---
+Number("abc")
+---
+Number(true)
+---
+Number("1,234.5", "#,###.#")
+---
+Number(Date(1970, 0, 2))
+---
+Pow(2, 10)
+---
+Product(2, 3, 4)
+---
+Round(2.5)
+---
+Round(-2.5)
+---
+Round(1.005, 2)
+---
+Round(1234.5678, 2)
+---
+Sign(-4)
+---
+Sign(0)
+---
+Sin(1)
+---
+Sqrt(2)
+---
+Stdev(2, 4, 4, 4, 5, 5, 7, 9)
+---
+Sum(1, 2, 3)
+---
+Sum([])
+---
+Tan(1)
+---
+Variance([2, 4, 4, 4, 5, 5, 7, 9])
+---
+Concatenate(["a", "b", "c"], "-")
+---
+Concatenate("a", "b")
+---
+Count("hello")
+---
+Find("lo", "hello")
+---
+Find("x", "hello")
+---
+Find("l", "hello", 3)
+---
+FromCharCode(72, 105)
+---
+FromCodePoint(128512)
+---
+Left("hello", 2)
+---
+Lower("HeLLo")
+---
+Mid("hello", 1, 3)
+---
+Proper("the quick brown fox")
+---
+Proper("the quick brown fox", "firstword")
+---
+Replace("a-b-c", "-", "+")
+---
+Replace("a-b-c", "-", "+", false)
+---
+Right("hello", 3)
+---
+Split("a,b,,c", ",")
+---
+Split("a,b,,c", ",", -1, true)
+---
+Split("a,b,c", ",", 2)
+---
+StandardizeGuid("{6F9619FF-8B86-D011-B42D-00C04FC964FF}", "digits")
+---
+StandardizeGuid("6f9619ff8b86d011b42d00c04fc964ff", "digits-hyphen-braces")
+---
+Text(1234.567, "#,###.00")
+---
+Text(0.5, "0%")
+---
+Text(12, "000")
+---
+Text(-3.14159, "0.00")
+---
+Text(Date(2024, 0, 2, 13, 4, 5), "YYYY-MM-DD HH:mm:ss")
+---
+Text(Date(2024, 0, 2), "dddd D MMMM YY")
+---
+Text(Date(2024, 11, 31), "ddd MMM D")
+---
+Text(Date(2024, 0, 2, 15, 0, 0), "h:mm A")
+---
+Text(true)
+---
+Text([1, "a", null])
+---
+Text({"a": 1, "b": [true]})
+---
+Text([1.5, {"a": 2}, [3]])
+---
+"x" + [1, 2]
+---
+Concatenate([1, [2, 3]], ";")
+---
+ToCharCode("A")
+---
+ToCodePoint("😀")
+---
+ToHex(255)
+---
+Trim("  padded  ")
+---
+Upper("straße")
+---
+UrlEncode("a b&c=d/é")
+---
+Text(Date(2024, 1, 29))
+---
+Text(DateAdd(Date(2024, 0, 31), 1, "months"), "YYYY-MM-DD")
+---
+Text(DateAdd(Date(2024, 0, 1), 36, "hours"), "YYYY-MM-DD HH:mm")
+---
+DateDiff(Date(2024, 2, 1), Date(2024, 1, 1), "days")
+---
+DateDiff(Date(2024, 0, 1, 12), Date(2024, 0, 1), "hours")
+---
+DateDiff(Date(2025, 0, 1), Date(2024, 0, 1), "years")
+---
+Day(Date(2024, 4, 17))
+---
+Hour(Date(2024, 4, 17, 9, 30))
+---
+ISOMonth(Date(2024, 4, 17))
+---
+ISOWeek(Date(2021, 0, 1))
+---
+ISOWeekday(Date(2024, 4, 19))
+---
+ISOYear(Date(2021, 0, 1))
+---
+Millisecond(Date(2024, 0, 1, 0, 0, 0, 250))
+---
+Minute(Date(2024, 0, 1, 7, 45))
+---
+Month(Date(2024, 4, 17))
+---
+Second(Date(2024, 0, 1, 0, 0, 42))
+---
+Week(Date(2024, 4, 17))
+---
+Weekday(Date(2024, 4, 19))
+---
+Year(Date(2024, 4, 17))
+---
+Text(Date(Number(Date(2024, 4, 17))), "YYYY-MM-DD")
+---
+Text(DateOnly(2024, 4, 17), "YYYY-MM-DD")
+---
+Text(Time(13, 5, 9), "HH:mm:ss")
+---
+Text(Timestamp(), "YYYY") > "2000"
+---
+All([2, 4, 6], function(x) { return x % 2 == 0 })
+---
+Any([1, 3, 4], function(x) { return x % 2 == 0 })
+---
+Array(3, "x")
+---
+Array(2)
+---
+Back([1, 2, 3])
+---
+Count([1, 2, 3])
+---
+Distinct([1, 2, 2, "a", "a", 3])
+---
+Distinct(1, 1, 2)
+---
+var a = [1, 2, 3, 4]; Erase(a, 1); a
+---
+Filter([1, 2, 3, 4, 5], function(x) { return x > 2 })
+---
+First([7, 8])
+---
+First([])
+---
+Front([7, 8])
+---
+HasValue([1, 2], 1)
+---
+HasValue([1, 2], 5)
+---
+Includes([1, 2, 3], 2)
+---
+Includes(["a"], "A")
+---
+IndexOf([4, 5, 6], 6)
+---
+IndexOf([4, 5, 6], 9)
+---
+var a = [1, 3]; Insert(a, 1, 2); a
+---
+Map([1, 2, 3], function(x) { return x * x })
+---
+None([1, 3], function(x) { return x > 5 })
+---
+var a = [1, 2, 3]; Pop(a)
+---
+var a = [1, 2, 3]; Pop(a); a
+---
+var a = [1]; Push(a, 2)
+---
+Reduce([1, 2, 3, 4], function(acc, x) { return acc + x }, 10)
+---
+Reduce([1, 2, 3, 4], function(acc, x) { return acc * x })
+---
+var a = [1, 2]; Resize(a, 4, 0); a
+---
+Reverse([1, 2, 3])
+---
+Slice([1, 2, 3, 4, 5], 1, 3)
+---
+Slice([1, 2, 3, 4, 5], -2)
+---
+Sort([3, 1, 10, 2])
+---
+Sort(["b", "C", "a"])
+---
+Sort([3, 1, 2], function(a, b) { return b - a })
+---
+Sort([3, null, 1])
+---
+Splice([1, 2], 3, [4, 5])
+---
+Top([5, 6, 7, 8], 2)
+---
+Count({"a": 1, "b": 2})
+---
+Text(Dictionary("a", 1, "b", 2))
+---
+Text(FromJSON('{"a": [1, 2], "b": null}'))
+---
+FromJSON('[1, "two", true]')
+---
+GetKeys({"b": 1, "a": 2})
+---
+GetValues({"b": 1, "a": 2})
+---
+HasKey({"a": 1}, "A")
+---
+HasKey({"a": 1}, "b")
+---
+HasValue({"a": {"b": 1}}, ["a", "b"])
+---
+var d = {"a": 1, "b": 2}; Erase(d, "a"); Text(d)
+---
+var d = {"a": 1}; Insert(d, "c", 3); Text(d)
+---
+DefaultValue({"a": null}, "a", 5)
+---
+DefaultValue({"a": {"b": 1}}, ["a", "b"], 5)
+---
+Expects({"a": 1}, "a")
+---
+var p = Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}); p.x + p.y
+---
+TypeOf(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}))
+---
+var f = Feature(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}), "name", "oak"); f.name
+---
+var f = Feature(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}), {"Name": "oak"}); f["NAME"]
+---
+var f = Feature(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}), {"n": 3}); HasKey(f, "N")
+---
+Geometry(Feature(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}), {})).y

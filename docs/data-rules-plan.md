@@ -884,52 +884,52 @@ as under "Rule creation over stored features".
 
 ### Parts
 
-- [ ] Lexer, parser, `Program::unsupported_functions` and
+- [x] Lexer, parser, `Program::unsupported_functions` and
       `Program::feature_set_names`.
-- [ ] Interpreter and values.
-- [ ] Logical, Math, Text, Date, Array and Dictionary functions.
-- [ ] Feature functions over `domains` and `subtypes`.
-- [ ] Geometry functions through `Host`, in the dataset's native CRS.
-- [ ] Migration 047, and `native_srid` and `native_crs_wkt` on the dataset
+- [x] Interpreter and values.
+- [x] Logical, Math, Text, Date, Array and Dictionary functions.
+- [x] Feature functions over `domains` and `subtypes`.
+- [x] Geometry functions through `Host`, in the dataset's native CRS.
+- [x] Migration 047, and `native_srid` and `native_crs_wkt` on the dataset
       routes.
-- [ ] Return shapes in `rule_result.rs`.
-- [ ] `ArcadeHost` and steps 3 and 5 in `apply_operations`.
-- [ ] Constraint rules in `check_stored_features`.
-- [ ] `skip_calculation_rules` on commits and checks, and the
+- [x] Return shapes in `rule_result.rs`.
+- [x] `ArcadeHost` and steps 3 and 5 in `apply_operations`.
+- [x] Constraint rules in `check_stored_features`.
+- [x] `skip_calculation_rules` on commits and checks, and the
       `ptolemy:arcgis-delta` scope.
-- [ ] Rule route changes and migration 046, which also adds
+- [x] Rule route changes and migration 046, which also adds
       `rule_checks.skip_calculation_rules BOOLEAN NOT NULL DEFAULT FALSE`.
-- [ ] `docs/reference.md`: attribute rules, the subset and its left-out
+- [x] `docs/reference.md`: attribute rules, the subset and its left-out
       names, and the new scope under "Tool tokens and API keys".
 
 ### Tests
 
-- [ ] Parser and interpreter tests in `crates/ptolemy-arcade/tests/`, one
+- [x] Parser and interpreter tests in `crates/ptolemy-arcade/tests/`, one
       file per family, with the semantic points above.
-- [ ] `proofs/arcade-parity/` runs one corpus of expressions through
+- [x] `proofs/arcade-parity/` runs one corpus of expressions through
       `ptolemy-arcade` and through `@arcgis/core`'s `esri/arcade` executor
       under Node, installed with pnpm, and compares the results. It covers
       the language and the non-data functions.
-- [ ] In `api_integration.rs`: a calculation rule sets a field on insert
+- [x] In `api_integration.rs`: a calculation rule sets a field on insert
       through branch commit and through `applyEdits`.
-- [ ] A calculation rule that writes `Area(Geometry($feature))` reruns on an
+- [x] A calculation rule that writes `Area(Geometry($feature))` reruns on an
       update that carries only a geometry, and gives square metres for a
       dataset whose native CRS is EPSG:32632, once from `native_geometry`
       and once from a version stored in EPSG:4326 only.
-- [ ] `$originalFeature` is null on insert, and `$originalFeature?.name`
+- [x] `$originalFeature` is null on insert, and `$originalFeature?.name`
       reads null.
-- [ ] A constraint rule refuses with its `error_message` and with an
+- [x] A constraint rule refuses with its `error_message` and with an
       `errorMessage` dictionary, on insert, update and delete triggers.
-- [ ] `is_editable`, `triggering_fields` and `subtype_codes`.
-- [ ] A calculation result that breaks a domain is refused by step 4.
-- [ ] Rule creation refuses a parse error and an unsupported function.
-- [ ] A constraint rule created or re-enabled over stored features that
+- [x] `is_editable`, `triggering_fields` and `subtype_codes`.
+- [x] A calculation result that breaks a domain is refused by step 4.
+- [x] Rule creation refuses a parse error and an unsupported function.
+- [x] A constraint rule created or re-enabled over stored features that
       break it is refused, listing them.
-- [ ] `skip_calculation_rules` from a tool token with `ptolemy:arcgis-delta`
+- [x] `skip_calculation_rules` from a tool token with `ptolemy:arcgis-delta`
       keeps the sent value and still runs a constraint rule, on a commit and
       on a check. The same body from an admin token, from an API key and
       from a tool token without the scope answers 403.
-- [ ] A merge runs constraint rules on the merged operations.
+- [x] A merge runs constraint rules on the merged operations.
 
 ## Stage 4: FeatureSet queries
 

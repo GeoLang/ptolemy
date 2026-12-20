@@ -330,6 +330,13 @@ agent can use its subject's grants but cannot hand a project a grant. A token
 with both `role` and `token_use`, or an unknown `token_use`, is refused. Missing
 scope is `403`.
 
+`ptolemy:arcgis-delta` is the only scope that may send
+`"skip_calculation_rules": true` on `POST /api/v1/branches/{id}/commit` and
+`POST /api/v1/checks`, see [Attribute rules](#attribute-rules). The token still
+needs `ptolemy:write` and a write grant. Every other caller that sets the flag,
+an admin role token and an API key included, gets `403`, and so does every
+caller with auth off.
+
 An API key from `ptolemy api-key create` is sent as
 `Authorization: Bearer ptk_...`. Its subject is `apikey:<row id>` and it runs
 with the role stored on the row.
@@ -467,6 +474,10 @@ A missing one answers 422 and an unknown one answers 400.
 | `geometrycollection` | GeometryCollection |
 | `geometry` | any |
 
+`native_srid` or `native_crs_wkt`, at most one, sets the dataset's native CRS,
+the CRS attribute rules compute in. Neither means EPSG:4326. `srid` keeps its
+meaning.
+
 A domain is `coded_value` (`coded_values` as `[{"code", "name"}]`) or `range`
 (`range_min` and `range_max`, or `range_min_date` and `range_max_date` for a
 `date` domain). Integer and float codes compare as numbers. A field's domain is
@@ -541,6 +552,116 @@ A gap is reported against the edited feature nearest to it, with a point inside
 it in EPSG:4326. A hole that features outside the edited area partly fill is
 not seen. Deleting a line checks the ends of other lines near it only, not
 their far ends.
+
+### Attribute rules
+
+`POST /api/v1/datasets/{id}/attribute-rules` takes `{"name", "rule_type",
+"trigger_event", "field_name", "expression", "error_message", "enabled",
+"execution_order", "subtype_codes", "triggering_fields", "is_editable",
+"error_number", "severity", "description"}`, the properties ArcGIS's Add
+Attribute Rule tool sets. `rule_type` is `calculation`, `constraint` or
+`validation`. `trigger_event` is a comma-separated subset of `insert`, `update`
+and `delete`, and empty for a validation rule. Constraint and validation rules
+need `error_message`. Names are unique per dataset.
+
+`expression` is Arcade. Creating a rule, and `PUT /api/v1/attribute-rules/{id}`
+with a new expression or `"enabled": true`, answers 400 for an expression that
+does not parse, with line and column, or that uses a name outside the subset
+below. An enabled constraint rule is then evaluated over the live features of
+every branch, as an update, or as an insert for an insert-only rule, and
+answers 409 listing those it refuses. Migration 046 disabled every rule stored
+before it, so each has to be enabled again through `PUT`.
+
+On every write, for each inserted, updated or deleted feature, the dataset's
+enabled calculation and constraint rules run when `trigger_event` names the
+operation, `subtype_codes` is null or holds the feature's subtype code, and, on
+an update, `triggering_fields` is null or names a property that changed. They
+run by `execution_order`, then id. Calculation rules run after subtype defaults
+and before the schema and domain checks, so a calculated value that breaks a
+domain is refused. Constraint rules run after those checks. A calculation rule
+with `"is_editable": false` refuses an update that sends its `field_name` with
+a value other than the stored one. Validation rules never run on a write.
+
+| Global | Value |
+|---|---|
+| `$feature` | the feature after defaults and earlier calculation rules, the stored feature on delete |
+| `$originalFeature` | the stored feature on update and delete, null on insert |
+| `$editcontext.editType` | `INSERT`, `UPDATE` or `DELETE` |
+| `$editcontext.editTag` | `""` |
+
+Feature attributes are the feature's properties, read without regard to case.
+Reading a property the feature does not have raises, so use `?.` or
+`DefaultValue($feature, "name", fallback)`. `GlobalID` is the feature id as
+`{UPPERCASE-UUID}`.
+
+What a rule returns:
+
+| Rule | Return | Effect |
+|---|---|---|
+| calculation | Number, Text, Date, DateOnly, Time or `{"result": value}` | written to `field_name` |
+| calculation | `{"result": {"attributes": {..}, "geometry": g}}` | writes the named attributes and the geometry, no `field_name` needed |
+| calculation | `{"errorMessage": "..."}` | refuses the write with that text |
+| constraint | `true` | passes |
+| constraint | `false` | refuses the write with `error_message` |
+| constraint | `{"errorMessage": "..."}` | refuses the write with that text |
+
+A refusal is a 422 line `feature <uuid>: <rule name>: <message>`, as for the
+schema checks, and so is an expression that raises. A calculation result with
+`edit`, `calculationRequired` or `validationRequired` is refused. A calculation
+rule on a delete can only refuse. A whole Number written to an `integer` field
+is stored as a JSON integer. A Date is stored as RFC 3339 text in UTC.
+
+Geometries are in the dataset's native CRS: the version's `native_geometry`
+when it is in that CRS, otherwise its EPSG:4326 geometry transformed with
+projicio. `Area`, `Length`, `Distance`, `Buffer` and the other planar functions
+answer in the native CRS's units, degrees for EPSG:4326. The `Geodetic`
+functions compute on the ellipsoid. A geometry a calculation rule returns is
+stored as the native geometry and transformed to EPSG:4326. Each geometry
+function runs as one PostGIS statement.
+
+`"skip_calculation_rules": true` on a commit or a check skips the calculation
+rules and keeps the values sent, for deltas ArcGIS already calculated. It needs
+the `ptolemy:arcgis-delta` scope, see
+[Tool tokens and API keys](#tool-tokens-and-api-keys).
+
+The Arcade subset, from Esri's
+[function reference](https://developers.arcgis.com/arcade/function-reference/):
+
+| Family | Supported | Left out |
+|---|---|---|
+| Logical | Boolean, Decode, DefaultValue, Equals, IIf, IsEmpty, IsNan, TypeOf, When | none |
+| Math | Abs, Acos, Asin, Atan, Atan2, Average, Ceil, Constrain, Cos, Exp, Floor, Log, Max, Mean, Min, Number, Pow, Product, Random, Round, Sign, Sin, Sqrt, Stdev, Sum, Tan, Variance | Hash |
+| Text | Concatenate, Count, Find, FromCharCode, FromCodePoint, Guid, Left, Lower, Mid, Proper, Replace, Right, Split, StandardizeGuid, Text, ToCharCode, ToCodePoint, ToHex, Trim, Upper, UrlEncode | StandardizeFilename |
+| Date | Date, DateAdd, DateDiff, DateOnly, Day, Hour, ISOMonth, ISOWeek, ISOWeekday, ISOYear, Millisecond, Minute, Month, Now, Second, Time, Timestamp, Today, ToUTC, Week, Weekday, Year | ChangeTimeZone, TimeZone, TimeZoneOffset, ToLocal |
+| Array | All, Any, Array, Back, Count, DefaultValue, Distinct, Erase, Filter, First, Front, HasValue, Includes, IndexOf, Insert, Map, None, Pop, Push, Reduce, Resize, Reverse, Slice, Sort, Splice, Top | none |
+| Dictionary | Count, DefaultValue, Dictionary, Erase, FromJSON, GetKeys, GetValues, HasKey, HasValue, Insert | none |
+| Feature | DefaultValue, Domain, DomainCode, DomainName, Expects, Feature, HasKey, HasValue, Schema, SubtypeCode, SubtypeName, Subtypes | FeatureInFilter, GdbVersion, TimeReceived |
+| Geometry | Angle, Area, AreaGeodetic, Bearing, Buffer, BufferGeodetic, Centroid, Clip, Contains, ConvexHull, Crosses, Cut, Densify, DensifyGeodetic, Difference, Disjoint, Distance, DistanceGeodetic, EnvelopeIntersects, Equals, Extent, Generalize, Geometry, Intersection, Intersects, IsSelfIntersecting, IsSimple, Length, LengthGeodetic, MultiPartToSinglePart, Multipoint, Overlaps, Point, Polygon, Polyline, Relate, Simplify, SymmetricDifference, Touches, Union, Within | ConvertDirection, DistanceToCoordinate, Length3D, MeasureToCoordinate, NearestCoordinate, NearestVertex, Offset, PointToCoordinate, RingIsClockwise, Rotate, SetGeometry |
+
+The FeatureSet, Debugging, Enterprise, AI, Portal, Track, Knowledge graph,
+Pixel and Voxel families are left out, as are the Database bundle
+(`NextSequenceValue`), `$datastore` and `$featureSet`. So are the Attachment,
+Portal, KnowledgeGraph, Pixel and Voxel types.
+
+Where the subset differs from ArcGIS:
+
+- Every Date is in UTC. `Now` and `Today` read the commit's time, the same for
+  every rule in one commit.
+- Text functions count Unicode characters, not UTF-16 units.
+- `Round` rounds half up. `Stdev` and `Variance` use the population form.
+- `TypeOf(null)` is `""`. `Domain`, `DomainName`, `DomainCode`, `SubtypeCode`
+  and `SubtypeName` answer null when there is no domain, no matching code or no
+  subtypes.
+- `Filter`, `Any`, `All` and `None` treat a result that is not a Boolean as
+  false.
+- `Cut` does not sort its pieces into left and right. `IsSimple` on a polygon is
+  `ST_IsValid`.
+- A planar function given a unit raises on a geographic CRS.
+- A script stops with an error after 10 million loop steps or at a call depth of
+  200.
+- `Do` in a date pattern is the day followed by `o`. Esri prints `Do`.
+- A geometry in another spatial reference than the dataset's is not refused,
+  where Esri's executor refuses one that differs from its own.
 
 ## Audit log
 
@@ -1047,7 +1168,7 @@ and MobilityDB routes.
 |-----------|-------|
 | Rate limiting | None. Put a proxy in front |
 | Feature locking | None. Use branches and the merge conflict flow |
-| Attribute rules | Stored and served, enforced nowhere. There is no expression engine |
+| Validation rules | Stored and served, never run |
 | Multi-tenancy | None. One instance is one tenant |
 | Parcel split and merge | `POST /api/v1/parcels/split` and `/parcels/merge` answer the input geometry as hex WKB and a message telling the caller to do it elsewhere. The geoprocessing `split` and `merge` routes do compute a geometry |
 | Pluggable storage backends | `DataStore` in `ptolemy-core` is implemented by `ptolemy-geopackage`, `ptolemy-mongodb` and `ptolemy-elasticsearch`, and no binary uses any of them. The server and CLI use `PgStore`, which does not implement it |
@@ -1128,6 +1249,20 @@ The MongoDB and Elasticsearch tests are ignored by default. Run them with
 `cargo test -p ptolemy-mongodb -- --ignored` against `PTOLEMY_MONGO_URI`
 (default `mongodb://localhost:27019`) and `cargo test -p ptolemy-elasticsearch
 -- --ignored` against `PTOLEMY_ES_URL` (default `http://localhost:9209`).
+
+`proofs/arcade-parity/` runs `corpus.txt`, expressions separated by `---`
+lines, through `ptolemy-arcade` and through the Arcade executor of
+`@arcgis/core` under Node, and prints every result that differs:
+
+```bash
+cargo run -q -p ptolemy-arcade --example parity -- proofs/arcade-parity/corpus.txt target/arcade-ptolemy.json
+cd proofs/arcade-parity
+pnpm install
+TZ=UTC node compare.mjs corpus.txt ../../target/arcade-ptolemy.json
+```
+
+The corpus covers the language and the functions that need no database.
+Numbers agree within a relative 1e-12, and two errors agree whatever their text.
 
 ## Project Structure
 

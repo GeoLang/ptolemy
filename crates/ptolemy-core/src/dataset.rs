@@ -30,6 +30,10 @@ pub struct Dataset {
     /// cannot be sidestepped by naming a project at creation time.
     #[serde(default)]
     pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub native_srid: Option<i32>,
+    #[serde(default)]
+    pub native_crs_wkt: Option<String>,
 }
 
 /// Who may read a dataset's content. `Private` is enforced only when auth is
@@ -57,6 +61,28 @@ impl Visibility {
             "public" => Some(Visibility::Public),
             "private" => Some(Visibility::Private),
             _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Crs {
+    Epsg(i32),
+    Wkt(String),
+}
+
+impl Crs {
+    pub fn user_input(&self) -> String {
+        match self {
+            Crs::Epsg(srid) => format!("EPSG:{srid}"),
+            Crs::Wkt(wkt) => wkt.clone(),
+        }
+    }
+
+    pub fn names_native(&self, native_srid: Option<i32>, native_crs_wkt: Option<&str>) -> bool {
+        match self {
+            Crs::Epsg(srid) => native_crs_wkt.is_none() && native_srid == Some(*srid),
+            Crs::Wkt(wkt) => native_crs_wkt == Some(wkt.as_str()),
         }
     }
 }

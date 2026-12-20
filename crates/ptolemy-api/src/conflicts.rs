@@ -463,9 +463,10 @@ async fn resolve_and_merge(
             &message,
             actor.or_body(&req.author),
             &final_ops,
-            ptolemy_storage::CommitParents {
+            ptolemy_storage::CommitOptions {
                 expected_head: ptolemy_storage::ExpectedHead::At(Some(target_head)),
                 merge_parent: Some(source_head),
+                calculation_rules: ptolemy_storage::CalculationRules::Run,
             },
             &actor.writer(),
         )

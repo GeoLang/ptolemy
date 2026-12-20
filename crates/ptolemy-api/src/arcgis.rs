@@ -68,6 +68,7 @@ use axum::{
     routing::{get, post},
 };
 use ptolemy_core::diff::DiffOp;
+use ptolemy_core::feature::global_id;
 use ptolemy_core::schema::{FieldDef, FieldType, parse_date, text_of};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -1471,7 +1472,7 @@ async fn run_query(
                 let value = match field.kind {
                     Kind::Oid => oid.map(Value::from).unwrap_or(Value::Null),
                     // the feature's own uuid, in the shape Esri writes a guid in
-                    Kind::GlobalId => Value::from(attachments::global_id(feature_id)),
+                    Kind::GlobalId => Value::from(global_id(feature_id)),
                     _ => field.value(&properties),
                 };
                 attributes.insert(field.name.clone(), value);
@@ -2042,9 +2043,10 @@ async fn apply_edits(
             "arcgis applyEdits",
             actor.or_body("arcgis"),
             &ops,
-            ptolemy_storage::CommitParents {
+            ptolemy_storage::CommitOptions {
                 expected_head,
                 merge_parent: None,
+                calculation_rules: ptolemy_storage::CalculationRules::Run,
             },
             &actor.writer(),
         )

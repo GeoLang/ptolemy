@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-20: **calculation and constraint attribute rules run on every write**.
+  Rule expressions are Arcade, run by the new `ptolemy-arcade` crate, with
+  geometry functions in PostGIS. A calculation rule writes a field or the
+  geometry, and a constraint rule refuses the write with 422. Rules take
+  `subtype_codes`, `triggering_fields`, `is_editable`, `error_number`,
+  `severity` and `description`. Creating a rule refuses an expression that does
+  not parse or uses a name outside the subset with 400, and an enabled
+  constraint rule that stored features break with 409. Datasets take a native
+  CRS, `native_srid` or `native_crs_wkt`, which rules compute in. A tool token
+  with the `ptolemy:arcgis-delta` scope can send `skip_calculation_rules` on a
+  commit or a check. Migration 046 disables every stored rule, so each has to
+  be enabled again, and refuses to run over duplicate rule names or an unknown
+  `rule_type` or `trigger_event`. Migration 047 adds the native CRS columns.
 - 2026-12-20: **topology rules**. `/api/v1/datasets/{id}/topology-rules` stores
   seven rules: polygons must not overlap or have gaps, polygons must be covered
   by one feature or by the union of another dataset, lines must not cross

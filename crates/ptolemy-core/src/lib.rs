@@ -17,7 +17,7 @@ pub mod topology;
 
 pub use branch::Branch;
 pub use changeset::Changeset;
-pub use dataset::{Dataset, GeometryType, Visibility};
+pub use dataset::{Crs, Dataset, GeometryType, Visibility};
 pub use datastore::{
     Bbox, BoxFuture, DataStore, DataStoreError, DataStoreRegistry, FeatureQuery, StoreCapabilities,
     StoreResult,

@@ -343,7 +343,7 @@ const BODY: &[(&str, &str)] = &[
     ),
     (
         "POST /api/v1/datasets/{id}/attribute-rules",
-        r#"{"name":"sweep","rule_type":"sweep","trigger_event":"sweep","expression":"sweep"}"#,
+        r#"{"name":"sweep","rule_type":"constraint","trigger_event":"insert","expression":"true","error_message":"sweep"}"#,
     ),
     (
         "POST /api/v1/datasets/{id}/domains",

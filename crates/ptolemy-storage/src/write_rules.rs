@@ -16,6 +16,9 @@ use sqlx::{PgConnection, Postgres, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::attribute_rules::{
+    CalculationRules, ParentVersion, load_attribute_rules, native_from_columns,
+};
 use crate::postgres::{
     PgStore, StoreError, branch_features_subquery, op_feature_id, parse_geometry_type,
 };
@@ -105,8 +108,10 @@ pub(crate) async fn apply_operations(
     conn: &mut PgConnection,
     changeset: &OpenChangeset,
     operations: &[DiffOp],
+    calculation_rules: CalculationRules,
 ) -> Result<Vec<ValidationError>, StoreError> {
     let rules = dataset_write_rules(conn, changeset.dataset_id).await?;
+    let attribute_rules = load_attribute_rules(conn, changeset.dataset_id, &rules).await?;
     let mut violations = Vec::new();
     let mut touched = Touched {
         ids: Vec::new(),
@@ -115,18 +120,43 @@ pub(crate) async fn apply_operations(
     };
     for op in operations {
         let feature_id = op_feature_id(op);
-        let previous = match op {
+        let parent = match op {
             DiffOp::Insert { .. } => None,
             DiffOp::Update { .. } | DiffOp::Delete { .. } => {
-                previous_version(conn, changeset, feature_id).await?
+                parent_version(conn, changeset, feature_id).await?
             }
         };
-        let mut version = resolve(changeset, op, previous.as_ref())?;
-        if let Some(parent) = previous
-            .as_ref()
-            .and_then(|row| row.get::<Option<Vec<u8>>, _>("geom"))
-        {
-            touched.parent_geometries.push((feature_id, parent));
+        let mut version = resolve(changeset, op, parent.as_ref())?;
+        if version.operation == VersionOperation::Insert {
+            rules.apply_insert_defaults(&mut version.properties);
+        }
+        if calculation_rules == CalculationRules::Run && !attribute_rules.is_empty() {
+            let sent_properties = match op {
+                DiffOp::Update { properties, .. } => properties.as_ref(),
+                DiffOp::Insert { .. } | DiffOp::Delete { .. } => None,
+            };
+            violations.extend(
+                attribute_rules
+                    .calculate(
+                        conn,
+                        changeset.created_at,
+                        &mut version,
+                        parent.as_ref(),
+                        sent_properties,
+                    )
+                    .await?,
+            );
+        }
+        violations.extend(rules.check(&version));
+        if !attribute_rules.is_empty() {
+            violations.extend(
+                attribute_rules
+                    .constrain(conn, changeset.created_at, &version, parent.as_ref())
+                    .await?,
+            );
+        }
+        if let Some(geometry) = parent.as_ref().and_then(|p| p.geometry_wkb.clone()) {
+            touched.parent_geometries.push((feature_id, geometry));
         }
         if version.operation != VersionOperation::Delete {
             touched.ids.push(feature_id);
@@ -134,10 +164,6 @@ pub(crate) async fn apply_operations(
                 touched.new_geometries.push((feature_id, geometry.clone()));
             }
         }
-        if version.operation == VersionOperation::Insert {
-            rules.apply_insert_defaults(&mut version.properties);
-        }
-        violations.extend(rules.check(&version));
         insert_version(conn, changeset, &version).await?;
     }
     let committed = CommittedBranch {
@@ -148,20 +174,21 @@ pub(crate) async fn apply_operations(
     Ok(violations)
 }
 
-async fn previous_version(
+async fn parent_version(
     conn: &mut PgConnection,
     changeset: &OpenChangeset,
     feature_id: Uuid,
-) -> Result<Option<PgRow>, StoreError> {
+) -> Result<Option<ParentVersion>, StoreError> {
     // fill omitted fields from this branch's own chain, never other branches
-    Ok(sqlx::query(
+    let row = sqlx::query(
         "WITH RECURSIVE chain AS (
             SELECT id, parent_id FROM changesets WHERE id = $2
           UNION ALL
             SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
         )
-        SELECT ST_AsBinary(fv.geometry) as geom, fv.properties,
-               fv.valid_from, fv.valid_to
+        SELECT ST_AsBinary(fv.geometry) AS geometry, fv.properties,
+               fv.valid_from, fv.valid_to, ST_AsBinary(fv.native_geometry) AS native_geometry,
+               ST_SRID(fv.native_geometry) AS native_srid, fv.native_crs_wkt
         FROM feature_versions fv
         JOIN chain ch ON fv.changeset_id = ch.id
         WHERE fv.feature_id = $1 AND fv.operation != 'delete'
@@ -170,13 +197,24 @@ async fn previous_version(
     .bind(feature_id)
     .bind(changeset.changeset_id)
     .fetch_optional(&mut *conn)
-    .await?)
+    .await?;
+    Ok(row.map(|row| ParentVersion {
+        geometry_wkb: row.get("geometry"),
+        properties: row.get("properties"),
+        valid_from: row.get("valid_from"),
+        valid_to: row.get("valid_to"),
+        native: native_from_columns(
+            row.get("native_geometry"),
+            row.get("native_srid"),
+            row.get("native_crs_wkt"),
+        ),
+    }))
 }
 
 fn resolve(
     changeset: &OpenChangeset,
     op: &DiffOp,
-    previous: Option<&PgRow>,
+    previous: Option<&ParentVersion>,
 ) -> Result<ResolvedVersion, StoreError> {
     match op {
         DiffOp::Insert {
@@ -210,17 +248,19 @@ fn resolve(
                 ))
             })?;
             let (valid_from, valid_to) = if valid_from.is_none() && valid_to.is_none() {
-                (previous.get("valid_from"), previous.get("valid_to"))
+                (previous.valid_from, previous.valid_to)
             } else {
                 (*valid_from, *valid_to)
             };
             Ok(ResolvedVersion {
                 feature_id: *feature_id,
                 operation: VersionOperation::Update,
-                geometry_wkb: geometry_wkb.clone().or_else(|| previous.get("geom")),
+                geometry_wkb: geometry_wkb
+                    .clone()
+                    .or_else(|| previous.geometry_wkb.clone()),
                 properties: properties
                     .clone()
-                    .unwrap_or_else(|| previous.get("properties")),
+                    .unwrap_or_else(|| previous.properties.clone()),
                 // native is not inherited the way the fields above are: an
                 // omitted one means the new version has no original
                 native: native.clone(),
@@ -357,7 +397,7 @@ pub(crate) async fn dataset_write_rules(
     .map(domain_from_row)
     .collect::<Result<Vec<_>, _>>()?;
     let subtype_rows = sqlx::query(
-        "SELECT subtype_field, code, default_values, domain_assignments
+        "SELECT subtype_field, code, name, default_values, domain_assignments
          FROM subtypes WHERE dataset_id = $1 ORDER BY code",
     )
     .bind(dataset_id)
@@ -384,6 +424,7 @@ pub(crate) async fn dataset_write_rules(
                         .map_err(|e| bad(e.to_string()))?;
                 subtypes.push(Subtype {
                     code,
+                    name: row.get("name"),
                     default_values,
                     domain_assignments,
                 });
@@ -476,16 +517,23 @@ pub(crate) fn stored_features_conflict(violations: &[BranchViolation]) -> StoreE
 // ─── Check-only route ───────────────────────────────────────────────
 
 impl PgStore {
-    pub async fn create_rule_check(&self, created_by: &str) -> Result<Uuid, StoreError> {
+    pub async fn create_rule_check(
+        &self,
+        created_by: &str,
+        calculation_rules: CalculationRules,
+    ) -> Result<Uuid, StoreError> {
         sqlx::query("DELETE FROM rule_checks WHERE created_at < now() - interval '1 day'")
             .execute(&self.pool)
             .await?;
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO rule_checks (id, created_by) VALUES ($1, $2)")
-            .bind(id)
-            .bind(created_by)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO rule_checks (id, created_by, skip_calculation_rules) VALUES ($1, $2, $3)",
+        )
+        .bind(id)
+        .bind(created_by)
+        .bind(calculation_rules == CalculationRules::Skip)
+        .execute(&self.pool)
+        .await?;
         Ok(id)
     }
 
@@ -565,12 +613,18 @@ impl PgStore {
 
     pub async fn run_rule_check(&self, check_id: Uuid) -> Result<Vec<BranchViolation>, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let created_by: String =
-            sqlx::query_scalar("SELECT created_by FROM rule_checks WHERE id = $1 FOR UPDATE")
-                .bind(check_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+        let check = sqlx::query(
+            "SELECT created_by, skip_calculation_rules FROM rule_checks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(check_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+        let created_by: String = check.get("created_by");
+        let calculation_rules = match check.get::<bool, _>("skip_calculation_rules") {
+            true => CalculationRules::Skip,
+            false => CalculationRules::Run,
+        };
         let rows = sqlx::query(
             "SELECT branch_id, operation FROM rule_check_operations
              WHERE check_id = $1 ORDER BY position",
@@ -622,7 +676,9 @@ impl PgStore {
                 operations,
             )
             .await?;
-            for violation in apply_operations(&mut tx, &changeset, operations).await? {
+            for violation in
+                apply_operations(&mut tx, &changeset, operations, calculation_rules).await?
+            {
                 violations.push(BranchViolation {
                     branch_id: *branch_id,
                     violation,

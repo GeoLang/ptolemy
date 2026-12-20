@@ -286,23 +286,8 @@ impl PgStore {
 
 pub struct SubtypeInput<'a> {
     pub subtype_field: &'a str,
-    pub name: &'a str,
     pub subtype: &'a Subtype,
     pub is_default: bool,
-}
-
-pub struct AttributeRuleInput<'a> {
-    pub name: &'a str,
-    pub rule_type: &'a str,
-    pub trigger_event: &'a str,
-    pub expression: &'a str,
-    pub error_message: Option<&'a str>,
-}
-
-pub struct AttributeRulePatch<'a> {
-    pub expression: Option<&'a str>,
-    pub error_message: Option<&'a str>,
-    pub enabled: Option<bool>,
 }
 
 impl PgStore {
@@ -403,7 +388,7 @@ impl PgStore {
         .bind(id)
         .bind(dataset_id)
         .bind(input.subtype_field)
-        .bind(input.name)
+        .bind(&input.subtype.name)
         .bind(input.subtype.code)
         .bind(Value::Object(input.subtype.default_values.clone()))
         .bind(serde_json::json!(input.subtype.domain_assignments))
@@ -457,66 +442,6 @@ impl PgStore {
                 .await?;
         }
         tx.commit().await?;
-        Ok(())
-    }
-
-    /// `grant` is on the dataset the rule belongs to.
-    pub async fn create_attribute_rule(
-        &self,
-        grant: &WriteGrant,
-        input: &AttributeRuleInput<'_>,
-    ) -> Result<Uuid, StoreError> {
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO attribute_rules (id, dataset_id, name, rule_type, trigger_event, expression, error_message)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(id)
-        .bind(grant.id())
-        .bind(input.name)
-        .bind(input.rule_type)
-        .bind(input.trigger_event)
-        .bind(input.expression)
-        .bind(input.error_message)
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
-    }
-
-    pub async fn update_attribute_rule(
-        &self,
-        grant: &WriteGrant,
-        patch: &AttributeRulePatch<'_>,
-    ) -> Result<(), StoreError> {
-        if let Some(expr) = patch.expression {
-            sqlx::query("UPDATE attribute_rules SET expression = $2 WHERE id = $1")
-                .bind(grant.id())
-                .bind(expr)
-                .execute(&self.pool)
-                .await?;
-        }
-        if let Some(message) = patch.error_message {
-            sqlx::query("UPDATE attribute_rules SET error_message = $2 WHERE id = $1")
-                .bind(grant.id())
-                .bind(message)
-                .execute(&self.pool)
-                .await?;
-        }
-        if let Some(enabled) = patch.enabled {
-            sqlx::query("UPDATE attribute_rules SET enabled = $2 WHERE id = $1")
-                .bind(grant.id())
-                .bind(enabled)
-                .execute(&self.pool)
-                .await?;
-        }
-        Ok(())
-    }
-
-    pub async fn delete_attribute_rule(&self, grant: &WriteGrant) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM attribute_rules WHERE id = $1")
-            .bind(grant.id())
-            .execute(&self.pool)
-            .await?;
         Ok(())
     }
 }

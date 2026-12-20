@@ -2,16 +2,16 @@
 // License, v. 3.0. If a copy of the AGPL was not distributed with this
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
-use projicio_core::{Coord3d, Transform};
-use ptolemy_core::geoconvert::{map_wkb_coordinates, wkb_bbox};
+use ptolemy_core::geoconvert::wkb_bbox;
 use ptolemy_core::schema::ValidationError;
 use ptolemy_core::topology::{
-    Covering, GeometryFamily, RuleCrs, TopologyRule, TopologyRuleBody, TopologyRuleKind,
+    Covering, GeometryFamily, TopologyRule, TopologyRuleBody, TopologyRuleKind,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
+use crate::crs::Projection;
 use crate::postgres::{StoreError, branch_features_subquery, parse_geometry_type};
 use crate::write_rules::stored_value_error;
 
@@ -78,30 +78,6 @@ impl crate::postgres::PgStore {
 }
 
 // ─── Rule definitions ───────────────────────────────────────────────
-
-struct RuleProjection {
-    into_rule_crs: Transform,
-    into_storage_crs: Transform,
-}
-
-impl RuleProjection {
-    fn of(rule: &TopologyRule) -> Result<RuleProjection, StoreError> {
-        let crs = rule.crs.user_input();
-        let unreadable =
-            |e: projicio_core::Error| StoreError::Conflict(format!("the rule's CRS: {e}"));
-        Ok(RuleProjection {
-            into_rule_crs: Transform::new("EPSG:4326", &crs).map_err(unreadable)?,
-            into_storage_crs: Transform::new(&crs, "EPSG:4326").map_err(unreadable)?,
-        })
-    }
-
-    fn storage_point(&self, x: f64, y: f64) -> String {
-        match self.into_storage_crs.convert(Coord3d { x, y, z: 0.0 }) {
-            Ok(point) => format!("POINT({} {})", point.x, point.y),
-            Err(_) => format!("POINT({x} {y}) in the rule's CRS"),
-        }
-    }
-}
 
 async fn dataset_family(
     conn: &mut PgConnection,
@@ -171,7 +147,7 @@ pub(crate) async fn validate_topology_rule(
             subtype_field(conn, covering.dataset_id, code).await?;
         }
     }
-    RuleProjection::of(rule)?;
+    Projection::of(&rule.crs)?;
     Ok(())
 }
 
@@ -215,37 +191,21 @@ struct CandidateQuery {
 }
 
 fn into_rule_crs(
-    projection: &RuleProjection,
+    projection: &Projection,
     feature_id: Uuid,
     wkb: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
-    map_wkb_coordinates(wkb, &mut |x, y| {
-        projection
-            .into_rule_crs
-            .convert(Coord3d { x, y, z: 0.0 })
-            .map(|point| (point.x, point.y))
-            .map_err(|e| e.to_string())
-    })
-    .map_err(|e| {
+    projection.wkb_in_crs(wkb).map_err(|e| {
         StoreError::Conflict(format!(
             "feature {feature_id} cannot be put in the rule's CRS: {e}"
         ))
     })
 }
 
-fn native_matches(row: &PgRow, crs: &RuleCrs) -> bool {
-    let srid: Option<i32> = row.get("native_srid");
-    let wkt: Option<String> = row.get("native_crs_wkt");
-    match crs {
-        RuleCrs::Epsg(rule_srid) => wkt.is_none() && srid == Some(*rule_srid),
-        RuleCrs::Wkt(rule_wkt) => wkt.as_deref() == Some(rule_wkt.as_str()),
-    }
-}
-
 async fn fill_candidates(
     conn: &mut PgConnection,
     rule: &TopologyRule,
-    projection: &RuleProjection,
+    projection: &Projection,
     query: CandidateQuery,
 ) -> Result<(), StoreError> {
     let subtype = match query.subtype_code {
@@ -281,7 +241,13 @@ async fn fill_candidates(
         let feature_id: Uuid = row.get("id");
         let native: Option<Vec<u8>> = row.get("native_geometry");
         let geometry = match native {
-            Some(native) if native_matches(row, &rule.crs) => native,
+            Some(native)
+                if rule
+                    .crs
+                    .names_native(row.get("native_srid"), row.get("native_crs_wkt")) =>
+            {
+                native
+            }
             _ => into_rule_crs(projection, feature_id, row.get("geometry"))?,
         };
         ids.push(feature_id);
@@ -319,10 +285,7 @@ fn union_bbox(boxes: impl IntoIterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
 // a straight edge in the rule's CRS bends in EPSG:4326, so each side is sampled
 const ENVELOPE_SAMPLES_PER_SIDE: usize = 16;
 
-fn storage_envelope(
-    projection: &RuleProjection,
-    rule_bbox: [f64; 4],
-) -> Result<[f64; 4], StoreError> {
+fn storage_envelope(projection: &Projection, rule_bbox: [f64; 4]) -> Result<[f64; 4], StoreError> {
     let [min_x, min_y, max_x, max_y] = rule_bbox;
     let mut points = Vec::with_capacity(4 * (ENVELOPE_SAMPLES_PER_SIDE + 1));
     for step in 0..=ENVELOPE_SAMPLES_PER_SIDE {
@@ -335,9 +298,8 @@ fn storage_envelope(
         .into_iter()
         .map(|(x, y)| {
             projection
-                .into_storage_crs
-                .convert(Coord3d { x, y, z: 0.0 })
-                .map(|point| [point.x, point.y, point.x, point.y])
+                .storage_coordinate(x, y)
+                .map(|(x, y)| [x, y, x, y])
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| {
@@ -403,7 +365,7 @@ async fn overlaps(
 async fn gaps(
     conn: &mut PgConnection,
     rule: &TopologyRule,
-    projection: &RuleProjection,
+    projection: &Projection,
     region: &[(Uuid, Vec<u8>)],
 ) -> Result<Vec<ValidationError>, StoreError> {
     let (ids, geometries): (Vec<Uuid>, Vec<Vec<u8>>) = region.iter().cloned().unzip();
@@ -510,7 +472,7 @@ async fn self_intersections(
 async fn dangles(
     conn: &mut PgConnection,
     rule: &TopologyRule,
-    projection: &RuleProjection,
+    projection: &Projection,
     touched: &[Uuid],
     parents: &[Vec<u8>],
 ) -> Result<Vec<ValidationError>, StoreError> {
@@ -550,7 +512,7 @@ async fn dangles(
 async fn uncovered_endpoints(
     conn: &mut PgConnection,
     rule: &TopologyRule,
-    projection: &RuleProjection,
+    projection: &Projection,
     covering: Covering,
     touched: &[Uuid],
 ) -> Result<Vec<ValidationError>, StoreError> {
@@ -609,7 +571,7 @@ struct Checked {
 }
 
 fn rule_crs_geometries(
-    projection: &RuleProjection,
+    projection: &Projection,
     geometries: &[(Uuid, Vec<u8>)],
 ) -> Result<Vec<(Uuid, Vec<u8>)>, StoreError> {
     geometries
@@ -633,7 +595,7 @@ async fn checked_rows(conn: &mut PgConnection) -> Result<Vec<(Uuid, Vec<u8>)>, S
 async fn fill_checked(
     conn: &mut PgConnection,
     rule: &TopologyRule,
-    projection: &RuleProjection,
+    projection: &Projection,
     branch_id: Uuid,
     scope: &Scope<'_>,
 ) -> Result<Checked, StoreError> {
@@ -727,7 +689,7 @@ pub(crate) async fn check_rule(
     branch_id: Uuid,
     scope: Scope<'_>,
 ) -> Result<Vec<ValidationError>, StoreError> {
-    let projection = RuleProjection::of(rule)?;
+    let projection = Projection::of(&rule.crs)?;
     reset_candidates(conn).await?;
     let checked = fill_checked(conn, rule, &projection, branch_id, &scope).await?;
     if checked.touched.is_empty() && checked.parents.is_empty() {

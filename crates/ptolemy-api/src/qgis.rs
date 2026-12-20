@@ -581,9 +581,10 @@ async fn qgis_push(
             &req.message,
             actor.or_body(&req.author),
             &ops,
-            ptolemy_storage::CommitParents {
+            ptolemy_storage::CommitOptions {
                 expected_head: ptolemy_storage::ExpectedHead::At(branch.head),
                 merge_parent: None,
+                calculation_rules: ptolemy_storage::CalculationRules::Run,
             },
             &actor.writer(),
         )

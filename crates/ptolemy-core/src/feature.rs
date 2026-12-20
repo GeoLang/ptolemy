@@ -21,3 +21,21 @@ pub struct Feature {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub valid_to: Option<OffsetDateTime>,
 }
+
+pub fn global_id(id: Uuid) -> String {
+    format!("{{{}}}", id.to_string().to_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_global_id_is_the_uuid_in_braces_upper_case() {
+        let id = Uuid::parse_str("018f3a2b-7c4d-7e1f-8a9b-0c1d2e3f4a5b").unwrap();
+        assert_eq!(
+            global_id(id),
+            "{018F3A2B-7C4D-7E1F-8A9B-0C1D2E3F4A5B}".to_string()
+        );
+    }
+}

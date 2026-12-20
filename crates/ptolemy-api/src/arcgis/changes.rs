@@ -69,6 +69,7 @@ use axum::{
     http::HeaderMap,
 };
 use ptolemy_core::diff::DiffOp;
+use ptolemy_core::feature::global_id;
 use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -742,7 +743,7 @@ async fn attachment_edits(
     for row in &rows {
         match section(row.get("created_gen"), row.get("deleted_gen"), from, to) {
             Section::Add => added.push(row),
-            Section::Delete => delete_ids.push(attachments::global_id(row.get("id"))),
+            Section::Delete => delete_ids.push(global_id(row.get("id"))),
             Section::Neither => {}
         }
     }
@@ -760,8 +761,8 @@ async fn attachment_edits(
             let id: Uuid = row.get("id");
             Some(json!({
                 "attachmentId": attachments::derived_id(id),
-                "globalId": attachments::global_id(id),
-                "parentGlobalId": attachments::global_id(parent),
+                "globalId": global_id(id),
+                "parentGlobalId": global_id(parent),
                 "contentType": row.get::<String, _>("content_type"),
                 "name": row.get::<String, _>("name"),
                 "size": row.get::<i64, _>("size_bytes"),

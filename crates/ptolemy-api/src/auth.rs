@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 const PTOLEMY_READ_SCOPE: &str = "ptolemy:read";
 const PTOLEMY_WRITE_SCOPE: &str = "ptolemy:write";
+pub const ARCGIS_DELTA_SCOPE: &str = "ptolemy:arcgis-delta";
 const COLLABORATION_PREFIX: &str = "/api/v1/workspaces";
 const PROJECT_PREFIX: &str = "/api/v1/projects";
 const INVITATION_ACCEPT_PATH: &str = "/api/v1/invitations/accept";
@@ -716,6 +717,7 @@ pub async fn auth_middleware(
                 );
             }
             request.extensions_mut().insert(claims.clone());
+            request.extensions_mut().insert(ToolScopes(scopes.clone()));
         } else if let Some(VerifiedCaller::Platform(claims)) = verified {
             request.extensions_mut().insert(claims);
         }
@@ -765,8 +767,14 @@ pub async fn auth_middleware(
     }
 
     request.extensions_mut().insert(verified.claims().clone());
+    if let VerifiedCaller::Tool { scopes, .. } = verified {
+        request.extensions_mut().insert(ToolScopes(scopes));
+    }
     next.run(request).await
 }
+
+#[derive(Debug, Clone)]
+struct ToolScopes(Vec<String>);
 
 /// Marker put in the request extensions when auth is enabled. Absent means dev
 /// mode, where per-dataset permissions and visibility are not enforced at all.
@@ -781,6 +789,7 @@ pub struct AuthEnabled;
 pub struct Actor {
     claims: Option<Claims>,
     auth_enabled: bool,
+    tool_scopes: Vec<String>,
 }
 
 impl Actor {
@@ -804,6 +813,10 @@ impl Actor {
 
     pub fn is_instance_admin(&self) -> bool {
         self.claims.as_ref().is_some_and(Claims::can_admin)
+    }
+
+    pub fn has_tool_scope(&self, scope: &str) -> bool {
+        self.auth_enabled && self.tool_scopes.iter().any(|granted| granted == scope)
     }
 
     pub fn claims(&self) -> Option<&Claims> {
@@ -842,6 +855,10 @@ impl Actor {
         Actor {
             claims: extensions.get::<Claims>().cloned(),
             auth_enabled: extensions.get::<AuthEnabled>().is_some(),
+            tool_scopes: extensions
+                .get::<ToolScopes>()
+                .map(|scopes| scopes.0.clone())
+                .unwrap_or_default(),
         }
     }
 }

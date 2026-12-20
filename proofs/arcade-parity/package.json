@@ -1,0 +1,8 @@
+{
+  "name": "arcade-parity",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@arcgis/core": "5.2.13"
+  }
+}

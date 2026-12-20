@@ -333,6 +333,8 @@ async fn main() -> anyhow::Result<()> {
                     external: None,
                     visibility: Default::default(),
                     project_id: None,
+                    native_srid: None,
+                    native_crs_wkt: None,
                 };
                 // the CLI runs with database credentials, not a token: it is
                 // always unenforced and grants no creator row

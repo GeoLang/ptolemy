@@ -25,6 +25,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use ptolemy_core::feature::global_id;
 use ptolemy_storage::{Attachment, AttachmentMeta};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -79,13 +80,6 @@ pub(super) fn derived_id(id: Uuid) -> i64 {
     digest[..6]
         .iter()
         .fold(0i64, |built, byte| (built << 8) | i64::from(*byte))
-}
-
-/// The uuid as Esri writes a global id: in braces and upper case. Both an
-/// attachment's own id and a feature's are written this way, and `/query` serves
-/// the layer's virtual `globalid` field in the same shape.
-pub(super) fn global_id(id: Uuid) -> String {
-    format!("{{{}}}", id.to_string().to_uppercase())
 }
 
 /// The absolute URL an attachment's bytes are fetched from, which is the same
@@ -674,15 +668,6 @@ mod tests {
         let second = Uuid::from_bytes(bytes);
         assert_eq!(first.as_bytes()[..6], second.as_bytes()[..6]);
         assert_ne!(derived_id(first), derived_id(second));
-    }
-
-    #[test]
-    fn a_global_id_is_the_uuid_in_braces_upper_case() {
-        let id = Uuid::parse_str("018f3a2b-7c4d-7e1f-8a9b-0c1d2e3f4a5b").unwrap();
-        assert_eq!(
-            global_id(id),
-            "{018F3A2B-7C4D-7E1F-8A9B-0C1D2E3F4A5B}".to_string()
-        );
     }
 
     /// A layer stands in for the messages, which name it.

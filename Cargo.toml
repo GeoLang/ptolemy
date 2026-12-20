@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ptolemy-core",
+    "crates/ptolemy-arcade",
     "crates/ptolemy-api",
     "crates/ptolemy-cli",
     "crates/ptolemy-storage",

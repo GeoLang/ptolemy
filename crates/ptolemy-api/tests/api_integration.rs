@@ -6925,6 +6925,8 @@ async fn seed_unowned_dataset(state: &AppState) -> (Uuid, Uuid) {
         external: None,
         visibility: Default::default(),
         project_id: None,
+        native_srid: None,
+        native_crs_wkt: None,
     };
     state.create_dataset(&ds, None).await.unwrap();
     let branch = ptolemy_core::branch::Branch {
@@ -8617,7 +8619,7 @@ const PTOLEMY_WRITE_SCOPE: &str = "ptolemy:write";
 
 /// A tool token of the shape the platform mint issues: `token_use` and a scope
 /// array, and no role at all.
-fn tool_write_token() -> String {
+fn tool_token(scopes: &[&str]) -> String {
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -8629,7 +8631,7 @@ fn tool_write_token() -> String {
             "sub": "mcp-tool",
             "exp": exp,
             "token_use": "tool",
-            "scope": [PTOLEMY_WRITE_SCOPE],
+            "scope": scopes,
         }),
         &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()),
     )
@@ -9077,7 +9079,7 @@ async fn test_detach_takes_either_dataset_admin_or_project_editor() {
 async fn test_tool_tokens_cannot_attach_or_detach() {
     let app = setup_app_authed().await;
     let (dataset_id, _, project_id, carol) = seed_attached_dataset(&app).await;
-    let tool = tool_write_token();
+    let tool = tool_token(&[PTOLEMY_WRITE_SCOPE]);
 
     let (status, body) = attach_project(&app, &tool, dataset_id, project_id).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "tool attaching: {body}");
@@ -11834,7 +11836,8 @@ fn gated_writes(dataset_id: Uuid, branch_id: Uuid) -> Vec<(&'static str, String,
                 "name": "positive width",
                 "rule_type": "constraint",
                 "trigger_event": "insert",
-                "expression": "width > 0",
+                "expression": "DefaultValue($feature, \"width\", 1) > 0",
+                "error_message": "width must be positive",
             }),
         ),
         (
@@ -23182,4 +23185,760 @@ async fn test_check_answers_overlaps_in_source_data_for_an_empty_dataset_and_wri
     )
     .await;
     assert_eq!(rules, json!([]));
+}
+
+// ─── Attribute rules ────────────────────────────────────────────────
+
+async fn add_attribute_rule(app: &axum::Router, dataset_id: Uuid, rule: Value) -> Uuid {
+    let (status, body) = post_json(
+        app,
+        &format!("/api/v1/datasets/{dataset_id}/attribute-rules"),
+        rule,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+fn calculation_rule(name: &str, field_name: &str, expression: &str) -> Value {
+    json!({"name": name, "rule_type": "calculation", "trigger_event": "insert,update",
+           "field_name": field_name, "expression": expression})
+}
+
+fn constraint_rule(
+    name: &str,
+    trigger_event: &str,
+    expression: &str,
+    error_message: &str,
+) -> Value {
+    json!({"name": name, "rule_type": "constraint", "trigger_event": trigger_event,
+           "expression": expression, "error_message": error_message})
+}
+
+fn update_of(feature_id: Uuid, properties: Value) -> Value {
+    json!({"type": "update", "feature_id": feature_id, "properties": properties})
+}
+
+#[tokio::test]
+async fn test_calculation_rule_sets_a_field_through_commit_and_apply_edits() {
+    let (app, _) = setup_app().await;
+    let (name, dataset_id, branch_id) = editable_layer(&app, "calculated", "point").await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        calculation_rule("kind from name", "kind", "Upper($feature.name)"),
+    )
+    .await;
+
+    let oak = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            oak,
+            point_wkb(1.0, 1.0),
+            json!({"OBJECTID": 1, "name": "oak"})
+        )]),
+    )
+    .await;
+    assert_eq!(properties_of(&app, branch_id, oak).await["kind"], "OAK");
+
+    let edits = form_body(&[
+        ("f", "json".into()),
+        (
+            "adds",
+            json!([{"attributes": {"name": "elm"}, "geometry": {"x": 2.0, "y": 2.0}}]).to_string(),
+        ),
+    ]);
+    let (status, out) = post_form(&app, &apply_edits_url(&name), &edits).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(out["error"].is_null(), "{out}");
+    assert_eq!(out["addResults"][0]["success"], true, "{out}");
+    let elm: Vec<Value> = exported_features(&app, branch_id)
+        .await
+        .into_iter()
+        .filter(|feature| feature["properties"]["name"] == "elm")
+        .collect();
+    assert_eq!(elm.len(), 1, "{elm:?}");
+    assert_eq!(elm[0]["properties"]["kind"], "ELM", "{elm:?}");
+}
+
+#[tokio::test]
+async fn test_area_rule_reruns_on_a_geometry_update_in_the_native_crs() {
+    let (app, state) = setup_app().await;
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/datasets",
+        json!({"name": format!("utm_{}", Uuid::now_v7()), "geometry_type": "polygon",
+               "srid": 4326, "created_by": "test", "native_srid": 32632}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let dataset_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        calculation_rule("area", "area", "Area(Geometry($feature))"),
+    )
+    .await;
+    let in_4326 = |utm_hex: String| {
+        let pool = state.unguarded_pool().clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT encode(ST_AsBinary(ST_Transform(ST_GeomFromWKB(decode($1, 'hex'), 32632), 4326)), 'hex')",
+            )
+            .bind(utm_hex)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let utm_rectangle = |width: f64| rectangle(500000.0, 5000000.0, 500000.0 + width, 5000100.0);
+
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "insert", "feature_id": feature_id,
+                "geometry_wkb_hex": in_4326(utm_rectangle(100.0)).await,
+                "native_geometry_wkb_hex": utm_rectangle(100.0), "native_srid": 32632,
+                "properties": {}}]),
+    )
+    .await;
+    assert_near(
+        &properties_of(&app, branch_id, feature_id).await["area"],
+        10000.0,
+        1e-6,
+    );
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "update", "feature_id": feature_id,
+                "geometry_wkb_hex": in_4326(utm_rectangle(200.0)).await,
+                "native_geometry_wkb_hex": utm_rectangle(200.0), "native_srid": 32632}]),
+    )
+    .await;
+    assert_near(
+        &properties_of(&app, branch_id, feature_id).await["area"],
+        20000.0,
+        1e-6,
+    );
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "update", "feature_id": feature_id,
+                "geometry_wkb_hex": in_4326(utm_rectangle(300.0)).await}]),
+    )
+    .await;
+    assert_near(
+        &properties_of(&app, branch_id, feature_id).await["area"],
+        30000.0,
+        0.01,
+    );
+}
+
+#[tokio::test]
+async fn test_original_feature_is_null_on_insert_and_the_parent_on_update() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        calculation_rule(
+            "original",
+            "original",
+            r#"IIf($originalFeature == null, "null", "set")"#,
+        ),
+    )
+    .await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        calculation_rule(
+            "original name",
+            "original_name",
+            r#"IIf($originalFeature?.name == null, "null", $originalFeature.name)"#,
+        ),
+    )
+    .await;
+
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"name": "a"})
+        )]),
+    )
+    .await;
+    let inserted = properties_of(&app, branch_id, feature_id).await;
+    assert_eq!(inserted["original"], "null", "{inserted}");
+    assert_eq!(inserted["original_name"], "null", "{inserted}");
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([update_of(feature_id, json!({"name": "b"}))]),
+    )
+    .await;
+    let updated = properties_of(&app, branch_id, feature_id).await;
+    assert_eq!(updated["original"], "set", "{updated}");
+    assert_eq!(updated["original_name"], "a", "{updated}");
+}
+
+#[tokio::test]
+async fn test_constraint_rule_refuses_inserts_updates_and_deletes() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    for rule in [
+        constraint_rule(
+            "no closed",
+            "insert,update",
+            r#"$feature.status != "closed""#,
+            "closed is not a status",
+        ),
+        constraint_rule(
+            "no frozen",
+            "insert,update",
+            r#"IIf($feature.status == "frozen", {"errorMessage": "frozen on " + $editcontext.editType}, true)"#,
+            "unused",
+        ),
+        constraint_rule(
+            "keep",
+            "delete",
+            r#"$feature.status != "kept""#,
+            "kept features stay",
+        ),
+        constraint_rule(
+            "pin",
+            "delete",
+            r#"IIf($feature.status == "pinned", {"errorMessage": "pinned on " + $editcontext.editType}, true)"#,
+            "unused",
+        ),
+    ] {
+        add_attribute_rule(&app, dataset_id, rule).await;
+    }
+
+    let refused = |operation: Value, rule: &'static str, text: &'static str| {
+        let app = app.clone();
+        async move {
+            let feature_id = Uuid::parse_str(operation["feature_id"].as_str().unwrap()).unwrap();
+            let message = refused_commit(&app, branch_id, json!([operation])).await;
+            assert_eq!(
+                violations_in(&message),
+                vec![broke(feature_id, rule)],
+                "{message}"
+            );
+            assert!(message.contains(text), "{message}");
+        }
+    };
+    let status = |status: &str| json!({"status": status});
+
+    refused(
+        insert_at(Uuid::now_v7(), point_wkb(1.0, 1.0), status("closed")),
+        "no closed",
+        "closed is not a status",
+    )
+    .await;
+    refused(
+        insert_at(Uuid::now_v7(), point_wkb(1.0, 1.0), status("frozen")),
+        "no frozen",
+        "frozen on INSERT",
+    )
+    .await;
+
+    let (open, kept, pinned) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(open, point_wkb(1.0, 1.0), status("open")),
+            insert_at(kept, point_wkb(2.0, 2.0), status("kept")),
+            insert_at(pinned, point_wkb(3.0, 3.0), status("pinned")),
+        ]),
+    )
+    .await;
+    refused(
+        update_of(open, status("closed")),
+        "no closed",
+        "closed is not a status",
+    )
+    .await;
+    refused(
+        update_of(open, status("frozen")),
+        "no frozen",
+        "frozen on UPDATE",
+    )
+    .await;
+    refused(deletion(kept), "keep", "kept features stay").await;
+    refused(deletion(pinned), "pin", "pinned on DELETE").await;
+    commit_features(&app, branch_id, json!([deletion(open)])).await;
+}
+
+#[tokio::test]
+async fn test_calculated_field_that_is_not_editable_refuses_an_edit() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let mut rule = calculation_rule("stamp", "code", r#""calc""#);
+    rule["is_editable"] = json!(false);
+    add_attribute_rule(&app, dataset_id, rule).await;
+
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"code": "x", "name": "a"})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, branch_id, feature_id).await["code"],
+        "calc"
+    );
+
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([update_of(feature_id, json!({"code": "other", "name": "a"}))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(feature_id, "stamp")],
+        "{message}"
+    );
+    assert!(message.contains("cannot be edited"), "{message}");
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([update_of(feature_id, json!({"code": "calc", "name": "b"}))]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, branch_id, feature_id).await["name"],
+        "b"
+    );
+}
+
+#[tokio::test]
+async fn test_calculation_rule_runs_only_when_a_triggering_field_changes() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        json!({"name": "count", "rule_type": "calculation", "trigger_event": "update",
+               "field_name": "edits", "triggering_fields": ["name"],
+               "expression": r#"DefaultValue($feature, "edits", 0) + 1"#}),
+    )
+    .await;
+
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"name": "a", "size": 1})
+        )]),
+    )
+    .await;
+    let edits = |properties: &Value| properties["edits"].as_f64();
+    let mut properties = properties_of(&app, branch_id, feature_id).await;
+    assert_eq!(edits(&properties), None, "{properties}");
+
+    for (field, value, expected) in [
+        ("name", json!("b"), 1.0),
+        ("size", json!(2), 1.0),
+        ("name", json!("c"), 2.0),
+    ] {
+        properties[field] = value;
+        commit_features(&app, branch_id, json!([update_of(feature_id, properties)])).await;
+        properties = properties_of(&app, branch_id, feature_id).await;
+        assert_eq!(edits(&properties), Some(expected), "{properties}");
+    }
+}
+
+#[tokio::test]
+async fn test_calculation_rule_with_subtype_codes_skips_other_subtypes() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true}),
+    )
+    .await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "track", "code": 2}),
+    )
+    .await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        json!({"name": "tag", "rule_type": "calculation", "trigger_event": "insert",
+               "field_name": "tag", "subtype_codes": [1], "expression": r#""tagged""#}),
+    )
+    .await;
+
+    let (road, track) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(road, point_wkb(1.0, 1.0), json!({"kind": 1})),
+            insert_at(track, point_wkb(2.0, 2.0), json!({"kind": 2})),
+        ]),
+    )
+    .await;
+    assert_eq!(properties_of(&app, branch_id, road).await["tag"], "tagged");
+    let track_properties = properties_of(&app, branch_id, track).await;
+    assert!(track_properties["tag"].is_null(), "{track_properties}");
+}
+
+#[tokio::test]
+async fn test_calculation_result_that_breaks_a_domain_is_refused() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_domain(&app, dataset_id, integer_range_domain("lanes", 1, 4)).await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "lanes", "field_type": "integer", "required": false, "domain": "lanes"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    add_attribute_rule(&app, dataset_id, calculation_rule("widen", "lanes", "9")).await;
+
+    let feature_id = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"lanes": 2})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(feature_id, "domain")],
+        "{message}"
+    );
+    assert!(message.contains("'lanes'"), "{message}");
+}
+
+#[tokio::test]
+async fn test_rule_creation_refuses_a_parse_error_and_an_unsupported_name() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let rules_url = format!("/api/v1/datasets/{dataset_id}/attribute-rules");
+    for (expression, expected) in [
+        ("$feature.width >", "line 1"),
+        (r#"Hash("x") == """#, "Hash"),
+        (r#"Count($datastore) > 0"#, "$datastore"),
+    ] {
+        let (status, body) = post_json(
+            &app,
+            &rules_url,
+            constraint_rule("bad", "insert", expression, "refused"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{expression}: {body}");
+        assert!(error_text(&body).contains(expected), "{expression}: {body}");
+    }
+    let (status, rules) = get_json(&app, &rules_url).await;
+    assert_eq!(status, StatusCode::OK, "{rules}");
+    assert_eq!(rules, json!([]));
+}
+
+#[tokio::test]
+async fn test_constraint_rule_is_refused_over_stored_features_when_created_or_enabled() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    commit_features(
+        &app,
+        main_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"width": 2})
+        )]),
+    )
+    .await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    let narrow = Uuid::now_v7();
+    commit_features(
+        &app,
+        dev_id,
+        json!([insert_at(narrow, point_wkb(2.0, 2.0), json!({"width": 0}))]),
+    )
+    .await;
+    let rule = constraint_rule(
+        "positive width",
+        "insert,update",
+        "$feature.width > 0",
+        "width must be positive",
+    );
+    let expected = vec![(dev_id, narrow, "positive width".to_string())];
+
+    let rules_url = format!("/api/v1/datasets/{dataset_id}/attribute-rules");
+    let (status, body) = post_json(&app, &rules_url, rule.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(stored_violations_in(error_text(&body)), expected, "{body}");
+
+    let mut disabled = rule;
+    disabled["enabled"] = json!(false);
+    let rule_id = add_attribute_rule(&app, dataset_id, disabled).await;
+    let rule_url = format!("/api/v1/attribute-rules/{rule_id}");
+    let (status, body) =
+        request_as(&app, "PUT", &rule_url, None, Some(json!({"enabled": true}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(stored_violations_in(error_text(&body)), expected, "{body}");
+    let (_, stored) = get_json(&app, &rule_url).await;
+    assert_eq!(stored["enabled"], false, "{stored}");
+}
+
+#[tokio::test]
+async fn test_merge_runs_constraint_rules_on_the_merged_feature() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        main_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"a": 1, "b": 1})
+        )]),
+    )
+    .await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        constraint_rule(
+            "sum",
+            "insert,update",
+            "$feature.a + $feature.b < 4",
+            "a and b are too big",
+        ),
+    )
+    .await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+
+    commit_features(
+        &app,
+        main_id,
+        json!([update_of(feature_id, json!({"a": 2, "b": 1}))]),
+    )
+    .await;
+    commit_features(
+        &app,
+        dev_id,
+        json!([update_of(feature_id, json!({"a": 1, "b": 2}))]),
+    )
+    .await;
+    let before = history_len(&app, main_id).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{main_id}/merge/{dev_id}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        violations_in(message),
+        vec![broke(feature_id, "sum")],
+        "{message}"
+    );
+    assert!(message.contains("a and b are too big"), "{message}");
+    assert_eq!(history_len(&app, main_id).await, before);
+}
+
+#[tokio::test]
+async fn test_skip_calculation_rules_needs_a_tool_token_with_the_arcgis_delta_scope() {
+    let (app, state) = setup_app_authed_with_state().await;
+    let (dataset_id, branch_id, carol) = owned_dataset(&app).await;
+    grant(&app, "datasets", dataset_id, "mcp-tool", "write").await;
+    for rule in [
+        json!({"name": "stamp", "rule_type": "calculation", "trigger_event": "insert",
+               "field_name": "code", "expression": r#""calculated""#}),
+        constraint_rule(
+            "positive width",
+            "insert",
+            r#"DefaultValue($feature, "width", 1) > 0"#,
+            "width must be positive",
+        ),
+        constraint_rule(
+            "sent code",
+            "insert",
+            r#"DefaultValue($feature, "code", "sent") == "sent""#,
+            "code was calculated",
+        ),
+    ] {
+        let (status, body) = request_as(
+            &app,
+            "POST",
+            &format!("/api/v1/datasets/{dataset_id}/attribute-rules"),
+            Some(&carol),
+            Some(rule),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let delta = tool_token(&[PTOLEMY_WRITE_SCOPE, "ptolemy:arcgis-delta"]);
+    let commit_url = format!("/api/v1/branches/{branch_id}/commit");
+    let skipped_commit = |feature_id: Uuid, width: i64| {
+        json!({"message": "delta", "author": "verne", "skip_calculation_rules": true,
+               "operations": [insert_at(feature_id, point_wkb(1.0, 1.0),
+                                        json!({"code": "sent", "width": width}))]})
+    };
+
+    let kept = Uuid::now_v7();
+    let (status, body) = request_as(
+        &app,
+        "POST",
+        &commit_url,
+        Some(&delta),
+        Some(skipped_commit(kept, 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, feature) = request_as(
+        &app,
+        "GET",
+        &format!("/api/v1/branches/{branch_id}/features/{kept}"),
+        Some(&carol),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{feature}");
+    assert_eq!(feature["properties"]["code"], "sent", "{feature}");
+
+    let narrow = Uuid::now_v7();
+    let (status, body) = request_as(
+        &app,
+        "POST",
+        &commit_url,
+        Some(&delta),
+        Some(skipped_commit(narrow, 0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        violations_in(error_text(&body)),
+        vec![broke(narrow, "positive width")],
+        "{body}"
+    );
+
+    let check_violations = |token: String, skip: bool| {
+        let app = app.clone();
+        async move {
+            let (status, body) = request_as(
+                &app,
+                "POST",
+                "/api/v1/checks",
+                Some(&token),
+                Some(json!({"skip_calculation_rules": skip})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let check_id = body["id"].as_str().unwrap().to_string();
+            let (status, body) = request_as(
+                &app,
+                "POST",
+                &format!("/api/v1/checks/{check_id}/edits"),
+                Some(&token),
+                Some(json!({"branch_id": branch_id, "operations": [insert_at(
+                    narrow,
+                    point_wkb(1.0, 1.0),
+                    json!({"code": "sent", "width": 0})
+                )]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            let (status, body) = request_as(
+                &app,
+                "POST",
+                &format!("/api/v1/checks/{check_id}/run"),
+                Some(&token),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let mut rules: Vec<String> = body["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|violation| violation["rule"].as_str().unwrap().to_string())
+                .collect();
+            rules.sort();
+            rules
+        }
+    };
+    assert_eq!(
+        check_violations(delta.clone(), true).await,
+        vec!["positive width"]
+    );
+    assert_eq!(
+        check_violations(carol.clone(), false).await,
+        vec!["positive width", "sent code"]
+    );
+
+    let api_key = seed_api_key(&state, "admin").await;
+    for (caller, token) in [
+        ("admin token", token_for_user("root", Role::Admin)),
+        ("api key", api_key),
+        (
+            "tool token without the scope",
+            tool_token(&[PTOLEMY_WRITE_SCOPE]),
+        ),
+    ] {
+        let (status, body) = request_as(
+            &app,
+            "POST",
+            &commit_url,
+            Some(&token),
+            Some(skipped_commit(Uuid::now_v7(), 1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{caller} commit: {body}");
+        assert!(
+            error_text(&body).contains("skip_calculation_rules"),
+            "{caller}: {body}"
+        );
+        let (status, body) = request_as(
+            &app,
+            "POST",
+            "/api/v1/checks",
+            Some(&token),
+            Some(json!({"skip_calculation_rules": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{caller} check: {body}");
+    }
 }

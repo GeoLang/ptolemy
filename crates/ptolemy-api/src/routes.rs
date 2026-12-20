@@ -13,6 +13,7 @@ use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
 use ptolemy_core::external::ExternalTable;
+use ptolemy_storage::{CalculationRules, CommitOptions, ExpectedHead, StoreError};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -136,6 +137,10 @@ struct CreateDatasetRequest {
     /// callers holding a permission row on the dataset or one of its branches.
     #[serde(default)]
     visibility: Option<String>,
+    #[serde(default)]
+    native_srid: Option<i32>,
+    #[serde(default)]
+    native_crs_wkt: Option<String>,
 }
 
 impl CreateDatasetRequest {
@@ -176,6 +181,11 @@ async fn create_dataset(
     }
     let geometry_type = GeometryType::parse(&req.geometry_type).map_err(AppError::BadRequest)?;
     let visibility = parse_visibility(req.visibility.as_deref())?;
+    if req.native_srid.is_some() && req.native_crs_wkt.is_some() {
+        return Err(AppError::BadRequest(
+            "a dataset's native CRS is native_srid or native_crs_wkt, not both".into(),
+        ));
+    }
     let ds = Dataset {
         id: Uuid::now_v7(),
         name: req.name,
@@ -188,6 +198,8 @@ async fn create_dataset(
         // a new dataset belongs to no project. Attaching is its own endpoint
         // because it needs a role on the project, which a create cannot check
         project_id: None,
+        native_srid: req.native_srid,
+        native_crs_wkt: req.native_crs_wkt,
     };
     // with auth on the creator gets an admin permission row, which also flips
     // the dataset to enforced: from here on only granted users may write to it
@@ -599,6 +611,21 @@ struct CommitRequest {
     message: String,
     author: String,
     operations: Vec<DiffOpRequest>,
+    #[serde(default)]
+    skip_calculation_rules: bool,
+}
+
+fn calculation_rules(actor: &Actor, skip: bool) -> Result<CalculationRules, AppError> {
+    if !skip {
+        return Ok(CalculationRules::Run);
+    }
+    if !actor.has_tool_scope(crate::auth::ARCGIS_DELTA_SCOPE) {
+        return Err(AppError::Store(StoreError::Forbidden(format!(
+            "skip_calculation_rules needs a tool token with the {} scope",
+            crate::auth::ARCGIS_DELTA_SCOPE
+        ))));
+    }
+    Ok(CalculationRules::Skip)
 }
 
 #[derive(Deserialize)]
@@ -727,14 +754,20 @@ async fn commit(
     actor: Actor,
     Json(req): Json<CommitRequest>,
 ) -> Result<(StatusCode, Json<ptolemy_core::changeset::Changeset>), AppError> {
+    let calculation_rules = calculation_rules(&actor, req.skip_calculation_rules)?;
     let ops = diff_ops(req.operations)?;
 
     let changeset = store
-        .commit(
+        .commit_onto(
             branch_id,
             &req.message,
             actor.or_body(&req.author),
             &ops,
+            CommitOptions {
+                expected_head: ExpectedHead::Any,
+                merge_parent: None,
+                calculation_rules,
+            },
             &actor.writer(),
         )
         .await?;
@@ -743,11 +776,22 @@ async fn commit(
 
 // ─── Check-only commits ─────────────────────────────────────────────
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateCheckRequest {
+    #[serde(default)]
+    skip_calculation_rules: bool,
+}
+
 async fn create_check(
     State(store): State<AppState>,
     actor: Actor,
+    Json(req): Json<CreateCheckRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    let id = store.create_rule_check(actor.or_body("api")).await?;
+    let calculation_rules = calculation_rules(&actor, req.skip_calculation_rules)?;
+    let id = store
+        .create_rule_check(actor.or_body("api"), calculation_rules)
+        .await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
 }
 

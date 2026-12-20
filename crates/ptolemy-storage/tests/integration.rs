@@ -9,7 +9,7 @@ use ptolemy_core::dataset::{Dataset, GeometryType};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
 use ptolemy_storage::permission::{Reader, Writer};
 use ptolemy_storage::postgres::{MergeResult, PgStore};
-use ptolemy_storage::{CommitParents, ExpectedHead, StoreError};
+use ptolemy_storage::{CommitOptions, ExpectedHead, StoreError};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
@@ -88,6 +88,8 @@ async fn create_test_dataset(store: &PgStore) -> Dataset {
         external: None,
         visibility: Default::default(),
         project_id: None,
+        native_srid: None,
+        native_crs_wkt: None,
     };
     store.create_dataset(&ds, None).await.unwrap();
     ds
@@ -1578,9 +1580,10 @@ async fn test_commit_onto_a_head_that_moved_is_a_conflict() {
     let read_head = commit_one(&store, main.id, insert_named(feature, "base")).await;
     let newer_head = commit_one(&store, main.id, rename(feature, "newer")).await;
     let commit_onto = async |head: Uuid| {
-        let parents = CommitParents {
+        let parents = CommitOptions {
             expected_head: ExpectedHead::At(Some(head)),
             merge_parent: None,
+            calculation_rules: ptolemy_storage::CalculationRules::Run,
         };
         store
             .commit_onto(
@@ -2371,6 +2374,8 @@ async fn test_mixed_geometry_dataset_round_trips() {
         external: None,
         visibility: Default::default(),
         project_id: None,
+        native_srid: None,
+        native_crs_wkt: None,
     };
     store.create_dataset(&ds, None).await.unwrap();
 
@@ -2399,6 +2404,8 @@ async fn test_mixed_geometry_dataset_accepts_any_geometry() {
         external: None,
         visibility: Default::default(),
         project_id: None,
+        native_srid: None,
+        native_crs_wkt: None,
     };
     store.create_dataset(&ds, None).await.unwrap();
     let branch = create_test_branch(&store, ds.id, "main").await;
