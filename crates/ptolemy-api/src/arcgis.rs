@@ -68,7 +68,7 @@ use axum::{
     routing::{get, post},
 };
 use ptolemy_core::diff::DiffOp;
-use ptolemy_core::schema::{FieldDef, FieldType};
+use ptolemy_core::schema::{FieldDef, FieldType, parse_date, text_of};
 use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -252,10 +252,11 @@ impl EsriError {
     /// is a bug here and stays a 500 through [`From`].
     fn refused(error: ptolemy_storage::StoreError) -> Self {
         let (status, message) = crate::errors::store_error_status(&error);
-        EsriError {
-            code: status.as_u16(),
-            message,
-        }
+        let code = match error {
+            ptolemy_storage::StoreError::RuleViolations(_) => 400,
+            _ => status.as_u16(),
+        };
+        EsriError { code, message }
     }
 }
 
@@ -460,6 +461,7 @@ enum Kind {
     Double,
     BooleanText,
     JsonText,
+    Date,
 }
 
 impl Kind {
@@ -469,6 +471,7 @@ impl Kind {
             Kind::GlobalId => "esriFieldTypeGlobalID",
             Kind::Integer => "esriFieldTypeInteger",
             Kind::Double => "esriFieldTypeDouble",
+            Kind::Date => "esriFieldTypeDate",
             Kind::Text | Kind::BooleanText | Kind::JsonText => "esriFieldTypeString",
         }
     }
@@ -480,6 +483,7 @@ impl Kind {
             FieldType::Float => Kind::Double,
             FieldType::Boolean => Kind::BooleanText,
             FieldType::Array | FieldType::Object => Kind::JsonText,
+            FieldType::Date => Kind::Date,
         }
     }
 }
@@ -529,6 +533,10 @@ impl Field {
             },
             (Kind::BooleanText, Some(Value::Bool(b))) => Value::from(b.to_string()),
             (Kind::Text, Some(Value::String(s))) => Value::from(s.clone()),
+            (Kind::Date, Some(Value::String(s))) => match parse_date(s) {
+                Some(date) => Value::from((date.unix_timestamp_nanos() / 1_000_000) as i64),
+                None => Value::from(s.clone()),
+            },
             // a value that is not what the declared type expects still has to
             // come out as that type, so it comes out as its JSON text
             (_, Some(v)) => Value::from(text_of(v)),
@@ -536,11 +544,31 @@ impl Field {
     }
 }
 
-fn text_of(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+fn date_text(milliseconds: i64) -> Result<String, EsriError> {
+    let refused = || {
+        EsriError::bad_request(format!(
+            "{milliseconds} is not a date in epoch milliseconds"
+        ))
+    };
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(milliseconds) * 1_000_000)
+        .map_err(|_| refused())?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| refused())
+}
+
+fn store_dates(
+    layer: &Layer,
+    attributes: &mut serde_json::Map<String, Value>,
+) -> Result<(), EsriError> {
+    // esri json writes a date as epoch milliseconds
+    for field in layer.fields.iter().filter(|field| field.kind == Kind::Date) {
+        if let Some(value) = attributes.get_mut(&field.name)
+            && let Some(milliseconds) = value.as_i64()
+        {
+            *value = Value::from(date_text(milliseconds)?);
+        }
     }
+    Ok(())
 }
 
 /// Where a layer's OBJECTID values come from.
@@ -798,6 +826,7 @@ async fn derived_fields(store: &AppState, branch_id: Uuid) -> Result<Vec<FieldDe
             allowed_values: Vec::new(),
             min: None,
             max: None,
+            domain: None,
         })
         .collect())
 }
@@ -1946,6 +1975,7 @@ async fn apply_edits(
         let mut next = max_oid(&store, &layer).await? + 1;
         for feature in &adds {
             let mut properties = attributes_of(feature)?;
+            store_dates(&layer, &mut properties)?;
             // the service assigns both ids: a client-supplied object id on an add
             // would either collide with a feature that exists or renumber the
             // layer, and a global id is the feature's uuid, which the store mints
@@ -1973,7 +2003,9 @@ async fn apply_edits(
         // while the store replaces the whole properties object, so the edit is
         // merged over what the feature holds now
         let mut properties = stored.as_object().cloned().unwrap_or_default();
-        for (key, value) in attributes_of(feature)? {
+        let mut attributes = attributes_of(feature)?;
+        store_dates(&layer, &mut attributes)?;
+        for (key, value) in attributes {
             // both ids stay as stored: they are the keys a client holds the
             // feature by, and an update that changed one would rename the feature
             if identity_key(&key, oid_field) {
@@ -2002,20 +2034,6 @@ async fn apply_edits(
         ops.push(DiffOp::Delete {
             feature_id: *feature_id,
         });
-    }
-
-    let errors = store.validate_commit(layer.dataset_id, &ops).await?;
-    if !errors.is_empty() {
-        return Err(EsriError::bad_request(format!(
-            "schema validation failed: {} error(s): {}",
-            errors.len(),
-            errors
-                .iter()
-                .take(5)
-                .map(|e| e.message.clone())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )));
     }
 
     store

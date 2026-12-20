@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
@@ -59,6 +59,10 @@ pub fn v1_routes() -> Router<AppState> {
         // Commits
         .route("/branches/{id}/commit", post(commit))
         .route("/branches/{id}/batch", post(batch_commit))
+        .route("/checks", post(create_check))
+        .route("/checks/{id}", delete(delete_check))
+        .route("/checks/{id}/edits", post(add_check_edits))
+        .route("/checks/{id}/run", post(run_check))
         // Merge
         .route(
             "/branches/{target_id}/merge/{source_id}",
@@ -118,8 +122,7 @@ struct CreateDatasetRequest {
     name: String,
     #[serde(default = "default_srid")]
     srid: i32,
-    #[serde(default)]
-    geometry_type: Option<String>,
+    geometry_type: String,
     created_by: String,
     /// Set all three to register a read-only view over an existing PostGIS
     /// relation instead of an empty versioned dataset.
@@ -171,13 +174,13 @@ async fn create_dataset(
             "registering an external dataset needs the admin role".into(),
         )));
     }
-    let geom_type = req.geometry_type.as_deref().unwrap_or("point");
+    let geometry_type = GeometryType::parse(&req.geometry_type).map_err(AppError::BadRequest)?;
     let visibility = parse_visibility(req.visibility.as_deref())?;
     let ds = Dataset {
         id: Uuid::now_v7(),
         name: req.name,
         srid: req.srid,
-        geometry_type: parse_geometry_type(geom_type),
+        geometry_type,
         created_at: OffsetDateTime::now_utc(),
         created_by: actor.or_body(&req.created_by).to_string(),
         external,
@@ -562,59 +565,7 @@ async fn batch_commit(
     actor: Actor,
     Json(req): Json<BatchCommitRequest>,
 ) -> Result<(StatusCode, Json<BatchCommitResponse>), AppError> {
-    let ops: Result<Vec<DiffOp>, AppError> = req
-        .operations
-        .into_iter()
-        .map(|op| match op {
-            DiffOpRequest::Insert {
-                feature_id,
-                geometry_wkb_hex,
-                properties,
-                native_geometry_wkb_hex,
-                native_srid,
-                native_crs_wkt,
-                valid_from,
-                valid_to,
-            } => {
-                let wkb = hex::decode(&geometry_wkb_hex)
-                    .map_err(|e| AppError::BadRequest(format!("invalid hex: {e}")))?;
-                Ok(DiffOp::Insert {
-                    feature_id: feature_id.unwrap_or_else(Uuid::now_v7),
-                    geometry_wkb: wkb,
-                    properties,
-                    native: native_from(native_geometry_wkb_hex, native_srid, native_crs_wkt)?,
-                    valid_from,
-                    valid_to,
-                })
-            }
-            DiffOpRequest::Update {
-                feature_id,
-                geometry_wkb_hex,
-                properties,
-                native_geometry_wkb_hex,
-                native_srid,
-                native_crs_wkt,
-                valid_from,
-                valid_to,
-            } => {
-                let wkb = geometry_wkb_hex
-                    .map(|h| hex::decode(&h))
-                    .transpose()
-                    .map_err(|e| AppError::BadRequest(format!("invalid hex: {e}")))?;
-                Ok(DiffOp::Update {
-                    feature_id,
-                    geometry_wkb: wkb,
-                    properties,
-                    native: native_from(native_geometry_wkb_hex, native_srid, native_crs_wkt)?,
-                    valid_from,
-                    valid_to,
-                })
-            }
-            DiffOpRequest::Delete { feature_id } => Ok(DiffOp::Delete { feature_id }),
-        })
-        .collect();
-
-    let ops = ops?;
+    let ops = diff_ops(req.operations)?;
     let op_count = ops.len();
     let changeset = store
         .commit(
@@ -717,14 +668,8 @@ fn native_from(
     }
 }
 
-async fn commit(
-    State(store): State<AppState>,
-    Path(branch_id): Path<Uuid>,
-    actor: Actor,
-    Json(req): Json<CommitRequest>,
-) -> Result<(StatusCode, Json<ptolemy_core::changeset::Changeset>), AppError> {
-    let ops: Result<Vec<DiffOp>, AppError> = req
-        .operations
+fn diff_ops(requests: Vec<DiffOpRequest>) -> Result<Vec<DiffOp>, AppError> {
+    requests
         .into_iter()
         .map(|op| match op {
             DiffOpRequest::Insert {
@@ -773,25 +718,16 @@ async fn commit(
             }
             DiffOpRequest::Delete { feature_id } => Ok(DiffOp::Delete { feature_id }),
         })
-        .collect();
+        .collect()
+}
 
-    let ops = ops?;
-
-    // Schema validation (if dataset has a schema defined)
-    let branch = store.get_branch(branch_id).await?;
-    let validation_errors = store.validate_commit(branch.dataset_id, &ops).await?;
-    if !validation_errors.is_empty() {
-        return Err(AppError::BadRequest(format!(
-            "Schema validation failed: {} error(s) — {}",
-            validation_errors.len(),
-            validation_errors
-                .iter()
-                .take(5)
-                .map(|e| e.message.clone())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )));
-    }
+async fn commit(
+    State(store): State<AppState>,
+    Path(branch_id): Path<Uuid>,
+    actor: Actor,
+    Json(req): Json<CommitRequest>,
+) -> Result<(StatusCode, Json<ptolemy_core::changeset::Changeset>), AppError> {
+    let ops = diff_ops(req.operations)?;
 
     let changeset = store
         .commit(
@@ -803,6 +739,58 @@ async fn commit(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(changeset)))
+}
+
+// ─── Check-only commits ─────────────────────────────────────────────
+
+async fn create_check(
+    State(store): State<AppState>,
+    actor: Actor,
+) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    let id = store.create_rule_check(actor.or_body("api")).await?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckEditsRequest {
+    branch_id: Uuid,
+    operations: Vec<DiffOpRequest>,
+}
+
+async fn add_check_edits(
+    State(store): State<AppState>,
+    Path(check_id): Path<Uuid>,
+    actor: Actor,
+    Json(req): Json<CheckEditsRequest>,
+) -> Result<StatusCode, AppError> {
+    crate::visibility::ensure_writable(&store, &actor, req.branch_id).await?;
+    let ops = diff_ops(req.operations)?;
+    store
+        .add_rule_check_operations(check_id, req.branch_id, &ops)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct CheckResponse {
+    violations: Vec<ptolemy_storage::BranchViolation>,
+}
+
+async fn run_check(
+    State(store): State<AppState>,
+    Path(check_id): Path<Uuid>,
+) -> Result<Json<CheckResponse>, AppError> {
+    let violations = store.run_rule_check(check_id).await?;
+    Ok(Json(CheckResponse { violations }))
+}
+
+async fn delete_check(
+    State(store): State<AppState>,
+    Path(check_id): Path<Uuid>,
+) -> Result<StatusCode, AppError> {
+    store.delete_rule_check(check_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ─── Merge ──────────────────────────────────────────────────────────
@@ -902,19 +890,5 @@ fn parse_visibility(s: Option<&str>) -> Result<Visibility, AppError> {
                 "invalid visibility: '{v}'. Must be 'public' or 'private'"
             ))
         }),
-    }
-}
-
-fn parse_geometry_type(s: &str) -> GeometryType {
-    match s {
-        "point" => GeometryType::Point,
-        "linestring" => GeometryType::LineString,
-        "polygon" => GeometryType::Polygon,
-        "multipoint" => GeometryType::MultiPoint,
-        "multilinestring" => GeometryType::MultiLineString,
-        "multipolygon" => GeometryType::MultiPolygon,
-        "geometrycollection" => GeometryType::GeometryCollection,
-        "geometry" => GeometryType::Geometry,
-        _ => GeometryType::Point,
     }
 }

@@ -75,3 +75,22 @@ pub enum GeometryType {
     /// Not GeometryCollection: that is one feature whose geometry is a collection.
     Geometry,
 }
+
+impl GeometryType {
+    pub fn parse(s: &str) -> Result<GeometryType, String> {
+        match s {
+            "point" => Ok(GeometryType::Point),
+            "linestring" => Ok(GeometryType::LineString),
+            "polygon" => Ok(GeometryType::Polygon),
+            "multipoint" => Ok(GeometryType::MultiPoint),
+            "multilinestring" => Ok(GeometryType::MultiLineString),
+            "multipolygon" => Ok(GeometryType::MultiPolygon),
+            "geometrycollection" => Ok(GeometryType::GeometryCollection),
+            "geometry" => Ok(GeometryType::Geometry),
+            _ => Err(format!(
+                "unknown geometry_type '{s}', expected point, linestring, polygon, multipoint, \
+                 multilinestring, multipolygon, geometrycollection or geometry"
+            )),
+        }
+    }
+}

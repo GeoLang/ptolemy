@@ -11,12 +11,18 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
+use ptolemy_core::schema::{
+    CodedValue, Domain as DomainRule, DomainConstraint, DomainFieldType, Subtype as SubtypeRule,
+};
 use ptolemy_storage::{
     WriteGrant,
-    writes::{AttributeRuleInput, AttributeRulePatch, DomainInput, SubtypeInput},
+    write_rules::DOMAIN_COLUMNS,
+    writes::{AttributeRuleInput, AttributeRulePatch, SubtypeInput},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::HashMap;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -54,80 +60,14 @@ struct Domain {
     coded_values: Option<serde_json::Value>,
     range_min: Option<f64>,
     range_max: Option<f64>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    range_min_date: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    range_max_date: Option<OffsetDateTime>,
 }
 
-async fn list_domains(
-    State(store): State<AppState>,
-    Path(dataset_id): Path<Uuid>,
-) -> Result<Json<Vec<Domain>>, DomainError> {
-    let rows = sqlx::query(
-        "SELECT id, name, domain_type, field_type, coded_values, range_min, range_max
-         FROM domains WHERE dataset_id = $1 ORDER BY name",
-    )
-    .bind(dataset_id)
-    .fetch_all(store.read_pool())
-    .await?;
-
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| Domain {
-                id: r.get("id"),
-                name: r.get("name"),
-                domain_type: r.get("domain_type"),
-                field_type: r.get("field_type"),
-                coded_values: r.get("coded_values"),
-                range_min: r.get("range_min"),
-                range_max: r.get("range_max"),
-            })
-            .collect(),
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateDomainRequest {
-    name: String,
-    domain_type: String,
-    field_type: String,
-    coded_values: Option<serde_json::Value>,
-    range_min: Option<f64>,
-    range_max: Option<f64>,
-}
-
-async fn create_domain(
-    State(store): State<AppState>,
-    Extension(grant): Extension<WriteGrant>,
-    Json(req): Json<CreateDomainRequest>,
-) -> Result<(StatusCode, Json<serde_json::Value>), DomainError> {
-    let id = store
-        .create_domain(
-            &grant,
-            &DomainInput {
-                name: &req.name,
-                domain_type: &req.domain_type,
-                field_type: &req.field_type,
-                coded_values: req.coded_values.as_ref(),
-                range_min: req.range_min,
-                range_max: req.range_max,
-            },
-        )
-        .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
-}
-
-async fn get_domain(
-    State(store): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<Domain>, DomainError> {
-    let r = sqlx::query(
-        "SELECT id, name, domain_type, field_type, coded_values, range_min, range_max
-         FROM domains WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(store.read_pool())
-    .await?
-    .ok_or(DomainError::NotFound)?;
-    Ok(Json(Domain {
+fn domain_of(r: sqlx::postgres::PgRow) -> Domain {
+    Domain {
         id: r.get("id"),
         name: r.get("name"),
         domain_type: r.get("domain_type"),
@@ -135,7 +75,91 @@ async fn get_domain(
         coded_values: r.get("coded_values"),
         range_min: r.get("range_min"),
         range_max: r.get("range_max"),
-    }))
+        range_min_date: r.get("range_min_date"),
+        range_max_date: r.get("range_max_date"),
+    }
+}
+
+async fn list_domains(
+    State(store): State<AppState>,
+    Path(dataset_id): Path<Uuid>,
+) -> Result<Json<Vec<Domain>>, DomainError> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {DOMAIN_COLUMNS} FROM domains WHERE dataset_id = $1 ORDER BY name"
+    )))
+    .bind(dataset_id)
+    .fetch_all(store.read_pool())
+    .await?;
+    Ok(Json(rows.into_iter().map(domain_of).collect()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DomainType {
+    CodedValue,
+    Range,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDomainRequest {
+    name: String,
+    domain_type: DomainType,
+    field_type: DomainFieldType,
+    coded_values: Option<Vec<CodedValue>>,
+    range_min: Option<f64>,
+    range_max: Option<f64>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    range_min_date: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    range_max_date: Option<OffsetDateTime>,
+}
+
+async fn create_domain(
+    State(store): State<AppState>,
+    Extension(grant): Extension<WriteGrant>,
+    Json(req): Json<CreateDomainRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), DomainError> {
+    let missing = |what: &str| DomainError::BadRequest(format!("this domain needs {what}"));
+    let constraint = match (req.domain_type, req.field_type) {
+        (DomainType::CodedValue, _) => DomainConstraint::Coded(
+            req.coded_values
+                .ok_or_else(|| missing("coded_values as [{\"code\": .., \"name\": ..}]"))?,
+        ),
+        (DomainType::Range, DomainFieldType::Date) => DomainConstraint::DateRange {
+            min: req
+                .range_min_date
+                .ok_or_else(|| missing("range_min_date"))?,
+            max: req
+                .range_max_date
+                .ok_or_else(|| missing("range_max_date"))?,
+        },
+        (DomainType::Range, _) => DomainConstraint::Range {
+            min: req.range_min.ok_or_else(|| missing("range_min"))?,
+            max: req.range_max.ok_or_else(|| missing("range_max"))?,
+        },
+    };
+    let domain = DomainRule::new(Uuid::now_v7(), req.name, req.field_type, constraint)
+        .map_err(DomainError::BadRequest)?;
+    store.create_domain(&grant, &domain).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"id": domain.id})),
+    ))
+}
+
+async fn get_domain(
+    State(store): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Domain>, DomainError> {
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {DOMAIN_COLUMNS} FROM domains WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(store.read_pool())
+    .await?
+    .ok_or(DomainError::NotFound)?;
+    Ok(Json(domain_of(r)))
 }
 
 async fn delete_domain(
@@ -190,9 +214,11 @@ struct CreateSubtypeRequest {
     name: String,
     code: i32,
     #[serde(default)]
-    default_values: serde_json::Value,
+    default_values: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
-    domain_assignments: serde_json::Value,
+    domain_assignments: HashMap<String, Uuid>,
+    #[serde(default)]
+    is_default: bool,
 }
 
 async fn create_subtype(
@@ -206,9 +232,12 @@ async fn create_subtype(
             &SubtypeInput {
                 subtype_field: &req.subtype_field,
                 name: &req.name,
-                code: req.code,
-                default_values: &req.default_values,
-                domain_assignments: &req.domain_assignments,
+                subtype: &SubtypeRule {
+                    code: req.code,
+                    default_values: req.default_values,
+                    domain_assignments: req.domain_assignments,
+                },
+                is_default: req.is_default,
             },
         )
         .await?;
@@ -376,6 +405,7 @@ enum DomainError {
     Db(sqlx::Error),
     Store(ptolemy_storage::StoreError),
     NotFound,
+    BadRequest(String),
 }
 impl From<sqlx::Error> for DomainError {
     fn from(e: sqlx::Error) -> Self {
@@ -391,6 +421,7 @@ impl IntoResponse for DomainError {
     fn into_response(self) -> axum::response::Response {
         let (s, m) = match self {
             DomainError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
+            DomainError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             DomainError::Store(e) => crate::errors::store_error_status(&e),
             DomainError::Db(e) => {
                 crate::errors::log_db_error("domains", &e);

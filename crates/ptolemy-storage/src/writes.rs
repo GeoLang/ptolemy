@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 use crate::grant::WriteGrant;
 use crate::postgres::{PgStore, StoreError};
+use crate::write_rules::{check_stored_features, dataset_write_rules, stored_features_conflict};
+use ptolemy_core::schema::{Domain, DomainConstraint, Subtype};
 
 // ─── Relationships ──────────────────────────────────────────────────
 
@@ -278,21 +280,11 @@ impl PgStore {
 
 // ─── Domains, subtypes and attribute rules ──────────────────────────
 
-pub struct DomainInput<'a> {
-    pub name: &'a str,
-    pub domain_type: &'a str,
-    pub field_type: &'a str,
-    pub coded_values: Option<&'a Value>,
-    pub range_min: Option<f64>,
-    pub range_max: Option<f64>,
-}
-
 pub struct SubtypeInput<'a> {
     pub subtype_field: &'a str,
     pub name: &'a str,
-    pub code: i32,
-    pub default_values: &'a Value,
-    pub domain_assignments: &'a Value,
+    pub subtype: &'a Subtype,
+    pub is_default: bool,
 }
 
 pub struct AttributeRuleInput<'a> {
@@ -314,31 +306,71 @@ impl PgStore {
     pub async fn create_domain(
         &self,
         grant: &WriteGrant,
-        input: &DomainInput<'_>,
-    ) -> Result<Uuid, StoreError> {
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO domains (id, dataset_id, name, domain_type, field_type, coded_values, range_min, range_max)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        domain: &Domain,
+    ) -> Result<(), StoreError> {
+        let (coded_values, range, date_range) = match &domain.constraint {
+            DomainConstraint::Coded(values) => (Some(serde_json::json!(values)), None, None),
+            DomainConstraint::Range { min, max } => (None, Some((*min, *max)), None),
+            DomainConstraint::DateRange { min, max } => (None, None, Some((*min, *max))),
+        };
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO domains (id, dataset_id, name, domain_type, field_type, coded_values,
+                                  range_min, range_max, range_min_date, range_max_date)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (dataset_id, name) DO NOTHING
+             RETURNING id",
         )
-        .bind(id)
+        .bind(domain.id)
         .bind(grant.id())
-        .bind(input.name)
-        .bind(input.domain_type)
-        .bind(input.field_type)
-        .bind(input.coded_values)
-        .bind(input.range_min)
-        .bind(input.range_max)
-        .execute(&self.pool)
+        .bind(&domain.name)
+        .bind(if coded_values.is_some() {
+            "coded_value"
+        } else {
+            "range"
+        })
+        .bind(domain.field_type.as_str())
+        .bind(coded_values)
+        .bind(range.map(|(min, _)| min))
+        .bind(range.map(|(_, max)| max))
+        .bind(date_range.map(|(min, _)| min))
+        .bind(date_range.map(|(_, max)| max))
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(id)
+        match inserted {
+            Some(_) => Ok(()),
+            None => Err(StoreError::AlreadyExists(format!(
+                "the dataset already has a domain named '{}'",
+                domain.name
+            ))),
+        }
     }
 
     pub async fn delete_domain(&self, grant: &WriteGrant) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let in_use: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM dataset_schemas s, jsonb_array_elements(s.fields) f
+                  WHERE s.dataset_id = d.dataset_id AND f->>'domain' = d.name
+             ) OR EXISTS (
+                 SELECT 1 FROM subtypes st, jsonb_each_text(st.domain_assignments) a
+                  WHERE st.dataset_id = d.dataset_id AND a.value = d.id::text
+             )
+             FROM domains d WHERE d.id = $1 FOR UPDATE OF d",
+        )
+        .bind(grant.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if in_use {
+            return Err(StoreError::Conflict(
+                "a field or a subtype of the dataset uses this domain".into(),
+            ));
+        }
         sqlx::query("DELETE FROM domains WHERE id = $1")
             .bind(grant.id())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -348,28 +380,79 @@ impl PgStore {
         grant: &WriteGrant,
         input: &SubtypeInput<'_>,
     ) -> Result<Uuid, StoreError> {
+        let dataset_id = grant.id();
+        let mut tx = self.pool.begin().await?;
+        // without this lock, concurrent create_subtype calls both see no subtypes and both skip is_default
+        sqlx::query("SELECT id FROM datasets WHERE id = $1 FOR UPDATE")
+            .bind(dataset_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        dataset_write_rules(&mut tx, dataset_id)
+            .await?
+            .check_new_subtype(input.subtype_field, input.subtype, input.is_default)
+            .map_err(StoreError::Conflict)?;
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO subtypes (id, dataset_id, subtype_field, name, code, default_values, domain_assignments)
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
-        .bind(grant.id())
+        .bind(dataset_id)
         .bind(input.subtype_field)
         .bind(input.name)
-        .bind(input.code)
-        .bind(input.default_values)
-        .bind(input.domain_assignments)
-        .execute(&self.pool)
+        .bind(input.subtype.code)
+        .bind(Value::Object(input.subtype.default_values.clone()))
+        .bind(serde_json::json!(input.subtype.domain_assignments))
+        .execute(&mut *tx)
         .await?;
+        if input.is_default {
+            sqlx::query("UPDATE datasets SET default_subtype_code = $2 WHERE id = $1")
+                .bind(dataset_id)
+                .bind(input.subtype.code)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let violations = check_stored_features(&mut tx, dataset_id).await?;
+        if !violations.is_empty() {
+            return Err(stored_features_conflict(&violations));
+        }
+        tx.commit().await?;
         Ok(id)
     }
 
     pub async fn delete_subtype(&self, grant: &WriteGrant) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(
+            "SELECT s.dataset_id, s.code = d.default_subtype_code AS is_default,
+                    (SELECT count(*) FROM subtypes o WHERE o.dataset_id = s.dataset_id) AS count
+             FROM subtypes s JOIN datasets d ON d.id = s.dataset_id
+             WHERE s.id = $1 FOR UPDATE OF d",
+        )
+        .bind(grant.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(());
+        };
+        let dataset_id: Uuid = row.get("dataset_id");
+        let is_default = row.get::<Option<bool>, _>("is_default").unwrap_or(false);
+        let count: i64 = row.get("count");
+        if is_default && count > 1 {
+            return Err(StoreError::Conflict(
+                "the default subtype cannot be deleted while the dataset has other subtypes".into(),
+            ));
+        }
         sqlx::query("DELETE FROM subtypes WHERE id = $1")
             .bind(grant.id())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if count == 1 {
+            sqlx::query("UPDATE datasets SET default_subtype_code = NULL WHERE id = $1")
+                .bind(dataset_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

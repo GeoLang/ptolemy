@@ -8,6 +8,7 @@ pub mod permission;
 pub mod postgres;
 pub mod quota;
 pub mod workspace;
+pub mod write_rules;
 pub mod writes;
 
 pub use analyze::{ANALYZE_ROW_THRESHOLD, Analyzer, DEFAULT_ANALYZE_ROW_THRESHOLD};
@@ -29,4 +30,5 @@ pub use workspace::{
     ProjectInvitation, ProjectMember, ProjectStateEntry, ProjectWithRole, Workspace,
     WorkspaceInvitation, WorkspaceMember, WorkspaceWithRole, effective_project_role_sql,
 };
+pub use write_rules::BranchViolation;
 pub use writes::{DueDelivery, EventRetentionDays, WebhookInput};

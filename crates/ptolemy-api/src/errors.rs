@@ -55,6 +55,7 @@ pub fn store_error_status(e: &StoreError) -> (StatusCode, String) {
             (StatusCode::CONFLICT, msg.clone())
         }
         StoreError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
+        StoreError::RuleViolations(_) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         StoreError::Db(e) => {
             log_db_error("store", e);
             (

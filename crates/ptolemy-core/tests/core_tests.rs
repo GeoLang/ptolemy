@@ -1,7 +1,11 @@
 // Comprehensive tests for ptolemy-core data types and validation logic.
 
+use ptolemy_core::schema::{
+    CodedValue, DatasetWriteRules, Domain, DomainConstraint, DomainFieldType, FieldBound,
+    ResolvedVersion, Subtype, Subtypes, VersionOperation, parse_date,
+};
 use ptolemy_core::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -21,6 +25,7 @@ fn sample_schema() -> DatasetSchema {
                 allowed_values: vec![],
                 min: None,
                 max: None,
+                domain: None,
             },
             FieldDef {
                 name: "population".into(),
@@ -28,8 +33,9 @@ fn sample_schema() -> DatasetSchema {
                 required: false,
                 alias: None,
                 allowed_values: vec![],
-                min: Some(0.0),
-                max: Some(10_000_000.0),
+                min: Some(FieldBound::Number(0.0)),
+                max: Some(FieldBound::Number(10_000_000.0)),
+                domain: None,
             },
             FieldDef {
                 name: "active".into(),
@@ -39,6 +45,7 @@ fn sample_schema() -> DatasetSchema {
                 allowed_values: vec![],
                 min: None,
                 max: None,
+                domain: None,
             },
         ],
         geometry_rules: GeometryRules {
@@ -221,6 +228,7 @@ fn test_validate_allowed_values() {
             allowed_values: vec![json!("active"), json!("inactive"), json!("pending")],
             min: None,
             max: None,
+            domain: None,
         }],
         geometry_rules: GeometryRules {
             allowed_types: vec![],
@@ -251,8 +259,9 @@ fn test_validate_float_field() {
             required: true,
             alias: None,
             allowed_values: vec![],
-            min: Some(-500.0),
-            max: Some(9000.0),
+            min: Some(FieldBound::Number(-500.0)),
+            max: Some(FieldBound::Number(9000.0)),
+            domain: None,
         }],
         geometry_rules: GeometryRules {
             allowed_types: vec![],
@@ -269,6 +278,715 @@ fn test_validate_float_field() {
     let errors = schema.validate_properties(fid, &props);
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].rule, "max");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Write rules tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn field(name: &str, field_type: FieldType) -> FieldDef {
+    FieldDef {
+        name: name.into(),
+        field_type,
+        required: false,
+        alias: None,
+        allowed_values: vec![],
+        min: None,
+        max: None,
+        domain: None,
+    }
+}
+
+fn schema_of(fields: Vec<FieldDef>) -> DatasetSchema {
+    DatasetSchema {
+        dataset_id: Uuid::now_v7(),
+        fields,
+        geometry_rules: GeometryRules {
+            allowed_types: vec![],
+            bounds: None,
+            max_vertices: None,
+        },
+    }
+}
+
+fn date(text: &str) -> OffsetDateTime {
+    parse_date(text).unwrap()
+}
+
+fn coded_domain(name: &str, field_type: DomainFieldType, codes: Value) -> Domain {
+    let values = codes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|code| CodedValue {
+            code: code.clone(),
+            name: code.to_string(),
+        })
+        .collect();
+    Domain::new(
+        Uuid::now_v7(),
+        name.into(),
+        field_type,
+        DomainConstraint::Coded(values),
+    )
+    .unwrap()
+}
+
+fn range_domain(name: &str, field_type: DomainFieldType, min: f64, max: f64) -> Domain {
+    Domain::new(
+        Uuid::now_v7(),
+        name.into(),
+        field_type,
+        DomainConstraint::Range { min, max },
+    )
+    .unwrap()
+}
+
+fn write_rules(geometry_type: GeometryType) -> DatasetWriteRules {
+    DatasetWriteRules {
+        schema: None,
+        geometry_type,
+        domains: vec![],
+        subtypes: None,
+    }
+}
+
+fn subtype(code: i32, default_values: Value, domain_assignments: &[(&str, Uuid)]) -> Subtype {
+    Subtype {
+        code,
+        default_values: default_values.as_object().unwrap().clone(),
+        domain_assignments: domain_assignments
+            .iter()
+            .map(|(field, id)| (field.to_string(), *id))
+            .collect(),
+    }
+}
+
+fn wkb_header(type_id: u32) -> Vec<u8> {
+    let mut out = vec![1u8];
+    out.extend_from_slice(&type_id.to_le_bytes());
+    out
+}
+
+fn push_points(out: &mut Vec<u8>, points: &[(f64, f64)]) {
+    out.extend_from_slice(&(points.len() as u32).to_le_bytes());
+    for (x, y) in points {
+        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&y.to_le_bytes());
+    }
+}
+
+fn point_wkb(x: f64, y: f64) -> Vec<u8> {
+    let mut out = wkb_header(1);
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out
+}
+
+fn linestring_wkb(points: &[(f64, f64)]) -> Vec<u8> {
+    let mut out = wkb_header(2);
+    push_points(&mut out, points);
+    out
+}
+
+fn polygon_wkb(ring: &[(f64, f64)]) -> Vec<u8> {
+    let mut out = wkb_header(3);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    push_points(&mut out, ring);
+    out
+}
+
+fn multilinestring_wkb(lines: &[&[(f64, f64)]]) -> Vec<u8> {
+    let mut out = wkb_header(5);
+    out.extend_from_slice(&(lines.len() as u32).to_le_bytes());
+    for line in lines {
+        out.extend(linestring_wkb(line));
+    }
+    out
+}
+
+fn multipolygon_wkb(rings: &[&[(f64, f64)]]) -> Vec<u8> {
+    let mut out = wkb_header(6);
+    out.extend_from_slice(&(rings.len() as u32).to_le_bytes());
+    for ring in rings {
+        out.extend(polygon_wkb(ring));
+    }
+    out
+}
+
+fn square(min: f64, max: f64) -> Vec<(f64, f64)> {
+    vec![(min, min), (max, min), (max, max), (min, max), (min, min)]
+}
+
+fn resolved(
+    operation: VersionOperation,
+    geometry: Option<Vec<u8>>,
+    properties: Value,
+) -> ResolvedVersion {
+    ResolvedVersion {
+        feature_id: Uuid::now_v7(),
+        operation,
+        geometry_wkb: geometry,
+        properties,
+        native: None,
+        valid_from: None,
+        valid_to: None,
+    }
+}
+
+fn inserted(properties: Value) -> ResolvedVersion {
+    resolved(
+        VersionOperation::Insert,
+        Some(point_wkb(1.0, 1.0)),
+        properties,
+    )
+}
+
+fn broken_rules(rules: &DatasetWriteRules, version: &ResolvedVersion) -> Vec<String> {
+    rules
+        .check(version)
+        .into_iter()
+        .map(|violation| violation.rule)
+        .collect()
+}
+
+#[test]
+fn test_write_rules_coded_domain_compares_numbers_as_numbers() {
+    let mut rules = write_rules(GeometryType::Point);
+    rules.schema = Some(schema_of(vec![FieldDef {
+        domain: Some("widths".into()),
+        ..field("width", FieldType::Float)
+    }]));
+    rules.domains = vec![coded_domain(
+        "widths",
+        DomainFieldType::Float,
+        json!([1, 2.5]),
+    )];
+
+    for admitted in [json!(1), json!(1.0), json!(2.5)] {
+        assert!(
+            broken_rules(&rules, &inserted(json!({"width": admitted}))).is_empty(),
+            "{admitted}"
+        );
+    }
+    let version = inserted(json!({"width": 2}));
+    let violations = rules.check(&version);
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(violations[0].rule, "domain");
+    assert_eq!(violations[0].feature_id, version.feature_id);
+    assert_eq!(violations[0].field.as_deref(), Some("width"));
+    assert!(violations[0].message.contains("'widths'"), "{violations:?}");
+    assert!(violations[0].message.contains('2'), "{violations:?}");
+}
+
+#[test]
+fn test_write_rules_range_domain_passes_null_and_the_bounds() {
+    let mut rules = write_rules(GeometryType::Point);
+    rules.schema = Some(schema_of(vec![FieldDef {
+        domain: Some("lanes".into()),
+        ..field("lanes", FieldType::Integer)
+    }]));
+    rules.domains = vec![range_domain("lanes", DomainFieldType::Integer, 1.0, 4.0)];
+
+    for admitted in [
+        json!({"lanes": 1}),
+        json!({"lanes": 4}),
+        json!({"lanes": null}),
+        json!({}),
+    ] {
+        assert!(
+            broken_rules(&rules, &inserted(admitted.clone())).is_empty(),
+            "{admitted}"
+        );
+    }
+    for refused in [json!({"lanes": 0}), json!({"lanes": 5})] {
+        assert_eq!(
+            broken_rules(&rules, &inserted(refused.clone())),
+            vec!["domain"],
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn test_write_rules_subtype_assignment_replaces_the_fields_domain() {
+    let surface = coded_domain(
+        "surface",
+        DomainFieldType::String,
+        json!(["paved", "gravel"]),
+    );
+    let paved_only = coded_domain("paved_only", DomainFieldType::String, json!(["paved"]));
+    let mut rules = write_rules(GeometryType::Point);
+    rules.schema = Some(schema_of(vec![FieldDef {
+        domain: Some("surface".into()),
+        ..field("surface", FieldType::String)
+    }]));
+    rules.subtypes = Some(Subtypes {
+        field: "kind".into(),
+        default_code: Some(1),
+        subtypes: vec![
+            subtype(1, json!({}), &[("surface", paved_only.id)]),
+            subtype(2, json!({}), &[]),
+        ],
+    });
+    rules.domains = vec![surface, paved_only];
+
+    let violations = rules.check(&inserted(json!({"kind": 1, "surface": "gravel"})));
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(violations[0].rule, "domain");
+    assert!(
+        violations[0].message.contains("'paved_only'"),
+        "{violations:?}"
+    );
+
+    assert!(broken_rules(&rules, &inserted(json!({"kind": 2, "surface": "gravel"}))).is_empty());
+    let violations = rules.check(&inserted(json!({"kind": 2, "surface": "mud"})));
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(
+        violations[0].message.contains("'surface'"),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn test_write_rules_refuse_a_value_that_is_not_a_subtype_code() {
+    let mut rules = write_rules(GeometryType::Point);
+    rules.subtypes = Some(Subtypes {
+        field: "kind".into(),
+        default_code: Some(1),
+        subtypes: vec![subtype(1, json!({}), &[]), subtype(2, json!({}), &[])],
+    });
+
+    assert!(broken_rules(&rules, &inserted(json!({"kind": 2}))).is_empty());
+    for refused in [json!({"kind": 9}), json!({"kind": "1"})] {
+        let violations = rules.check(&inserted(refused.clone()));
+        assert_eq!(violations.len(), 1, "{refused}: {violations:?}");
+        assert_eq!(violations[0].rule, "subtype");
+        assert_eq!(violations[0].field.as_deref(), Some("kind"));
+    }
+}
+
+#[test]
+fn test_write_rules_insert_defaults_fill_absent_keys_only() {
+    let mut rules = write_rules(GeometryType::Point);
+    rules.subtypes = Some(Subtypes {
+        field: "kind".into(),
+        default_code: Some(1),
+        subtypes: vec![
+            subtype(1, json!({"surface": "paved", "lanes": 2}), &[]),
+            subtype(2, json!({"surface": "gravel"}), &[]),
+        ],
+    });
+
+    let mut properties = json!({});
+    rules.apply_insert_defaults(&mut properties);
+    assert_eq!(
+        properties,
+        json!({"kind": 1, "surface": "paved", "lanes": 2})
+    );
+
+    let mut properties = json!({"kind": null, "lanes": null, "name": "a"});
+    rules.apply_insert_defaults(&mut properties);
+    assert_eq!(
+        properties,
+        json!({"kind": 1, "surface": "paved", "lanes": null, "name": "a"})
+    );
+
+    let mut properties = json!({"kind": 2, "surface": "dirt"});
+    rules.apply_insert_defaults(&mut properties);
+    assert_eq!(properties, json!({"kind": 2, "surface": "dirt"}));
+
+    let mut properties = json!({"kind": 2});
+    rules.apply_insert_defaults(&mut properties);
+    assert_eq!(properties, json!({"kind": 2, "surface": "gravel"}));
+}
+
+#[test]
+fn test_write_rules_without_a_default_subtype_refuse_an_empty_subtype_field() {
+    let mut rules = write_rules(GeometryType::Point);
+    rules.subtypes = Some(Subtypes {
+        field: "kind".into(),
+        default_code: None,
+        subtypes: vec![subtype(1, json!({"surface": "paved"}), &[])],
+    });
+
+    let mut properties = json!({"name": "a"});
+    rules.apply_insert_defaults(&mut properties);
+    assert_eq!(properties, json!({"name": "a"}));
+    let violations = rules.check(&inserted(properties));
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(violations[0].rule, "subtype");
+    assert!(
+        violations[0].message.contains("no default subtype"),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn test_write_rules_geometry_type_accepts_its_family_only() {
+    let line = [(0.0, 0.0), (1.0, 1.0)];
+    let mut ewkb_point = wkb_header(1 | 0x2000_0000);
+    ewkb_point.extend_from_slice(&4326u32.to_le_bytes());
+    ewkb_point.extend_from_slice(&1.0f64.to_le_bytes());
+    ewkb_point.extend_from_slice(&2.0f64.to_le_bytes());
+    let cases = [
+        (GeometryType::Point, point_wkb(1.0, 1.0), true),
+        (GeometryType::Point, ewkb_point, true),
+        (GeometryType::Point, linestring_wkb(&line), false),
+        (GeometryType::Polygon, point_wkb(1.0, 1.0), false),
+        (GeometryType::Polygon, polygon_wkb(&square(0.0, 1.0)), true),
+        (
+            GeometryType::Polygon,
+            multipolygon_wkb(&[&square(0.0, 1.0), &square(2.0, 3.0)]),
+            true,
+        ),
+        (
+            GeometryType::MultiPolygon,
+            polygon_wkb(&square(0.0, 1.0)),
+            true,
+        ),
+        (
+            GeometryType::LineString,
+            multilinestring_wkb(&[&line]),
+            true,
+        ),
+        (GeometryType::MultiLineString, linestring_wkb(&line), true),
+        (
+            GeometryType::LineString,
+            polygon_wkb(&square(0.0, 1.0)),
+            false,
+        ),
+        (GeometryType::GeometryCollection, point_wkb(1.0, 1.0), false),
+        (GeometryType::Geometry, polygon_wkb(&square(0.0, 1.0)), true),
+        (GeometryType::Geometry, linestring_wkb(&line), true),
+    ];
+    for (geometry_type, wkb, accepted) in cases {
+        let rules = write_rules(geometry_type);
+        let broken = broken_rules(
+            &rules,
+            &resolved(VersionOperation::Insert, Some(wkb), json!({})),
+        );
+        let expected: Vec<String> = if accepted {
+            vec![]
+        } else {
+            vec!["geometry_type".into()]
+        };
+        assert_eq!(broken, expected, "{geometry_type:?}");
+    }
+}
+
+#[test]
+fn test_write_rules_allowed_types_narrow_the_family() {
+    let mut rules = write_rules(GeometryType::Polygon);
+    let mut schema = schema_of(vec![]);
+    schema.geometry_rules.allowed_types = vec!["multipolygon".into()];
+    rules.schema = Some(schema);
+
+    let polygon = resolved(
+        VersionOperation::Insert,
+        Some(polygon_wkb(&square(0.0, 1.0))),
+        json!({}),
+    );
+    let violations = rules.check(&polygon);
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(violations[0].rule, "geometry_type");
+    assert!(violations[0].message.contains("Polygon"), "{violations:?}");
+
+    let multipolygon = resolved(
+        VersionOperation::Insert,
+        Some(multipolygon_wkb(&[&square(0.0, 1.0)])),
+        json!({}),
+    );
+    assert!(broken_rules(&rules, &multipolygon).is_empty());
+}
+
+#[test]
+fn test_write_rules_check_bounds_and_max_vertices() {
+    let mut rules = write_rules(GeometryType::Geometry);
+    let mut schema = schema_of(vec![]);
+    schema.geometry_rules.bounds = Some(ptolemy_core::schema::BoundingBox {
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: 10.0,
+        max_y: 10.0,
+    });
+    schema.geometry_rules.max_vertices = Some(4);
+    rules.schema = Some(schema);
+
+    let geometry = |wkb: Vec<u8>| resolved(VersionOperation::Update, Some(wkb), json!({}));
+    assert!(broken_rules(&rules, &geometry(point_wkb(5.0, 5.0))).is_empty());
+    assert_eq!(
+        broken_rules(&rules, &geometry(point_wkb(20.0, 5.0))),
+        vec!["bounds"]
+    );
+    assert_eq!(
+        broken_rules(&rules, &geometry(polygon_wkb(&square(1.0, 2.0)))),
+        vec!["max_vertices"]
+    );
+    assert_eq!(
+        broken_rules(&rules, &geometry(polygon_wkb(&square(-1.0, 20.0)))),
+        vec!["bounds", "max_vertices"]
+    );
+}
+
+#[test]
+fn test_write_rules_do_not_check_a_delete() {
+    let mut rules = write_rules(GeometryType::Polygon);
+    rules.schema = Some(schema_of(vec![FieldDef {
+        required: true,
+        ..field("name", FieldType::String)
+    }]));
+    let delete = resolved(VersionOperation::Delete, None, json!({}));
+    assert!(rules.check(&delete).is_empty());
+
+    let update = resolved(
+        VersionOperation::Update,
+        Some(point_wkb(0.0, 0.0)),
+        json!({}),
+    );
+    assert_eq!(
+        broken_rules(&rules, &update),
+        vec!["required", "geometry_type"]
+    );
+}
+
+#[test]
+fn test_validate_date_field_type_and_bounds() {
+    let schema = schema_of(vec![FieldDef {
+        min: Some(FieldBound::Date(date("2020-01-01T00:00:00Z"))),
+        max: Some(FieldBound::Date(date("2030-01-01T00:00:00Z"))),
+        ..field("inspected", FieldType::Date)
+    }]);
+    let rules_of = |value: Value| -> Vec<String> {
+        schema
+            .validate_properties(Uuid::now_v7(), &json!({"inspected": value}))
+            .into_iter()
+            .map(|error| error.rule)
+            .collect()
+    };
+
+    assert!(rules_of(json!("2024-05-01T12:00:00Z")).is_empty());
+    assert!(rules_of(json!("2029-12-31T20:00:00-02:00")).is_empty());
+    assert_eq!(rules_of(json!("2024-05-01")), vec!["type"]);
+    assert_eq!(rules_of(json!(1_700_000_000_000i64)), vec!["type"]);
+    assert_eq!(rules_of(json!("2019-12-31T23:59:59Z")), vec!["min"]);
+    assert_eq!(rules_of(json!("2030-01-01T00:00:01Z")), vec!["max"]);
+    // 00:00 in UTC+2 is 22:00 the day before in UTC
+    assert!(rules_of(json!("2030-01-01T00:00:00+02:00")).is_empty());
+}
+
+#[test]
+fn test_field_bound_reads_a_number_or_rfc3339_text() {
+    let numeric: FieldDef = serde_json::from_value(json!({
+        "name": "lanes", "field_type": "integer", "required": false, "min": 0, "max": 10
+    }))
+    .unwrap();
+    assert_eq!(numeric.min, Some(FieldBound::Number(0.0)));
+    assert_eq!(numeric.max, Some(FieldBound::Number(10.0)));
+    assert_eq!(numeric.domain, None);
+
+    let dated: FieldDef = serde_json::from_value(json!({
+        "name": "inspected", "field_type": "date", "required": false, "min": "2020-01-01T00:00:00Z",
+        "domain": "inspections"
+    }))
+    .unwrap();
+    assert_eq!(dated.field_type, FieldType::Date);
+    assert_eq!(
+        dated.min,
+        Some(FieldBound::Date(date("2020-01-01T00:00:00Z")))
+    );
+    assert_eq!(dated.domain.as_deref(), Some("inspections"));
+}
+
+#[test]
+fn test_write_rules_date_range_domain() {
+    let inspections = Domain::new(
+        Uuid::now_v7(),
+        "inspections".into(),
+        DomainFieldType::Date,
+        DomainConstraint::DateRange {
+            min: date("2020-01-01T00:00:00Z"),
+            max: date("2030-01-01T00:00:00Z"),
+        },
+    )
+    .unwrap();
+    let mut rules = write_rules(GeometryType::Point);
+    rules.schema = Some(schema_of(vec![FieldDef {
+        domain: Some("inspections".into()),
+        ..field("inspected", FieldType::Date)
+    }]));
+    rules.domains = vec![inspections];
+
+    assert!(
+        broken_rules(
+            &rules,
+            &inserted(json!({"inspected": "2025-06-01T00:00:00Z"}))
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        broken_rules(
+            &rules,
+            &inserted(json!({"inspected": "2019-06-01T00:00:00Z"}))
+        ),
+        vec!["domain"]
+    );
+}
+
+#[test]
+fn test_domain_new_refuses_a_definition_that_does_not_fit() {
+    let code = |code: Value| {
+        DomainConstraint::Coded(vec![CodedValue {
+            code,
+            name: "one".into(),
+        }])
+    };
+    let refused = [
+        (DomainFieldType::Date, code(json!("2020-01-01T00:00:00Z"))),
+        (DomainFieldType::Integer, code(json!("1"))),
+        (DomainFieldType::Integer, code(json!(1.5))),
+        (DomainFieldType::String, code(json!(1))),
+        (
+            DomainFieldType::Float,
+            DomainConstraint::Range { min: 2.0, max: 1.0 },
+        ),
+        (
+            DomainFieldType::String,
+            DomainConstraint::Range { min: 0.0, max: 1.0 },
+        ),
+        (
+            DomainFieldType::Integer,
+            DomainConstraint::DateRange {
+                min: date("2020-01-01T00:00:00Z"),
+                max: date("2021-01-01T00:00:00Z"),
+            },
+        ),
+        (
+            DomainFieldType::Date,
+            DomainConstraint::DateRange {
+                min: date("2021-01-01T00:00:00Z"),
+                max: date("2020-01-01T00:00:00Z"),
+            },
+        ),
+    ];
+    for (field_type, constraint) in refused {
+        let result = Domain::new(Uuid::now_v7(), "d".into(), field_type, constraint.clone());
+        assert!(result.is_err(), "{field_type:?} {constraint:?}");
+    }
+    assert!(
+        Domain::new(
+            Uuid::now_v7(),
+            "d".into(),
+            DomainFieldType::Float,
+            code(json!(1))
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn test_check_definition_refuses_an_unknown_domain_a_type_mismatch_and_a_wrong_bound() {
+    let domains = vec![
+        coded_domain("surface", DomainFieldType::String, json!(["paved"])),
+        range_domain("widths", DomainFieldType::Float, 0.0, 9.0),
+    ];
+    let refused = [
+        FieldDef {
+            domain: Some("nope".into()),
+            ..field("surface", FieldType::String)
+        },
+        FieldDef {
+            domain: Some("surface".into()),
+            ..field("lanes", FieldType::Integer)
+        },
+        FieldDef {
+            domain: Some("widths".into()),
+            ..field("lanes", FieldType::Integer)
+        },
+        FieldDef {
+            min: Some(FieldBound::Date(date("2020-01-01T00:00:00Z"))),
+            ..field("lanes", FieldType::Integer)
+        },
+        FieldDef {
+            max: Some(FieldBound::Number(5.0)),
+            ..field("inspected", FieldType::Date)
+        },
+        FieldDef {
+            min: Some(FieldBound::Number(0.0)),
+            ..field("name", FieldType::String)
+        },
+    ];
+    for definition in refused {
+        let message = format!("{definition:?}");
+        let schema = schema_of(vec![definition]);
+        assert!(schema.check_definition(&domains).is_err(), "{message}");
+    }
+
+    let fitting = schema_of(vec![
+        FieldDef {
+            domain: Some("widths".into()),
+            min: Some(FieldBound::Number(0.0)),
+            ..field("width", FieldType::Float)
+        },
+        FieldDef {
+            domain: Some("surface".into()),
+            ..field("surface", FieldType::String)
+        },
+        FieldDef {
+            max: Some(FieldBound::Date(date("2030-01-01T00:00:00Z"))),
+            ..field("inspected", FieldType::Date)
+        },
+    ]);
+    assert_eq!(fitting.check_definition(&domains), Ok(()));
+}
+
+#[test]
+fn test_check_new_subtype_refuses_a_definition_that_does_not_fit() {
+    let surface = coded_domain("surface", DomainFieldType::String, json!(["paved"]));
+    let mut rules = write_rules(GeometryType::Point);
+    rules.schema = Some(schema_of(vec![field("lanes", FieldType::Integer)]));
+    rules.domains = vec![surface.clone()];
+
+    assert!(
+        rules
+            .check_new_subtype("kind", &subtype(1, json!({}), &[]), false)
+            .is_err()
+    );
+    assert_eq!(
+        rules.check_new_subtype(
+            "kind",
+            &subtype(1, json!({"lanes": null}), &[("surface", surface.id)]),
+            true
+        ),
+        Ok(())
+    );
+
+    rules.subtypes = Some(Subtypes {
+        field: "kind".into(),
+        default_code: Some(1),
+        subtypes: vec![subtype(1, json!({}), &[])],
+    });
+    let refused = [
+        ("type", subtype(2, json!({}), &[])),
+        ("kind", subtype(1, json!({}), &[])),
+        (
+            "kind",
+            subtype(2, json!({}), &[("surface", Uuid::now_v7())]),
+        ),
+        ("kind", subtype(2, json!({"lanes": "two"}), &[])),
+    ];
+    for (field_name, new_subtype) in refused {
+        assert!(
+            rules
+                .check_new_subtype(field_name, &new_subtype, false)
+                .is_err(),
+            "{field_name} {new_subtype:?}"
+        );
+    }
+    assert_eq!(
+        rules.check_new_subtype("kind", &subtype(2, json!({"lanes": 2}), &[]), false),
+        Ok(())
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -701,6 +1419,7 @@ fn test_validate_extra_properties_are_ignored() {
             allowed_values: vec![],
             min: None,
             max: None,
+            domain: None,
         }],
         geometry_rules: GeometryRules {
             allowed_types: vec![],
@@ -726,6 +1445,7 @@ fn test_validate_array_field_type() {
             allowed_values: vec![],
             min: None,
             max: None,
+            domain: None,
         }],
         geometry_rules: GeometryRules {
             allowed_types: vec![],
@@ -758,6 +1478,7 @@ fn test_validate_object_field_type() {
             allowed_values: vec![],
             min: None,
             max: None,
+            domain: None,
         }],
         geometry_rules: GeometryRules {
             allowed_types: vec![],

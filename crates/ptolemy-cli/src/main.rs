@@ -222,7 +222,7 @@ enum DatasetCmd {
         #[arg(long, default_value = "4326")]
         srid: i32,
         /// Geometry type
-        #[arg(long, default_value = "point")]
+        #[arg(long)]
         geometry_type: String,
         /// Creator name
         #[arg(long)]
@@ -326,7 +326,8 @@ async fn main() -> anyhow::Result<()> {
                     id: Uuid::now_v7(),
                     name: name.clone(),
                     srid,
-                    geometry_type: parse_geom_type(&geometry_type),
+                    geometry_type: GeometryType::parse(&geometry_type)
+                        .map_err(anyhow::Error::msg)?,
                     created_at: OffsetDateTime::now_utc(),
                     created_by,
                     external: None,
@@ -666,19 +667,6 @@ fn restore_command(
     // psql carries on after a failed statement and exits 0 without ON_ERROR_STOP
     command.args(["--set", "ON_ERROR_STOP=1", "-f", input, "-d", database_url]);
     Ok(command)
-}
-
-fn parse_geom_type(s: &str) -> GeometryType {
-    match s {
-        "point" => GeometryType::Point,
-        "linestring" => GeometryType::LineString,
-        "polygon" => GeometryType::Polygon,
-        "multipoint" => GeometryType::MultiPoint,
-        "multilinestring" => GeometryType::MultiLineString,
-        "multipolygon" => GeometryType::MultiPolygon,
-        "geometry" => GeometryType::Geometry,
-        _ => GeometryType::Point,
-    }
 }
 
 struct ParsedFeatures {

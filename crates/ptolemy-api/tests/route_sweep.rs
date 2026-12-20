@@ -318,7 +318,7 @@ const BODY: &[(&str, &str)] = &[
     ),
     (
         "POST /api/v1/datasets",
-        r#"{"name":"sweep_{{unique}}","created_by":"sweep"}"#,
+        r#"{"name":"sweep_{{unique}}","geometry_type":"point","created_by":"sweep"}"#,
     ),
     (
         "POST /api/v1/datasets/{dataset_id}/attachments",
@@ -330,12 +330,16 @@ const BODY: &[(&str, &str)] = &[
     ),
     ("PATCH /api/v1/datasets/{id}", r#"{"visibility":"public"}"#),
     (
+        "POST /api/v1/checks/{id}/edits",
+        r#"{"branch_id":"{{branches}}","operations":[]}"#,
+    ),
+    (
         "POST /api/v1/datasets/{id}/attribute-rules",
         r#"{"name":"sweep","rule_type":"sweep","trigger_event":"sweep","expression":"sweep"}"#,
     ),
     (
         "POST /api/v1/datasets/{id}/domains",
-        r#"{"name":"sweep","domain_type":"sweep","field_type":"sweep"}"#,
+        r#"{"name":"sweep","domain_type":"range","field_type":"float","range_min":0,"range_max":1}"#,
     ),
     (
         "POST /api/v1/datasets/{id}/events",

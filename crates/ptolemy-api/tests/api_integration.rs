@@ -67,7 +67,9 @@ async fn fresh_store(rows: usize) -> PgStore {
     // table, not one dataset: a settled row another test left behind would be
     // counted by this one's sweep.
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS webhook_deliveries CASCADE;
+        "DROP TABLE IF EXISTS rule_check_operations CASCADE;
+         DROP TABLE IF EXISTS rule_checks CASCADE;
+         DROP TABLE IF EXISTS webhook_deliveries CASCADE;
          DROP TABLE IF EXISTS events CASCADE;
          DROP TABLE IF EXISTS webhooks CASCADE;
          DROP TABLE IF EXISTS conflicts CASCADE;
@@ -167,12 +169,16 @@ async fn has_extension(state: &AppState, name: &str) -> bool {
 
 /// Helper: create a dataset via API, return its ID.
 async fn create_dataset(app: &axum::Router) -> Uuid {
+    create_dataset_of(app, "point").await
+}
+
+async fn create_dataset_of(app: &axum::Router, geometry_type: &str) -> Uuid {
     let (status, body) = post_json(
         app,
         "/api/v1/datasets",
         json!({
             "name": format!("test_{}", Uuid::now_v7()),
-            "geometry_type": "point",
+            "geometry_type": geometry_type,
             "srid": 4326,
             "created_by": "test"
         }),
@@ -258,6 +264,34 @@ async fn test_duplicate_dataset_name_is_a_conflict() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(
         body["error"].as_str().unwrap().contains("parcels"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn test_dataset_create_needs_a_known_geometry_type() {
+    let (app, _) = setup_app().await;
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/datasets",
+        json!({"name": format!("test_{}", Uuid::now_v7()), "created_by": "test"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/datasets",
+        json!({
+            "name": format!("test_{}", Uuid::now_v7()),
+            "geometry_type": "Polygon",
+            "created_by": "test"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("'Polygon'"),
         "{body}"
     );
 }
@@ -1848,7 +1882,7 @@ async fn test_ogc_items_bbox_crs() {
 #[tokio::test]
 async fn test_ogc_items_bbox_keeps_what_crosses_the_box() {
     let (app, _) = setup_app().await;
-    let dataset_id = create_dataset(&app).await;
+    let dataset_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, dataset_id, "main").await;
     let around_the_box = vec![
         (0.0, 0.0),
@@ -2373,7 +2407,7 @@ async fn test_network_trace_follows_the_direction_it_was_given() {
 #[tokio::test]
 async fn test_vertical_routes_find_a_feature_past_the_first_ten_thousand() {
     let (app, state) = setup_app().await;
-    let dataset_id = create_dataset(&app).await;
+    let dataset_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, dataset_id, "main").await;
     let sensor_id = Uuid::now_v7();
     let wanted = Uuid::now_v7();
@@ -2569,7 +2603,7 @@ async fn test_parcel_search_finds_match_beyond_limit_window() {
 #[tokio::test]
 async fn test_geoprocessing_merge() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let (f1, f2) = (Uuid::now_v7(), Uuid::now_v7());
 
@@ -2600,7 +2634,7 @@ async fn test_geoprocessing_merge() {
 #[tokio::test]
 async fn test_geoprocessing_merge_of_no_features_is_a_null_geometry() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let f1 = Uuid::now_v7();
 
@@ -2661,7 +2695,7 @@ async fn test_voronoi_envelope_with_a_quote_is_data() {
 #[tokio::test]
 async fn test_convex_hull_of_no_listed_features_is_a_null_geometry() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let (f1, f2) = (Uuid::now_v7(), Uuid::now_v7());
 
@@ -2696,7 +2730,7 @@ async fn test_convex_hull_of_no_listed_features_is_a_null_geometry() {
 #[tokio::test]
 async fn test_geoprocessing_simplify_past_collapse_is_a_null_geometry() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let f1 = Uuid::now_v7();
 
@@ -2768,7 +2802,7 @@ async fn test_buffer_analysis() {
 #[tokio::test]
 async fn test_buffer_analysis_reads_the_feature_on_the_named_branch() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let main_id = create_branch(&app, ds_id, "main").await;
     let f1 = Uuid::now_v7();
 
@@ -2829,7 +2863,7 @@ async fn test_buffer_analysis_reads_the_feature_on_the_named_branch() {
 #[tokio::test]
 async fn test_repair_counts_the_features_it_fixed() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
 
     // two self-intersecting bowties and one valid unit square
@@ -2859,7 +2893,7 @@ async fn test_repair_counts_the_features_it_fixed() {
 #[tokio::test]
 async fn test_union_and_convex_hull_report_area_in_square_meters() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let (f1, f2) = (Uuid::now_v7(), Uuid::now_v7());
 
@@ -3135,7 +3169,7 @@ async fn test_add_face_rejects_unusable_geometry() {
 #[tokio::test]
 async fn test_sfcgal_extrude() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let f1 = Uuid::now_v7();
 
@@ -3167,7 +3201,7 @@ async fn test_sfcgal_extrude() {
 #[tokio::test]
 async fn test_sfcgal_routes_report_missing_sfcgal() {
     let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let f1 = Uuid::now_v7();
     let polygon_hex = "01030000000100000005000000000000000000000000000000000000000000000000002440000000000000000000000000000024400000000000002440000000000000000000000000000024400000000000000000000000000000000000000000";
@@ -3229,7 +3263,7 @@ async fn test_minkowski_sum_rejects_non_polygon_buffer() {
     if !has_extension(&state, "postgis_sfcgal").await {
         return;
     }
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let feature_id = Uuid::now_v7();
     let polygon_hex = "01030000000100000005000000000000000000000000000000000000000000000000002440000000000000000000000000000024400000000000002440000000000000000000000000000024400000000000000000000000000000000000000000";
@@ -3269,7 +3303,7 @@ async fn test_minkowski_sum_rejects_non_polygon_buffer() {
 #[tokio::test]
 async fn test_split_rejects_unsplittable_geometry() {
     let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
+    let ds_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, ds_id, "main").await;
     let polygon_id = Uuid::now_v7();
     let point_id = Uuid::now_v7();
@@ -5895,6 +5929,7 @@ async fn register_external(
         json!({
             "name": format!("ext_{}", Uuid::now_v7()),
             "created_by": "test",
+            "geometry_type": "point",
             "external_table": table,
             "external_id_column": id_column,
             "external_geometry_column": geometry_column,
@@ -6269,6 +6304,7 @@ async fn test_external_registration_under_a_taken_name_is_a_conflict() {
     let request = json!({
         "name": "county parcels",
         "created_by": "test",
+        "geometry_type": "point",
         "external_table": "ext_parcels",
         "external_id_column": "parcel_id",
         "external_geometry_column": "geom",
@@ -6296,7 +6332,11 @@ async fn test_external_fields_are_all_or_none() {
         json!({"external_table": "ext_parcels", "external_id_column": "parcel_id"}),
         json!({"external_table": "ext_parcels", "external_geometry_column": "geom"}),
     ] {
-        let mut body = json!({"name": format!("ext_{}", Uuid::now_v7()), "created_by": "test"});
+        let mut body = json!({
+            "name": format!("ext_{}", Uuid::now_v7()),
+            "geometry_type": "point",
+            "created_by": "test"
+        });
         for (k, v) in partial.as_object().unwrap() {
             body[k] = v.clone();
         }
@@ -6327,6 +6367,7 @@ async fn test_external_registration_needs_the_admin_role() {
     let request = json!({
         "name": name,
         "created_by": "carol",
+        "geometry_type": "point",
         "external_table": "ext_parcels",
         "external_id_column": "parcel_id",
         "external_geometry_column": "geom",
@@ -6904,7 +6945,7 @@ fn insert_op() -> Value {
         "type": "insert",
         "feature_id": Uuid::now_v7(),
         "geometry_wkb_hex": "0101000000000000000000f03f000000000000f03f",
-        "properties": {"name": "one"}
+        "properties": {"name": "one", "kind": 1}
     }])
 }
 
@@ -7576,6 +7617,7 @@ async fn test_private_external_dataset_is_covered() {
         Some(json!({
             "name": format!("ext_{}", Uuid::now_v7()),
             "created_by": "carol",
+            "geometry_type": "point",
             "visibility": "private",
             "external_table": "ext_parcels",
             "external_id_column": "parcel_id",
@@ -9079,6 +9121,7 @@ async fn test_external_dataset_cannot_be_attached() {
         Some(json!({
             "name": format!("ext_{}", Uuid::now_v7()),
             "created_by": "carol",
+            "geometry_type": "point",
             "external_table": "ext_parcels",
             "external_id_column": "parcel_id",
             "external_geometry_column": "geom",
@@ -9316,8 +9359,8 @@ const CHILD_ID_KINDS: &[ChildIdKind] = &[
     },
     ChildIdKind {
         name: "domain",
-        insert: "INSERT INTO domains (id, dataset_id, name, domain_type, field_type)
-                 VALUES ($1, $2, 'dom', 'coded_value', 'string')",
+        insert: "INSERT INTO domains (id, dataset_id, name, domain_type, field_type, coded_values)
+                 VALUES ($1, $2, 'dom', 'coded_value', 'string', '[]')",
         paths: &["/domains/{id}"],
     },
     ChildIdKind {
@@ -10837,6 +10880,7 @@ async fn test_projected_external_still_obeys_visibility() {
         Some(json!({
             "name": format!("proj_{}", Uuid::now_v7()),
             "created_by": "carol",
+            "geometry_type": "point",
             "visibility": "private",
             "external_table": "ext_proj_3857",
             "external_id_column": "pid",
@@ -10949,7 +10993,7 @@ async fn exported_features(app: &axum::Router, branch_id: Uuid) -> Vec<Value> {
 #[tokio::test]
 async fn test_import_geojson_is_readable_on_the_branch() {
     let (app, _) = setup_app().await;
-    let dataset_id = create_dataset(&app).await;
+    let dataset_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, dataset_id, "main").await;
 
     let (status, body) = post_json(
@@ -11068,7 +11112,7 @@ async fn exported_csv(app: &axum::Router, branch_id: Uuid) -> String {
 #[tokio::test]
 async fn test_exported_csv_imports_back_unchanged() {
     let (app, _) = setup_app().await;
-    let source_dataset = create_dataset(&app).await;
+    let source_dataset = create_dataset_of(&app, "geometry").await;
     let source = create_branch(&app, source_dataset, "main").await;
     // wkb has no flag for an empty point, so postgis writes one as NaN NaN
     let empty_point = point_wkb(f64::NAN, f64::NAN);
@@ -11098,7 +11142,7 @@ async fn test_exported_csv_imports_back_unchanged() {
     .await;
 
     let csv = exported_csv(&app, source).await;
-    let target_dataset = create_dataset(&app).await;
+    let target_dataset = create_dataset_of(&app, "geometry").await;
     let target = create_branch(&app, target_dataset, "main").await;
     let (status, body) = post_json(
         &app,
@@ -11774,12 +11818,12 @@ fn gated_writes(dataset_id: Uuid, branch_id: Uuid) -> Vec<(&'static str, String,
         (
             "POST",
             format!("/api/v1/datasets/{dataset_id}/domains"),
-            json!({"name": "surface", "domain_type": "coded", "field_type": "text"}),
+            json!({"name": "surface", "domain_type": "coded_value", "field_type": "string", "coded_values": []}),
         ),
         (
             "POST",
             format!("/api/v1/datasets/{dataset_id}/subtypes"),
-            json!({"subtype_field": "kind", "name": "primary", "code": 1}),
+            json!({"subtype_field": "kind", "name": "primary", "code": 1, "is_default": true}),
         ),
         (
             "POST",
@@ -15335,12 +15379,12 @@ async fn test_arcgis_query_orders_by_any_field() {
     assert_eq!(page["exceededTransferLimit"], true, "{page}");
 }
 
-/// A field declared as a number can hold text, because a schema may be declared
-/// after the rows were written. Ordering by it reads the numbers as numbers and
-/// puts the rest last, rather than failing the query.
+/// A field declared as a number can hold text, because a schema stored before
+/// migration 043 was never checked against the rows. Ordering by it reads the
+/// numbers as numbers and puts the rest last, rather than failing the query.
 #[tokio::test]
 async fn test_arcgis_query_orders_a_numeric_field_holding_text() {
-    let (app, _) = setup_app().await;
+    let (app, state) = setup_app().await;
     let name = format!("mixedpop_{}", Uuid::now_v7().simple());
     let ds = create_named_dataset(&app, &name, "point").await;
     let branch = create_branch(&app, ds, "main").await;
@@ -15362,20 +15406,16 @@ async fn test_arcgis_query_orders_a_numeric_field_holding_text() {
     )
     .await;
 
-    // the schema arrives after the rows, which is how a layer ends up declaring a
-    // type its values disagree with
-    let (status, body) = request_as(
-        &app,
-        "PUT",
-        &format!("/api/v1/datasets/{ds}/schema"),
-        None,
-        Some(json!({"fields": [
+    // set_dataset_schema refuses a schema the stored rows break, so the row goes in directly
+    sqlx::query("INSERT INTO dataset_schemas (dataset_id, fields) VALUES ($1, $2)")
+        .bind(ds)
+        .bind(json!([
             {"name": "OBJECTID", "field_type": "integer", "required": true},
             {"name": "pop", "field_type": "integer", "required": false},
-        ]})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+        ]))
+        .execute(state.unguarded_pool())
+        .await
+        .unwrap();
 
     let (status, body) = get_json(&app, &query_url(&name, "outFields=*&orderByFields=pop")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -18399,7 +18439,7 @@ fn line_string_wkb_hex(points: &[(f64, f64)]) -> String {
 }
 
 async fn branch_holding_line(app: &axum::Router, points: &[(f64, f64)]) -> Uuid {
-    let dataset_id = create_dataset(app).await;
+    let dataset_id = create_dataset_of(app, "linestring").await;
     let branch_id = create_branch(app, dataset_id, "main").await;
     commit_features(
         app,
@@ -20423,7 +20463,7 @@ async fn comps_search_measures_from_the_geometry_and_returns_the_nearest() {
 #[tokio::test]
 async fn survey_compare_multiplies_by_the_shared_area() {
     let (app, _) = setup_app().await;
-    let dataset_id = create_dataset(&app).await;
+    let dataset_id = create_dataset_of(&app, "geometry").await;
     let branch_id = create_branch(&app, dataset_id, "main").await;
     let footprint = |west: f64, east: f64| {
         polygon_wkb(&[vec![
@@ -20759,4 +20799,1551 @@ async fn a_viewer_past_a_user_quota_gets_a_403_naming_the_limit() {
         refusal.contains("the limit on attachment bytes per user is 4"),
         "{refusal}"
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Data rules
+// ═══════════════════════════════════════════════════════════════════════
+
+async fn put_schema(app: &axum::Router, dataset_id: Uuid, fields: Value) -> (StatusCode, Value) {
+    request_as(
+        app,
+        "PUT",
+        &format!("/api/v1/datasets/{dataset_id}/schema"),
+        None,
+        Some(json!({"fields": fields})),
+    )
+    .await
+}
+
+async fn add_domain(app: &axum::Router, dataset_id: Uuid, domain: Value) -> Uuid {
+    let (status, body) = post_json(
+        app,
+        &format!("/api/v1/datasets/{dataset_id}/domains"),
+        domain,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+async fn add_subtype(app: &axum::Router, dataset_id: Uuid, subtype: Value) -> Uuid {
+    let (status, body) = post_json(
+        app,
+        &format!("/api/v1/datasets/{dataset_id}/subtypes"),
+        subtype,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+fn coded_string_domain(name: &str, codes: &[&str]) -> Value {
+    let coded_values: Vec<Value> = codes
+        .iter()
+        .map(|code| json!({"code": code, "name": code}))
+        .collect();
+    json!({"name": name, "domain_type": "coded_value", "field_type": "string",
+           "coded_values": coded_values})
+}
+
+fn integer_range_domain(name: &str, min: i64, max: i64) -> Value {
+    json!({"name": name, "domain_type": "range", "field_type": "integer",
+           "range_min": min, "range_max": max})
+}
+
+fn violation_of(line: &str) -> (Uuid, String) {
+    let (feature_id, rest) = line
+        .strip_prefix("feature ")
+        .and_then(|rest| rest.split_once(": "))
+        .unwrap_or_else(|| panic!("not a violation line: {line}"));
+    let (rule, _) = rest
+        .split_once(": ")
+        .unwrap_or_else(|| panic!("not a violation line: {line}"));
+    (Uuid::parse_str(feature_id).unwrap(), rule.to_string())
+}
+
+fn violations_in(message: &str) -> Vec<(Uuid, String)> {
+    message.lines().map(violation_of).collect()
+}
+
+fn stored_violations_in(message: &str) -> Vec<(Uuid, Uuid, String)> {
+    message
+        .lines()
+        .map(|line| {
+            let (branch_id, rest) = line
+                .strip_prefix("branch ")
+                .and_then(|rest| rest.split_once(": "))
+                .unwrap_or_else(|| panic!("not a stored violation line: {line}"));
+            let (feature_id, rule) = violation_of(rest);
+            (Uuid::parse_str(branch_id).unwrap(), feature_id, rule)
+        })
+        .collect()
+}
+
+fn broke(feature_id: Uuid, rule: &str) -> (Uuid, String) {
+    (feature_id, rule.to_string())
+}
+
+fn error_text(body: &Value) -> &str {
+    body["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no error message: {body}"))
+}
+
+async fn refused_commit(app: &axum::Router, branch_id: Uuid, operations: Value) -> String {
+    let before = history_len(app, branch_id).await;
+    let (status, body) = post_json(
+        app,
+        &format!("/api/v1/branches/{branch_id}/commit"),
+        json!({"message": "m", "author": "test", "operations": operations}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(history_len(app, branch_id).await, before, "{body}");
+    error_text(&body).to_string()
+}
+
+async fn properties_of(app: &axum::Router, branch_id: Uuid, feature_id: Uuid) -> Value {
+    let (status, body) = get_json(
+        app,
+        &format!("/api/v1/branches/{branch_id}/features/{feature_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["properties"].clone()
+}
+
+async fn branch_head(app: &axum::Router, branch_id: Uuid) -> Value {
+    let (status, body) = get_json(app, &format!("/api/v1/branches/{branch_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["head"].clone()
+}
+
+fn multipolygon_wkb(polygons: &[String]) -> String {
+    let mut hex = wkb_hex(&[1]);
+    hex.push_str(&wkb_hex(&6u32.to_le_bytes()));
+    hex.push_str(&wkb_hex(&(polygons.len() as u32).to_le_bytes()));
+    for polygon in polygons {
+        hex.push_str(polygon);
+    }
+    hex
+}
+
+fn square_ring(min: f64, max: f64) -> Vec<(f64, f64)> {
+    vec![(min, min), (max, min), (max, max), (min, max), (min, min)]
+}
+
+#[tokio::test]
+async fn test_commit_checks_a_fields_coded_and_range_domains() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_domain(
+        &app,
+        dataset_id,
+        coded_string_domain("surface", &["paved", "gravel"]),
+    )
+    .await;
+    add_domain(&app, dataset_id, integer_range_domain("lanes", 1, 4)).await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([
+            {"name": "surface", "field_type": "string", "required": false, "domain": "surface"},
+            {"name": "lanes", "field_type": "integer", "required": false, "domain": "lanes"},
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"surface": "paved", "lanes": 4})
+        )]),
+    )
+    .await;
+
+    let (mud, wide) = (Uuid::now_v7(), Uuid::now_v7());
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([
+            insert_at(
+                mud,
+                point_wkb(1.0, 1.0),
+                json!({"surface": "mud", "lanes": 2})
+            ),
+            insert_at(
+                wide,
+                point_wkb(2.0, 2.0),
+                json!({"surface": "gravel", "lanes": 6})
+            ),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(mud, "domain"), broke(wide, "domain")],
+        "{message}"
+    );
+    assert!(
+        message.contains("'surface'") && message.contains("mud"),
+        "{message}"
+    );
+    assert!(
+        message.contains("'lanes'") && message.contains('6'),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_commit_checks_the_domains_a_subtype_assigns() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_domain(
+        &app,
+        dataset_id,
+        coded_string_domain("surface", &["paved", "gravel"]),
+    )
+    .await;
+    let paved_only = add_domain(
+        &app,
+        dataset_id,
+        coded_string_domain("paved_only", &["paved"]),
+    )
+    .await;
+    let lanes = add_domain(&app, dataset_id, integer_range_domain("lanes", 1, 4)).await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([
+            {"name": "kind", "field_type": "integer", "required": false},
+            {"name": "surface", "field_type": "string", "required": false, "domain": "surface"},
+            {"name": "lanes", "field_type": "integer", "required": false},
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true,
+               "domain_assignments": {"surface": paved_only, "lanes": lanes}}),
+    )
+    .await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "track", "code": 2}),
+    )
+    .await;
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"kind": 2, "surface": "gravel", "lanes": 6})
+        )]),
+    )
+    .await;
+
+    let (gravel_road, wide_road) = (Uuid::now_v7(), Uuid::now_v7());
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([
+            insert_at(
+                gravel_road,
+                point_wkb(1.0, 1.0),
+                json!({"kind": 1, "surface": "gravel", "lanes": 2})
+            ),
+            insert_at(
+                wide_road,
+                point_wkb(2.0, 2.0),
+                json!({"kind": 1, "surface": "paved", "lanes": 6})
+            ),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(gravel_road, "domain"), broke(wide_road, "domain")],
+        "{message}"
+    );
+    assert!(message.contains("'paved_only'"), "{message}");
+    assert!(message.contains("'lanes'"), "{message}");
+}
+
+#[tokio::test]
+async fn test_commit_refuses_a_value_that_is_not_a_subtype_code() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true}),
+    )
+    .await;
+
+    let unknown = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(unknown, point_wkb(1.0, 1.0), json!({"kind": 7}))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(unknown, "subtype")],
+        "{message}"
+    );
+    assert!(
+        message.contains("'kind'") && message.contains('7'),
+        "{message}"
+    );
+}
+
+async fn dataset_with_road_and_track_subtypes(app: &axum::Router) -> (Uuid, Uuid) {
+    let dataset_id = create_dataset(app).await;
+    let branch_id = create_branch(app, dataset_id, "main").await;
+    add_subtype(
+        app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true,
+               "default_values": {"surface": "paved", "lanes": 2}}),
+    )
+    .await;
+    add_subtype(
+        app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "track", "code": 2,
+               "default_values": {"surface": "gravel"}}),
+    )
+    .await;
+    (dataset_id, branch_id)
+}
+
+#[tokio::test]
+async fn test_insert_without_a_subtype_gets_the_default_subtype_and_its_values() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = dataset_with_road_and_track_subtypes(&app).await;
+
+    let (unnamed, null_lanes, track) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(unnamed, point_wkb(1.0, 1.0), json!({"name": "a"})),
+            insert_at(
+                null_lanes,
+                point_wkb(2.0, 2.0),
+                json!({"name": "b", "kind": null, "lanes": null})
+            ),
+            insert_at(track, point_wkb(3.0, 3.0), json!({"kind": 2})),
+        ]),
+    )
+    .await;
+
+    assert_eq!(
+        properties_of(&app, branch_id, unnamed).await,
+        json!({"name": "a", "kind": 1, "surface": "paved", "lanes": 2})
+    );
+    assert_eq!(
+        properties_of(&app, branch_id, null_lanes).await,
+        json!({"name": "b", "kind": 1, "surface": "paved", "lanes": null})
+    );
+    assert_eq!(
+        properties_of(&app, branch_id, track).await,
+        json!({"kind": 2, "surface": "gravel"})
+    );
+}
+
+#[tokio::test]
+async fn test_update_gets_no_subtype_defaults() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = dataset_with_road_and_track_subtypes(&app).await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"kind": 2})
+        )]),
+    )
+    .await;
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "update", "feature_id": feature_id, "properties": {"kind": 1}}]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, branch_id, feature_id).await,
+        json!({"kind": 1})
+    );
+}
+
+#[tokio::test]
+async fn test_dataset_with_subtypes_and_no_default_refuses_an_insert_without_one() {
+    let (app, state) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true}),
+    )
+    .await;
+    // datasets whose subtypes were stored before migration 043 have no default
+    sqlx::query("UPDATE datasets SET default_subtype_code = NULL WHERE id = $1")
+        .bind(dataset_id)
+        .execute(state.unguarded_pool())
+        .await
+        .unwrap();
+
+    let unnamed = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(
+            unnamed,
+            point_wkb(1.0, 1.0),
+            json!({"name": "a"})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(unnamed, "subtype")],
+        "{message}"
+    );
+    assert!(message.contains("no default subtype"), "{message}");
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"kind": 1})
+        )]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_date_field_refuses_text_that_is_not_rfc3339_and_checks_its_bounds() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "inspected", "field_type": "date", "required": false,
+                "min": "2020-01-01T00:00:00Z", "max": "2030-01-01T00:00:00Z"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (plain_date, too_early, too_late) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([
+            insert_at(
+                plain_date,
+                point_wkb(1.0, 1.0),
+                json!({"inspected": "2024-05-01"})
+            ),
+            insert_at(
+                too_early,
+                point_wkb(1.0, 1.0),
+                json!({"inspected": "2019-12-31T23:59:59Z"})
+            ),
+            insert_at(
+                too_late,
+                point_wkb(1.0, 1.0),
+                json!({"inspected": "2030-01-01T00:00:01Z"})
+            ),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![
+            broke(plain_date, "type"),
+            broke(too_early, "min"),
+            broke(too_late, "max"),
+        ],
+        "{message}"
+    );
+
+    let inside = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            inside,
+            point_wkb(1.0, 1.0),
+            json!({"inspected": "2024-05-01T12:00:00Z"})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, branch_id, inside).await["inspected"],
+        "2024-05-01T12:00:00Z"
+    );
+}
+
+#[tokio::test]
+async fn test_commit_checks_a_date_range_domain() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_domain(
+        &app,
+        dataset_id,
+        json!({"name": "inspections", "domain_type": "range", "field_type": "date",
+               "range_min_date": "2020-01-01T00:00:00Z", "range_max_date": "2030-01-01T00:00:00Z"}),
+    )
+    .await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "inspected", "field_type": "date", "required": false,
+                "domain": "inspections"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, domains) = get_json(&app, &format!("/api/v1/datasets/{dataset_id}/domains")).await;
+    assert_eq!(status, StatusCode::OK, "{domains}");
+    assert_eq!(
+        domains[0]["range_min_date"], "2020-01-01T00:00:00Z",
+        "{domains}"
+    );
+    assert_eq!(
+        domains[0]["range_max_date"], "2030-01-01T00:00:00Z",
+        "{domains}"
+    );
+
+    let late = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(
+            late,
+            point_wkb(1.0, 1.0),
+            json!({"inspected": "2031-01-01T00:00:00Z"})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(late, "domain")],
+        "{message}"
+    );
+    assert!(message.contains("'inspections'"), "{message}");
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"inspected": "2025-06-01T00:00:00Z"})
+        )]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_arcgis_serves_a_date_field_as_epoch_milliseconds() {
+    let (app, _) = setup_app().await;
+    let name = format!("dated_{}", Uuid::now_v7().simple());
+    let dataset_id = create_named_dataset(&app, &name, "point").await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([
+            {"name": "OBJECTID", "field_type": "integer", "required": false},
+            {"name": "inspected", "field_type": "date", "required": false},
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    // 1700000000 seconds after the epoch
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"OBJECTID": 1, "inspected": "2023-11-14T22:13:20Z"})
+        )]),
+    )
+    .await;
+
+    let (status, body) = get_json(&app, &query_url(&name, "outFields=*")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(field_type(&body, "inspected"), "esriFieldTypeDate");
+    assert_eq!(
+        attributes(&body)[0]["inspected"],
+        1_700_000_000_000i64,
+        "{body}"
+    );
+
+    let edits = form_body(&[
+        ("f", "json".into()),
+        (
+            "adds",
+            json!([{"attributes": {"inspected": 1_600_000_000_000i64},
+                    "geometry": {"x": 2.0, "y": 2.0}}])
+            .to_string(),
+        ),
+    ]);
+    let (status, out) = post_form(&app, &apply_edits_url(&name), &edits).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(out["error"].is_null(), "{out}");
+
+    let (_, body) = get_json(&app, &query_url(&name, "outFields=*&where=OBJECTID%3D2")).await;
+    assert_eq!(
+        attributes(&body)[0]["inspected"],
+        1_600_000_000_000i64,
+        "{body}"
+    );
+    let stored: Vec<Value> = exported_features(&app, branch_id)
+        .await
+        .into_iter()
+        .map(|feature| feature["properties"]["inspected"].clone())
+        .collect();
+    assert!(
+        stored.contains(&json!("2020-09-13T12:26:40Z")),
+        "{stored:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_point_into_a_polygon_dataset_is_refused_and_a_multipolygon_accepted() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+
+    let point = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(point, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(point, "geometry_type")],
+        "{message}"
+    );
+    assert!(message.contains("Point"), "{message}");
+
+    let two_squares = multipolygon_wkb(&[
+        polygon_wkb(&[square_ring(0.0, 1.0)]),
+        polygon_wkb(&[square_ring(2.0, 3.0)]),
+    ]);
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(Uuid::now_v7(), two_squares, json!({})),
+            insert_at(
+                Uuid::now_v7(),
+                polygon_wkb(&[square_ring(5.0, 6.0)]),
+                json!({})
+            ),
+        ]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_update_carrying_only_a_geometry_is_checked() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"name": "a"})
+        )]),
+    )
+    .await;
+
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([{"type": "update", "feature_id": feature_id,
+                "geometry_wkb_hex": line_string_wkb_hex(&[(0.0, 0.0), (1.0, 1.0)])}]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(feature_id, "geometry_type")],
+        "{message}"
+    );
+}
+
+async fn surface_rule_layer(app: &axum::Router) -> (String, Uuid) {
+    let name = format!("surface_{}", Uuid::now_v7().simple());
+    let dataset_id = create_named_dataset(app, &name, "point").await;
+    add_domain(
+        app,
+        dataset_id,
+        coded_string_domain("surface", &["paved", "gravel"]),
+    )
+    .await;
+    let (status, body) = put_schema(
+        app,
+        dataset_id,
+        json!([
+            {"name": "OBJECTID", "field_type": "integer", "required": false},
+            {"name": "surface", "field_type": "string", "required": false, "domain": "surface"},
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let branch_id = create_branch(app, dataset_id, "main").await;
+    commit_features(
+        app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"OBJECTID": 1, "surface": "paved"})
+        )]),
+    )
+    .await;
+    (name, branch_id)
+}
+
+async fn assert_one_surface_violation(
+    app: &axum::Router,
+    branch_id: Uuid,
+    commits_before: usize,
+    status: StatusCode,
+    body: &Value,
+) -> Uuid {
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(body);
+    let broken = violations_in(message);
+    assert_eq!(broken.len(), 1, "{message}");
+    assert_eq!(broken[0].1, "domain", "{message}");
+    assert!(message.contains("mud"), "{message}");
+    assert_eq!(history_len(app, branch_id).await, commits_before);
+    assert_eq!(exported_features(app, branch_id).await.len(), 1);
+    broken[0].0
+}
+
+#[tokio::test]
+async fn test_batch_commit_with_one_bad_feature_is_refused() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = surface_rule_layer(&app).await;
+    let before = history_len(&app, branch_id).await;
+
+    let bad = Uuid::now_v7();
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/batch"),
+        json!({"message": "m", "author": "test", "operations": [
+            insert_at(Uuid::now_v7(), point_wkb(2.0, 2.0), json!({"surface": "gravel"})),
+            insert_at(bad, point_wkb(3.0, 3.0), json!({"surface": "mud"})),
+        ]}),
+    )
+    .await;
+    let refused = assert_one_surface_violation(&app, branch_id, before, status, &body).await;
+    assert_eq!(refused, bad);
+}
+
+#[tokio::test]
+async fn test_geojson_import_with_one_bad_feature_is_refused() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = surface_rule_layer(&app).await;
+    let before = history_len(&app, branch_id).await;
+
+    let feature = |x: f64, surface: &str| {
+        json!({"type": "Feature", "geometry": {"type": "Point", "coordinates": [x, x]},
+               "properties": {"surface": surface}})
+    };
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/import/geojson"),
+        json!({"type": "FeatureCollection",
+               "features": [feature(2.0, "gravel"), feature(3.0, "mud")]}),
+    )
+    .await;
+    assert_one_surface_violation(&app, branch_id, before, status, &body).await;
+}
+
+#[tokio::test]
+async fn test_csv_import_with_one_bad_row_is_refused() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = surface_rule_layer(&app).await;
+    let before = history_len(&app, branch_id).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/import/csv"),
+        json!({"csv": "longitude,latitude,surface\n2,2,gravel\n3,3,mud\n"}),
+    )
+    .await;
+    assert_one_surface_violation(&app, branch_id, before, status, &body).await;
+}
+
+#[tokio::test]
+async fn test_sync_push_with_one_bad_feature_is_refused() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = surface_rule_layer(&app).await;
+    let before = history_len(&app, branch_id).await;
+
+    let bad = Uuid::now_v7();
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/sync/push",
+        json!({"branch_id": branch_id, "message": "m", "author": "test", "operations": [
+            insert_at(Uuid::now_v7(), point_wkb(2.0, 2.0), json!({"surface": "gravel"})),
+            insert_at(bad, point_wkb(3.0, 3.0), json!({"surface": "mud"})),
+        ]}),
+    )
+    .await;
+    let refused = assert_one_surface_violation(&app, branch_id, before, status, &body).await;
+    assert_eq!(refused, bad);
+}
+
+#[tokio::test]
+async fn test_qgis_transaction_with_one_bad_feature_is_refused() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = surface_rule_layer(&app).await;
+    let before = history_len(&app, branch_id).await;
+
+    let bad = Uuid::now_v7();
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/qgis/branches/{branch_id}/transaction"),
+        json!({"author": "test", "operations": [
+            {"action": "insert", "geometry_wkb_hex": point_wkb(2.0, 2.0),
+             "properties": {"surface": "gravel"}},
+            {"action": "insert", "feature_id": bad, "geometry_wkb_hex": point_wkb(3.0, 3.0),
+             "properties": {"surface": "mud"}},
+        ]}),
+    )
+    .await;
+    let refused = assert_one_surface_violation(&app, branch_id, before, status, &body).await;
+    assert_eq!(refused, bad);
+}
+
+#[tokio::test]
+async fn test_qgis_push_with_one_bad_feature_is_refused() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id) = surface_rule_layer(&app).await;
+    let before = history_len(&app, branch_id).await;
+
+    let bad = Uuid::now_v7();
+    let point = |x: f64| json!({"type": "Point", "coordinates": [x, x]});
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/qgis/branches/{branch_id}/sync"),
+        json!({
+            "base_changeset": branch_head(&app, branch_id).await,
+            "author": "qgis",
+            "geojson": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "id": Uuid::now_v7(), "geometry": point(2.0),
+                 "properties": {"surface": "gravel"}},
+                {"type": "Feature", "id": bad, "geometry": point(3.0),
+                 "properties": {"surface": "mud"}},
+            ]},
+        }),
+    )
+    .await;
+    let refused = assert_one_surface_violation(&app, branch_id, before, status, &body).await;
+    assert_eq!(refused, bad);
+}
+
+#[tokio::test]
+async fn test_arcgis_apply_edits_with_one_bad_feature_is_refused() {
+    let (app, _) = setup_app().await;
+    let (name, branch_id) = surface_rule_layer(&app).await;
+    let before = history_len(&app, branch_id).await;
+
+    let edits = form_body(&[
+        ("f", "json".into()),
+        (
+            "adds",
+            json!([
+                {"attributes": {"surface": "gravel"}, "geometry": {"x": 2.0, "y": 2.0}},
+                {"attributes": {"surface": "mud"}, "geometry": {"x": 3.0, "y": 3.0}},
+            ])
+            .to_string(),
+        ),
+    ]);
+    let (status, out) = post_form(&app, &apply_edits_url(&name), &edits).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["error"]["code"], 400, "{out}");
+    let message = out["error"]["message"].as_str().unwrap();
+    let broken = violations_in(message);
+    assert_eq!(broken.len(), 1, "{message}");
+    assert_eq!(broken[0].1, "domain", "{message}");
+    assert!(message.contains("mud"), "{message}");
+    assert!(out["addResults"].is_null(), "{out}");
+    assert_eq!(history_len(&app, branch_id).await, before);
+    assert_eq!(facade_count(&app, &name).await, 1);
+}
+
+#[tokio::test]
+async fn test_merge_refuses_merged_properties_that_break_a_subtypes_domain() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    let lanes = add_domain(&app, dataset_id, integer_range_domain("lanes", 1, 4)).await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true,
+               "domain_assignments": {"lanes": lanes}}),
+    )
+    .await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "track", "code": 2}),
+    )
+    .await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        main_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"kind": 2, "lanes": 3})
+        )]),
+    )
+    .await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+
+    // a road of three lanes, and a track of six: each holds alone
+    commit_features(
+        &app,
+        main_id,
+        json!([{"type": "update", "feature_id": feature_id, "properties": {"kind": 1, "lanes": 3}}]),
+    )
+    .await;
+    commit_features(
+        &app,
+        dev_id,
+        json!([{"type": "update", "feature_id": feature_id, "properties": {"kind": 2, "lanes": 6}}]),
+    )
+    .await;
+    let before = history_len(&app, main_id).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{main_id}/merge/{dev_id}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        violations_in(message),
+        vec![broke(feature_id, "domain")],
+        "{message}"
+    );
+    assert!(message.contains("'lanes'"), "{message}");
+    assert_eq!(history_len(&app, main_id).await, before);
+    assert_eq!(
+        properties_of(&app, main_id, feature_id).await,
+        json!({"kind": 1, "lanes": 3})
+    );
+}
+
+#[tokio::test]
+async fn test_repair_of_a_polygon_with_a_spike_commits_a_polygon() {
+    let (app, state) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let feature_id = Uuid::now_v7();
+    // postgis ST_MakeValid turns this ring into a polygon and the spike's linestring
+    let spiked = polygon_wkb(&[vec![
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (15.0, 15.0),
+        (10.0, 10.0),
+        (0.0, 10.0),
+        (0.0, 0.0),
+    ]]);
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(feature_id, spiked, json!({}))]),
+    )
+    .await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/repair"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["features_fixed"], 1, "{body}");
+
+    let repaired: String = sqlx::query_scalar(
+        "SELECT ST_GeometryType(geometry) FROM feature_versions
+         WHERE feature_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(feature_id)
+    .fetch_one(state.read_pool())
+    .await
+    .unwrap();
+    assert!(
+        ["ST_Polygon", "ST_MultiPolygon"].contains(&repaired.as_str()),
+        "{repaired}"
+    );
+}
+
+#[tokio::test]
+async fn test_schema_with_a_field_domain_is_refused_over_stored_features_on_another_branch() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    commit_features(
+        &app,
+        main_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"surface": "paved"})
+        )]),
+    )
+    .await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    let (mud, sand) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        dev_id,
+        json!([
+            insert_at(mud, point_wkb(2.0, 2.0), json!({"surface": "mud"})),
+            insert_at(sand, point_wkb(3.0, 3.0), json!({"surface": "sand"})),
+        ]),
+    )
+    .await;
+    add_domain(
+        &app,
+        dataset_id,
+        coded_string_domain("surface", &["paved", "gravel"]),
+    )
+    .await;
+
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "surface", "field_type": "string", "required": false, "domain": "surface"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        stored_violations_in(message),
+        vec![
+            (dev_id, mud, "domain".to_string()),
+            (dev_id, sand, "domain".to_string()),
+        ],
+        "{message}"
+    );
+    let (_, schema) = get_json(&app, &format!("/api/v1/datasets/{dataset_id}/schema")).await;
+    assert!(schema.is_null(), "{schema}");
+}
+
+#[tokio::test]
+async fn test_subtype_is_refused_over_stored_features_on_another_branch() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    commit_features(
+        &app,
+        main_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"kind": 1, "lanes": 2})
+        )]),
+    )
+    .await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    let (wide, unknown_kind) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        dev_id,
+        json!([
+            insert_at(wide, point_wkb(2.0, 2.0), json!({"kind": 1, "lanes": 9})),
+            insert_at(
+                unknown_kind,
+                point_wkb(3.0, 3.0),
+                json!({"kind": 5, "lanes": 2})
+            ),
+        ]),
+    )
+    .await;
+    let lanes = add_domain(&app, dataset_id, integer_range_domain("lanes", 1, 4)).await;
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/datasets/{dataset_id}/subtypes"),
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true,
+               "domain_assignments": {"lanes": lanes}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        stored_violations_in(message),
+        vec![
+            (dev_id, wide, "domain".to_string()),
+            (dev_id, unknown_kind, "subtype".to_string()),
+        ],
+        "{message}"
+    );
+    let (_, subtypes) = get_json(&app, &format!("/api/v1/datasets/{dataset_id}/subtypes")).await;
+    assert_eq!(subtypes, json!([]));
+}
+
+#[tokio::test]
+async fn test_create_domain_refuses_a_definition_that_does_not_fit() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let domains = format!("/api/v1/datasets/{dataset_id}/domains");
+
+    let unfit = [
+        json!({"name": "a", "domain_type": "coded_value", "field_type": "date",
+               "coded_values": [{"code": "2020-01-01T00:00:00Z", "name": "new year"}]}),
+        json!({"name": "b", "domain_type": "coded_value", "field_type": "integer",
+               "coded_values": [{"code": "one", "name": "one"}]}),
+        json!({"name": "c", "domain_type": "coded_value", "field_type": "string"}),
+        json!({"name": "d", "domain_type": "range", "field_type": "integer", "range_min": 1}),
+        json!({"name": "e", "domain_type": "range", "field_type": "date",
+               "range_min": 1, "range_max": 2}),
+        json!({"name": "f", "domain_type": "range", "field_type": "float",
+               "range_min": 2, "range_max": 1}),
+    ];
+    for domain in unfit {
+        let (status, body) = post_json(&app, &domains, domain.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{domain}: {body}");
+    }
+    let unknown_kinds = [
+        json!({"name": "g", "domain_type": "coded", "field_type": "string", "coded_values": []}),
+        json!({"name": "h", "domain_type": "range", "field_type": "text",
+               "range_min": 1, "range_max": 2}),
+    ];
+    for domain in unknown_kinds {
+        let (status, body) = post_json(&app, &domains, domain.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{domain}: {body}");
+    }
+
+    add_domain(&app, dataset_id, coded_string_domain("surface", &["paved"])).await;
+    let (status, body) =
+        post_json(&app, &domains, coded_string_domain("surface", &["gravel"])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (_, listed) = get_json(&app, &domains).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+}
+
+#[tokio::test]
+async fn test_set_schema_refuses_a_domain_or_bound_that_does_not_fit() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    add_domain(&app, dataset_id, coded_string_domain("surface", &["paved"])).await;
+
+    let unfit = [
+        json!([{"name": "surface", "field_type": "string", "required": false, "domain": "nope"}]),
+        json!([{"name": "lanes", "field_type": "integer", "required": false, "domain": "surface"}]),
+        json!([{"name": "lanes", "field_type": "integer", "required": false,
+                "min": "2020-01-01T00:00:00Z"}]),
+        json!([{"name": "inspected", "field_type": "date", "required": false, "max": 5}]),
+    ];
+    for fields in unfit {
+        let (status, body) = put_schema(&app, dataset_id, fields.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{fields}: {body}");
+    }
+    let (_, schema) = get_json(&app, &format!("/api/v1/datasets/{dataset_id}/schema")).await;
+    assert!(schema.is_null(), "{schema}");
+}
+
+#[tokio::test]
+async fn test_create_subtype_refuses_a_definition_that_does_not_fit() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let subtypes = format!("/api/v1/datasets/{dataset_id}/subtypes");
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "lanes", "field_type": "integer", "required": false}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other_dataset = create_dataset(&app).await;
+    let foreign_domain = add_domain(&app, other_dataset, integer_range_domain("lanes", 1, 4)).await;
+
+    let (status, body) = post_json(
+        &app,
+        &subtypes,
+        json!({"subtype_field": "kind", "name": "road", "code": 1}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the first needs is_default: {body}"
+    );
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true}),
+    )
+    .await;
+
+    let unfit = [
+        json!({"subtype_field": "type", "name": "track", "code": 2}),
+        json!({"subtype_field": "kind", "name": "lane", "code": 1}),
+        json!({"subtype_field": "kind", "name": "track", "code": 2,
+               "domain_assignments": {"lanes": Uuid::now_v7()}}),
+        json!({"subtype_field": "kind", "name": "track", "code": 2,
+               "domain_assignments": {"lanes": foreign_domain}}),
+        json!({"subtype_field": "kind", "name": "track", "code": 2,
+               "default_values": {"lanes": "two"}}),
+    ];
+    for subtype in unfit {
+        let (status, body) = post_json(&app, &subtypes, subtype.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{subtype}: {body}");
+    }
+    let (_, listed) = get_json(&app, &subtypes).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+}
+
+#[tokio::test]
+async fn test_delete_domain_refuses_a_domain_in_use() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let surface = add_domain(&app, dataset_id, coded_string_domain("surface", &["paved"])).await;
+    let lanes = add_domain(&app, dataset_id, integer_range_domain("lanes", 1, 4)).await;
+    let spare = add_domain(&app, dataset_id, coded_string_domain("spare", &["x"])).await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "surface", "field_type": "string", "required": false, "domain": "surface"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true,
+               "domain_assignments": {"lanes": lanes}}),
+    )
+    .await;
+
+    for in_use in [surface, lanes] {
+        let (status, body) = request_as(
+            &app,
+            "DELETE",
+            &format!("/api/v1/domains/{in_use}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = get_json(&app, &format!("/api/v1/domains/{in_use}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = request_as(
+        &app,
+        "DELETE",
+        &format!("/api/v1/domains/{spare}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn test_delete_subtype_refuses_the_default_while_others_exist() {
+    let (app, state) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let road = add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true}),
+    )
+    .await;
+    let track = add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "track", "code": 2}),
+    )
+    .await;
+    let delete = |id: Uuid| {
+        let app = app.clone();
+        async move {
+            request_as(
+                &app,
+                "DELETE",
+                &format!("/api/v1/subtypes/{id}"),
+                None,
+                None,
+            )
+            .await
+        }
+    };
+
+    let (status, body) = delete(road).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = delete(track).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = delete(road).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let default_code: Option<i32> =
+        sqlx::query_scalar("SELECT default_subtype_code FROM datasets WHERE id = $1")
+            .bind(dataset_id)
+            .fetch_one(state.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(default_code, None);
+}
+
+#[tokio::test]
+async fn test_quality_report_lists_a_feature_stored_before_the_rules() {
+    let (app, state) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"lanes": "two"})
+        )]),
+    )
+    .await;
+    // set_dataset_schema refuses a schema the stored rows break
+    sqlx::query("INSERT INTO dataset_schemas (dataset_id, fields) VALUES ($1, $2)")
+        .bind(dataset_id)
+        .bind(json!([{"name": "lanes", "field_type": "integer", "required": false}]))
+        .execute(state.unguarded_pool())
+        .await
+        .unwrap();
+
+    let (status, report) = get_json(&app, &format!("/api/v1/branches/{branch_id}/quality")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert_eq!(errors[0]["feature_id"], feature_id.to_string(), "{report}");
+    assert_eq!(errors[0]["rule"], "type", "{report}");
+    assert_eq!(errors[0]["field"], "lanes", "{report}");
+}
+
+async fn add_check_edits(app: &axum::Router, check_id: &str, branch_id: Uuid, operations: Value) {
+    let (status, body) = post_json(
+        app,
+        &format!("/api/v1/checks/{check_id}/edits"),
+        json!({"branch_id": branch_id, "operations": operations}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn test_check_over_two_datasets_answers_every_violation_and_writes_nothing() {
+    let (app, _) = setup_app().await;
+    let roads = create_dataset(&app).await;
+    let roads_main = create_branch(&app, roads, "main").await;
+    add_domain(
+        &app,
+        roads,
+        coded_string_domain("surface", &["paved", "gravel"]),
+    )
+    .await;
+    let (status, body) = put_schema(
+        &app,
+        roads,
+        json!([{"name": "surface", "field_type": "string", "required": false, "domain": "surface"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored_road = Uuid::now_v7();
+    commit_features(
+        &app,
+        roads_main,
+        json!([insert_at(
+            stored_road,
+            point_wkb(1.0, 1.0),
+            json!({"surface": "paved"})
+        )]),
+    )
+    .await;
+    let parcels = create_dataset_of(&app, "polygon").await;
+    let parcels_main = create_branch(&app, parcels, "main").await;
+
+    let heads = [
+        branch_head(&app, roads_main).await,
+        branch_head(&app, parcels_main).await,
+    ];
+    let commits = [
+        history_len(&app, roads_main).await,
+        history_len(&app, parcels_main).await,
+    ];
+
+    let (status, body) = post_json(&app, "/api/v1/checks", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let check_id = body["id"].as_str().unwrap().to_string();
+
+    let (muddy_road, clay_road, point_parcel) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let first_roads_edits = json!([
+        insert_at(muddy_road, point_wkb(2.0, 2.0), json!({"surface": "mud"})),
+        {"type": "update", "feature_id": stored_road, "properties": {"surface": "sand"}},
+    ]);
+    let parcels_edits = json!([
+        insert_at(point_parcel, point_wkb(1.0, 1.0), json!({})),
+        insert_at(
+            Uuid::now_v7(),
+            polygon_wkb(&[square_ring(0.0, 1.0)]),
+            json!({})
+        ),
+    ]);
+    // the update reads the feature the first body inserted
+    let second_roads_edits = json!([
+        {"type": "update", "feature_id": muddy_road, "properties": {"surface": "gravel"}},
+        insert_at(clay_road, point_wkb(3.0, 3.0), json!({"surface": "clay"})),
+    ]);
+    add_check_edits(&app, &check_id, roads_main, first_roads_edits.clone()).await;
+    add_check_edits(&app, &check_id, parcels_main, parcels_edits.clone()).await;
+    add_check_edits(&app, &check_id, roads_main, second_roads_edits.clone()).await;
+
+    let (status, body) =
+        post_json(&app, &format!("/api/v1/checks/{check_id}/run"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found: Vec<(String, String, String, Value)> = body["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|violation| {
+            assert!(violation["message"].is_string(), "{violation}");
+            (
+                violation["branch_id"].as_str().unwrap().to_string(),
+                violation["feature_id"].as_str().unwrap().to_string(),
+                violation["rule"].as_str().unwrap().to_string(),
+                violation["field"].clone(),
+            )
+        })
+        .collect();
+    let expected = |branch_id: Uuid, feature_id: Uuid, rule: &str, field: Value| {
+        (
+            branch_id.to_string(),
+            feature_id.to_string(),
+            rule.to_string(),
+            field,
+        )
+    };
+    assert_eq!(
+        found,
+        vec![
+            expected(roads_main, muddy_road, "domain", json!("surface")),
+            expected(roads_main, stored_road, "domain", json!("surface")),
+            expected(roads_main, clay_road, "domain", json!("surface")),
+            expected(parcels_main, point_parcel, "geometry_type", Value::Null),
+        ],
+        "{body}"
+    );
+
+    assert_eq!(branch_head(&app, roads_main).await, heads[0]);
+    assert_eq!(branch_head(&app, parcels_main).await, heads[1]);
+    assert_eq!(history_len(&app, roads_main).await, commits[0]);
+    assert_eq!(history_len(&app, parcels_main).await, commits[1]);
+    assert_eq!(
+        properties_of(&app, roads_main, stored_road).await,
+        json!({"surface": "paved"})
+    );
+    let (status, body) =
+        post_json(&app, &format!("/api/v1/checks/{check_id}/run"), json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a run deletes its check: {body}"
+    );
+
+    let mut roads_edits = first_roads_edits.as_array().unwrap().clone();
+    roads_edits.extend(second_roads_edits.as_array().unwrap().iter().cloned());
+    let message = refused_commit(&app, roads_main, Value::Array(roads_edits)).await;
+    assert_eq!(
+        violations_in(&message),
+        vec![
+            broke(muddy_road, "domain"),
+            broke(stored_road, "domain"),
+            broke(clay_road, "domain"),
+        ],
+        "{message}"
+    );
+    let message = refused_commit(&app, parcels_main, parcels_edits).await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(point_parcel, "geometry_type")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_deleted_check_cannot_run() {
+    let (app, _) = setup_app().await;
+    let (_, branch_id, _) = branch_with_one_point(&app).await;
+    let (status, body) = post_json(&app, "/api/v1/checks", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let check_id = body["id"].as_str().unwrap().to_string();
+    add_check_edits(
+        &app,
+        &check_id,
+        branch_id,
+        json!([insert_at(Uuid::now_v7(), point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+
+    let check = format!("/api/v1/checks/{check_id}");
+    let (status, body) = request_as(&app, "DELETE", &check, None, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = post_json(&app, &format!("{check}/run"), json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = request_as(&app, "DELETE", &check, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = post_json(
+        &app,
+        &format!("{check}/edits"),
+        json!({"branch_id": branch_id, "operations": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }

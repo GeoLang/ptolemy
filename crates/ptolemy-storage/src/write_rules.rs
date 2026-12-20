@@ -1,0 +1,565 @@
+// This Source Code Form is subject to the terms of the GNU Affero General Public
+// License, v. 3.0. If a copy of the AGPL was not distributed with this
+// file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use ptolemy_core::diff::DiffOp;
+use ptolemy_core::schema::{
+    CodedValue, DatasetSchema, DatasetWriteRules, Domain, DomainConstraint, DomainFieldType,
+    ResolvedVersion, Subtype, Subtypes, ValidationError, VersionOperation, violation_lines,
+};
+use serde::Serialize;
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, Postgres, Row};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::postgres::{
+    PgStore, StoreError, branch_features_subquery, op_feature_id, parse_geometry_type,
+};
+
+pub(crate) struct LockedBranch {
+    pub branch_id: Uuid,
+    pub dataset_id: Uuid,
+    pub head: Option<Uuid>,
+}
+
+pub(crate) struct OpenChangeset {
+    pub branch_id: Uuid,
+    pub dataset_id: Uuid,
+    pub changeset_id: Uuid,
+    pub created_at: OffsetDateTime,
+}
+
+pub(crate) async fn open_changeset(
+    conn: &mut PgConnection,
+    branch: LockedBranch,
+    merge_parent: Option<Uuid>,
+    message: &str,
+    author: &str,
+    operations: &[DiffOp],
+) -> Result<OpenChangeset, StoreError> {
+    // private_datasets_for_ids looks a feature id up across every dataset
+    let claimed_ids: Vec<Uuid> = operations
+        .iter()
+        .filter(|op| !matches!(op, DiffOp::Update { .. }))
+        .map(op_feature_id)
+        .collect();
+    let taken_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT feature_id FROM feature_versions
+         WHERE feature_id = ANY($1) AND dataset_id <> $2
+         LIMIT 1",
+    )
+    .bind(&claimed_ids)
+    .bind(branch.dataset_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(taken_id) = taken_id {
+        return Err(StoreError::Conflict(format!(
+            "feature id {taken_id} is already used in another dataset"
+        )));
+    }
+
+    // The time comes from the database rather than from this process, and is
+    // read back so the answer says what was stored. An attachment's time comes
+    // from there too, and the ArcGIS facade's change tracking compares the two.
+    //
+    // postgres now() is the time of BEGIN, which can be before the parent was committed
+    let changeset_id = Uuid::now_v7();
+    let created_at: OffsetDateTime = sqlx::query(
+        "INSERT INTO changesets (id, branch_id, parent_id, merge_parent_id, message, author, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
+         RETURNING created_at",
+    )
+    .bind(changeset_id)
+    .bind(branch.branch_id)
+    .bind(branch.head)
+    .bind(merge_parent)
+    .bind(message)
+    .bind(author)
+    .fetch_one(&mut *conn)
+    .await?
+    .get("created_at");
+
+    sqlx::query("UPDATE branches SET head = $1 WHERE id = $2")
+        .bind(changeset_id)
+        .bind(branch.branch_id)
+        .execute(&mut *conn)
+        .await?;
+
+    Ok(OpenChangeset {
+        branch_id: branch.branch_id,
+        dataset_id: branch.dataset_id,
+        changeset_id,
+        created_at,
+    })
+}
+
+pub(crate) async fn apply_operations(
+    conn: &mut PgConnection,
+    changeset: &OpenChangeset,
+    operations: &[DiffOp],
+) -> Result<Vec<ValidationError>, StoreError> {
+    let rules = dataset_write_rules(conn, changeset.dataset_id).await?;
+    let mut violations = Vec::new();
+    for op in operations {
+        let mut version = resolve(conn, changeset, op).await?;
+        if version.operation == VersionOperation::Insert {
+            rules.apply_insert_defaults(&mut version.properties);
+        }
+        violations.extend(rules.check(&version));
+        insert_version(conn, changeset, &version).await?;
+    }
+    Ok(violations)
+}
+
+async fn resolve(
+    conn: &mut PgConnection,
+    changeset: &OpenChangeset,
+    op: &DiffOp,
+) -> Result<ResolvedVersion, StoreError> {
+    match op {
+        DiffOp::Insert {
+            feature_id,
+            geometry_wkb,
+            properties,
+            native,
+            valid_from,
+            valid_to,
+        } => Ok(ResolvedVersion {
+            feature_id: *feature_id,
+            operation: VersionOperation::Insert,
+            geometry_wkb: Some(geometry_wkb.clone()),
+            properties: properties.clone(),
+            native: native.clone(),
+            valid_from: *valid_from,
+            valid_to: *valid_to,
+        }),
+        DiffOp::Update {
+            feature_id,
+            geometry_wkb,
+            properties,
+            native,
+            valid_from,
+            valid_to,
+        } => {
+            // fill omitted fields from this branch's own chain, never other branches
+            let previous = sqlx::query(
+                "WITH RECURSIVE chain AS (
+                    SELECT id, parent_id FROM changesets WHERE id = $2
+                  UNION ALL
+                    SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
+                )
+                SELECT ST_AsBinary(fv.geometry) as geom, fv.properties,
+                       fv.valid_from, fv.valid_to
+                FROM feature_versions fv
+                JOIN chain ch ON fv.changeset_id = ch.id
+                WHERE fv.feature_id = $1 AND fv.operation != 'delete'
+                ORDER BY fv.id DESC LIMIT 1",
+            )
+            .bind(feature_id)
+            .bind(changeset.changeset_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "feature {feature_id} on branch {}",
+                    changeset.branch_id
+                ))
+            })?;
+            let (valid_from, valid_to) = if valid_from.is_none() && valid_to.is_none() {
+                (previous.get("valid_from"), previous.get("valid_to"))
+            } else {
+                (*valid_from, *valid_to)
+            };
+            Ok(ResolvedVersion {
+                feature_id: *feature_id,
+                operation: VersionOperation::Update,
+                geometry_wkb: geometry_wkb.clone().or_else(|| previous.get("geom")),
+                properties: properties
+                    .clone()
+                    .unwrap_or_else(|| previous.get("properties")),
+                // native is not inherited the way the fields above are: an
+                // omitted one means the new version has no original
+                native: native.clone(),
+                valid_from,
+                valid_to,
+            })
+        }
+        DiffOp::Delete { feature_id } => Ok(ResolvedVersion {
+            feature_id: *feature_id,
+            operation: VersionOperation::Delete,
+            geometry_wkb: None,
+            properties: serde_json::json!({}),
+            native: None,
+            // no valid time on a delete: there is no version to be true
+            valid_from: None,
+            valid_to: None,
+        }),
+    }
+}
+
+async fn insert_version(
+    conn: &mut PgConnection,
+    changeset: &OpenChangeset,
+    version: &ResolvedVersion,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, valid_from, valid_to, native_geometry, native_crs_wkt, created_at)
+         VALUES ($1, $2, $3, $4, ST_GeomFromWKB($5, 4326), $6, $7, $8, ST_GeomFromWKB($9, $10), $11, $12)",
+    )
+    .bind(version.feature_id)
+    .bind(changeset.dataset_id)
+    .bind(changeset.changeset_id)
+    .bind(version.operation.as_str())
+    .bind(&version.geometry_wkb)
+    .bind(&version.properties)
+    .bind(version.valid_from)
+    .bind(version.valid_to)
+    .bind(version.native.as_ref().map(|n| n.wkb()))
+    .bind(version.native.as_ref().map(|n| n.srid().unwrap_or(0)))
+    .bind(version.native.as_ref().and_then(|n| n.crs_wkt()))
+    .bind(changeset.created_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+// ─── Loading the rules ──────────────────────────────────────────────
+
+pub(crate) fn stored_value_error(message: String) -> StoreError {
+    StoreError::Db(sqlx::Error::Decode(message.into()))
+}
+
+pub(crate) async fn load_dataset_schema<'c, E>(
+    executor: E,
+    dataset_id: Uuid,
+) -> Result<Option<DatasetSchema>, StoreError>
+where
+    E: sqlx::Executor<'c, Database = Postgres>,
+{
+    let Some(row) =
+        sqlx::query("SELECT fields, geometry_rules FROM dataset_schemas WHERE dataset_id = $1")
+            .bind(dataset_id)
+            .fetch_optional(executor)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let decode = |column: &str, e: serde_json::Error| {
+        stored_value_error(format!("dataset_schemas.{column} of {dataset_id}: {e}"))
+    };
+    Ok(Some(DatasetSchema {
+        dataset_id,
+        fields: serde_json::from_value(row.get("fields")).map_err(|e| decode("fields", e))?,
+        geometry_rules: serde_json::from_value(row.get("geometry_rules"))
+            .map_err(|e| decode("geometry_rules", e))?,
+    }))
+}
+
+pub const DOMAIN_COLUMNS: &str = "id, name, domain_type, field_type, coded_values, range_min, range_max, range_min_date, range_max_date";
+
+pub(crate) fn domain_from_row(row: &PgRow) -> Result<Domain, StoreError> {
+    let id: Uuid = row.get("id");
+    let bad = |what: String| stored_value_error(format!("domain {id}: {what}"));
+    let field_type: DomainFieldType =
+        serde_json::from_value(serde_json::Value::String(row.get("field_type")))
+            .map_err(|e| bad(e.to_string()))?;
+    let domain_type: String = row.get("domain_type");
+    let constraint = match (domain_type.as_str(), field_type) {
+        ("coded_value", _) => {
+            let values: Option<serde_json::Value> = row.get("coded_values");
+            let values: Vec<CodedValue> =
+                serde_json::from_value(values.ok_or_else(|| bad("no coded_values".into()))?)
+                    .map_err(|e| bad(e.to_string()))?;
+            DomainConstraint::Coded(values)
+        }
+        ("range", DomainFieldType::Date) => DomainConstraint::DateRange {
+            min: row
+                .get::<Option<OffsetDateTime>, _>("range_min_date")
+                .ok_or_else(|| bad("no range_min_date".into()))?,
+            max: row
+                .get::<Option<OffsetDateTime>, _>("range_max_date")
+                .ok_or_else(|| bad("no range_max_date".into()))?,
+        },
+        ("range", _) => DomainConstraint::Range {
+            min: row
+                .get::<Option<f64>, _>("range_min")
+                .ok_or_else(|| bad("no range_min".into()))?,
+            max: row
+                .get::<Option<f64>, _>("range_max")
+                .ok_or_else(|| bad("no range_max".into()))?,
+        },
+        (other, _) => return Err(bad(format!("domain_type {other}"))),
+    };
+    Domain::new(id, row.get("name"), field_type, constraint).map_err(bad)
+}
+
+pub(crate) async fn dataset_write_rules(
+    conn: &mut PgConnection,
+    dataset_id: Uuid,
+) -> Result<DatasetWriteRules, StoreError> {
+    let dataset =
+        sqlx::query("SELECT geometry_type, default_subtype_code FROM datasets WHERE id = $1")
+            .bind(dataset_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let schema = load_dataset_schema(&mut *conn, dataset_id).await?;
+    let domains = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {DOMAIN_COLUMNS} FROM domains WHERE dataset_id = $1"
+    )))
+    .bind(dataset_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .iter()
+    .map(domain_from_row)
+    .collect::<Result<Vec<_>, _>>()?;
+    let subtype_rows = sqlx::query(
+        "SELECT subtype_field, code, default_values, domain_assignments
+         FROM subtypes WHERE dataset_id = $1 ORDER BY code",
+    )
+    .bind(dataset_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let subtypes = match subtype_rows.first() {
+        None => None,
+        Some(first) => {
+            let field: String = first.get("subtype_field");
+            let mut subtypes = Vec::new();
+            for row in &subtype_rows {
+                let code: i32 = row.get("code");
+                let bad = |what: String| {
+                    stored_value_error(format!("subtype {code} of {dataset_id}: {what}"))
+                };
+                if row.get::<String, _>("subtype_field") != field {
+                    return Err(bad("a second subtype_field".into()));
+                }
+                let default_values: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_value(row.get("default_values"))
+                        .map_err(|e| bad(e.to_string()))?;
+                let domain_assignments: HashMap<String, Uuid> =
+                    serde_json::from_value(row.get("domain_assignments"))
+                        .map_err(|e| bad(e.to_string()))?;
+                subtypes.push(Subtype {
+                    code,
+                    default_values,
+                    domain_assignments,
+                });
+            }
+            Some(Subtypes {
+                field,
+                default_code: dataset.get("default_subtype_code"),
+                subtypes,
+            })
+        }
+    };
+    Ok(DatasetWriteRules {
+        schema,
+        geometry_type: parse_geometry_type(dataset.get("geometry_type"))?,
+        domains,
+        subtypes,
+    })
+}
+
+// ─── Checking stored features ───────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchViolation {
+    pub branch_id: Uuid,
+    #[serde(flatten)]
+    pub violation: ValidationError,
+}
+
+impl fmt::Display for BranchViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "branch {}: {}", self.branch_id, self.violation)
+    }
+}
+
+pub(crate) async fn check_branch_features(
+    conn: &mut PgConnection,
+    branch_id: Uuid,
+    rules: &DatasetWriteRules,
+) -> Result<Vec<ValidationError>, StoreError> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT f.id, ST_AsBinary(f.geometry) AS geometry, f.properties
+         FROM {} f ORDER BY f.id",
+        branch_features_subquery("$1")
+    )))
+    .bind(branch_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .flat_map(|row| {
+            rules.check(&ResolvedVersion {
+                feature_id: row.get("id"),
+                operation: VersionOperation::Update,
+                geometry_wkb: row.get("geometry"),
+                properties: row.get("properties"),
+                native: None,
+                valid_from: None,
+                valid_to: None,
+            })
+        })
+        .collect())
+}
+
+pub(crate) async fn check_stored_features(
+    conn: &mut PgConnection,
+    dataset_id: Uuid,
+) -> Result<Vec<BranchViolation>, StoreError> {
+    let branch_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM branches WHERE dataset_id = $1 ORDER BY id FOR UPDATE")
+            .bind(dataset_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    let rules = dataset_write_rules(conn, dataset_id).await?;
+    let mut violations = Vec::new();
+    for branch_id in branch_ids {
+        for violation in check_branch_features(conn, branch_id, &rules).await? {
+            violations.push(BranchViolation {
+                branch_id,
+                violation,
+            });
+        }
+    }
+    Ok(violations)
+}
+
+pub(crate) fn stored_features_conflict(violations: &[BranchViolation]) -> StoreError {
+    StoreError::Conflict(violation_lines(violations))
+}
+
+// ─── Check-only route ───────────────────────────────────────────────
+
+impl PgStore {
+    pub async fn create_rule_check(&self, created_by: &str) -> Result<Uuid, StoreError> {
+        sqlx::query("DELETE FROM rule_checks WHERE created_at < now() - interval '1 day'")
+            .execute(&self.pool)
+            .await?;
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO rule_checks (id, created_by) VALUES ($1, $2)")
+            .bind(id)
+            .bind(created_by)
+            .execute(&self.pool)
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn add_rule_check_operations(
+        &self,
+        check_id: Uuid,
+        branch_id: Uuid,
+        operations: &[DiffOp],
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM rule_checks WHERE id = $1 FOR UPDATE")
+            .bind(check_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+        let encoded = operations
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Db(sqlx::Error::Encode(e.into())))?;
+        sqlx::query(
+            "INSERT INTO rule_check_operations (check_id, branch_id, operation)
+             SELECT $1, $2, operation FROM unnest($3::jsonb[]) WITH ORDINALITY AS o(operation, n)
+             ORDER BY n",
+        )
+        .bind(check_id)
+        .bind(branch_id)
+        .bind(&encoded)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_rule_check(&self, check_id: Uuid) -> Result<(), StoreError> {
+        let deleted = sqlx::query("DELETE FROM rule_checks WHERE id = $1")
+            .bind(check_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if deleted == 0 {
+            return Err(StoreError::NotFound(format!("check {check_id}")));
+        }
+        Ok(())
+    }
+
+    pub async fn run_rule_check(&self, check_id: Uuid) -> Result<Vec<BranchViolation>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let created_by: String =
+            sqlx::query_scalar("SELECT created_by FROM rule_checks WHERE id = $1 FOR UPDATE")
+                .bind(check_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+        let rows = sqlx::query(
+            "SELECT branch_id, operation FROM rule_check_operations
+             WHERE check_id = $1 ORDER BY position",
+        )
+        .bind(check_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut edits: Vec<(Uuid, Vec<DiffOp>)> = Vec::new();
+        for row in rows {
+            let branch_id: Uuid = row.get("branch_id");
+            let operation: DiffOp = serde_json::from_value(row.get("operation")).map_err(|e| {
+                stored_value_error(format!("rule_check_operations of {check_id}: {e}"))
+            })?;
+            match edits.iter_mut().find(|(id, _)| *id == branch_id) {
+                Some((_, operations)) => operations.push(operation),
+                None => edits.push((branch_id, vec![operation])),
+            }
+        }
+        let branch_ids: Vec<Uuid> = edits.iter().map(|(id, _)| *id).collect();
+        let locked = sqlx::query(
+            "SELECT b.id, b.head, b.dataset_id, d.external_table IS NOT NULL AS external
+             FROM branches b JOIN datasets d ON d.id = b.dataset_id
+             WHERE b.id = ANY($1) ORDER BY b.id FOR UPDATE OF b",
+        )
+        .bind(&branch_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut violations = Vec::new();
+        for (branch_id, operations) in &edits {
+            let row = locked
+                .iter()
+                .find(|row| row.get::<Uuid, _>("id") == *branch_id)
+                .ok_or_else(|| StoreError::NotFound(format!("branch {branch_id}")))?;
+            if row.get::<bool, _>("external") {
+                return Err(StoreError::Conflict(
+                    crate::postgres::EXTERNAL_READ_ONLY.into(),
+                ));
+            }
+            let changeset = open_changeset(
+                &mut tx,
+                LockedBranch {
+                    branch_id: *branch_id,
+                    dataset_id: row.get("dataset_id"),
+                    head: row.get("head"),
+                },
+                None,
+                "rule check",
+                &created_by,
+                operations,
+            )
+            .await?;
+            for violation in apply_operations(&mut tx, &changeset, operations).await? {
+                violations.push(BranchViolation {
+                    branch_id: *branch_id,
+                    violation,
+                });
+            }
+        }
+        tx.rollback().await?;
+        self.delete_rule_check(check_id).await?;
+        Ok(violations)
+    }
+}

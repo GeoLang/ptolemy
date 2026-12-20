@@ -50,7 +50,9 @@ async fn setup_with_analyze_threshold(rows: usize) -> PgStore {
 
     // Clean slate
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS project_state CASCADE;
+        "DROP TABLE IF EXISTS rule_check_operations CASCADE;
+         DROP TABLE IF EXISTS rule_checks CASCADE;
+         DROP TABLE IF EXISTS project_state CASCADE;
          DROP TABLE IF EXISTS project_invitations CASCADE;
          DROP TABLE IF EXISTS project_members CASCADE;
          DROP TABLE IF EXISTS workspace_members CASCADE;
@@ -2430,6 +2432,66 @@ async fn test_mixed_geometry_dataset_accepts_any_geometry() {
 
     let features = store.list_features_at_head(branch.id).await.unwrap();
     assert_eq!(features.len(), 2);
+}
+
+#[tokio::test]
+async fn test_commit_that_breaks_a_rule_stores_nothing() {
+    let store = setup().await;
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let stored = Uuid::now_v7();
+    let head = commit_one(&store, main.id, insert_named(stored, "stored")).await;
+
+    let (good, line) = (Uuid::now_v7(), Uuid::now_v7());
+    let result = store
+        .commit(
+            main.id,
+            "breaks the point rule",
+            "alice",
+            &[
+                insert_named(good, "good"),
+                DiffOp::Insert {
+                    feature_id: line,
+                    geometry_wkb: linestring_wkb(),
+                    properties: json!({}),
+                    native: None,
+                    valid_from: None,
+                    valid_to: None,
+                },
+                DiffOp::Update {
+                    feature_id: stored,
+                    geometry_wkb: Some(linestring_wkb()),
+                    properties: None,
+                    native: None,
+                    valid_from: None,
+                    valid_to: None,
+                },
+            ],
+            &W,
+        )
+        .await;
+    let violations = match result {
+        Err(StoreError::RuleViolations(violations)) => violations,
+        other => panic!("expected rule violations, got {other:?}"),
+    };
+    let broken: Vec<(Uuid, &str)> = violations
+        .iter()
+        .map(|violation| (violation.feature_id, violation.rule.as_str()))
+        .collect();
+    assert_eq!(
+        broken,
+        vec![(line, "geometry_type"), (stored, "geometry_type")]
+    );
+
+    assert_eq!(store.get_branch(main.id).await.unwrap().head, Some(head));
+    let versions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM feature_versions WHERE feature_id = ANY($1)")
+            .bind(vec![good, line])
+            .fetch_one(store.unguarded_pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, 0);
+    assert_eq!(name_on(&store, main.id, stored).await, json!("stored"));
 }
 
 /// WKB for LINESTRING(0 0, 1 1) (little-endian).

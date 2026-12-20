@@ -12,6 +12,11 @@ use crate::permission::{
 };
 use crate::quota::{UserQuotas, lock_user_quota, quota_refusal};
 use crate::workspace::{effective_project_role_sql, parse_effective_role};
+use crate::write_rules::{
+    DOMAIN_COLUMNS, LockedBranch, OpenChangeset, apply_operations, check_branch_features,
+    check_stored_features, dataset_write_rules, domain_from_row, load_dataset_schema,
+    open_changeset, stored_features_conflict, stored_value_error,
+};
 use ptolemy_core::Feature;
 use ptolemy_core::branch::Branch;
 use ptolemy_core::changeset::Changeset;
@@ -21,7 +26,7 @@ use ptolemy_core::event::{Event, EventType, Webhook};
 use ptolemy_core::external::{ExternalSource, ExternalTable};
 use ptolemy_core::review::{MergeRequest, MergeRequestStatus, ReviewComment};
 use ptolemy_core::schema::{
-    DatasetSchema, FieldDef, GeometryRules, QualityReport, QualityStatistics,
+    DatasetSchema, QualityReport, QualityStatistics, ValidationError, violation_lines,
 };
 use serde::Serialize;
 use sqlx::migrate::Migrate;
@@ -42,6 +47,8 @@ pub enum StoreError {
     AlreadyExists(String),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("{}", violation_lines(.0))]
+    RuleViolations(Vec<ValidationError>),
 }
 
 /// Columns every read query needs from `latest`. Public so a handler that builds
@@ -993,6 +1000,8 @@ impl PgStore {
                  UNION ALL SELECT NULL::uuid, dataset_id FROM attribute_rules WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM trajectories WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM webhooks WHERE id = $1
+                 UNION ALL SELECT o.branch_id, b.dataset_id FROM rule_check_operations o
+                             JOIN branches b ON b.id = o.branch_id WHERE o.check_id = $1
                  UNION ALL SELECT NULL::uuid, unnest(ARRAY[origin_dataset_id, destination_dataset_id])
                              FROM relationship_classes WHERE id = $1
                  UNION ALL SELECT NULL::uuid, unnest(ARRAY[rc.origin_dataset_id, rc.destination_dataset_id])
@@ -1122,41 +1131,6 @@ impl PgStore {
 
     // ─── Changeset / Commit ─────────────────────────────────────────
 
-    /// Create a new changeset and advance the branch head.
-    /// Validate commit operations against the dataset schema (if one exists).
-    /// Returns validation errors. Empty = all valid.
-    pub async fn validate_commit(
-        &self,
-        dataset_id: Uuid,
-        operations: &[DiffOp],
-    ) -> Result<Vec<ptolemy_core::schema::ValidationError>, StoreError> {
-        let schema = self.get_dataset_schema(dataset_id).await?;
-        let Some(schema) = schema else {
-            return Ok(vec![]); // No schema = no validation
-        };
-
-        let mut errors = Vec::new();
-        for op in operations {
-            match op {
-                DiffOp::Insert {
-                    feature_id,
-                    properties,
-                    ..
-                }
-                | DiffOp::Update {
-                    feature_id,
-                    properties: Some(properties),
-                    ..
-                } => {
-                    let errs = schema.validate_properties(*feature_id, properties);
-                    errors.extend(errs);
-                }
-                _ => {}
-            }
-        }
-        Ok(errors)
-    }
-
     pub async fn commit(
         &self,
         branch_id: Uuid,
@@ -1233,159 +1207,28 @@ impl PgStore {
             )));
         }
 
-        // private_datasets_for_ids looks a feature id up across every dataset
-        let claimed_ids: Vec<Uuid> = operations
-            .iter()
-            .filter(|op| !matches!(op, DiffOp::Update { .. }))
-            .map(op_feature_id)
-            .collect();
-        let taken_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT feature_id FROM feature_versions
-             WHERE feature_id = ANY($1) AND dataset_id <> $2
-             LIMIT 1",
+        let changeset = open_changeset(
+            &mut tx,
+            LockedBranch {
+                branch_id,
+                dataset_id,
+                head: parent_id,
+            },
+            merge_parent,
+            message,
+            author,
+            operations,
         )
-        .bind(&claimed_ids)
-        .bind(dataset_id)
-        .fetch_optional(&mut *tx)
         .await?;
-        if let Some(taken_id) = taken_id {
-            return Err(StoreError::Conflict(format!(
-                "feature id {taken_id} is already used in another dataset"
-            )));
+        let violations = apply_operations(&mut tx, &changeset, operations).await?;
+        if !violations.is_empty() {
+            return Err(StoreError::RuleViolations(violations));
         }
-
-        // Create changeset.
-        //
-        // The time comes from the database rather than from this process, and is
-        // read back so the answer says what was stored. An attachment's time comes
-        // from there too, and the ArcGIS facade's change tracking compares the two.
-        //
-        // postgres now() is the time of BEGIN, which can be before the parent was committed
-        let changeset_id = Uuid::now_v7();
-        let now: OffsetDateTime = sqlx::query(
-            "INSERT INTO changesets (id, branch_id, parent_id, merge_parent_id, message, author, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
-             RETURNING created_at",
-        )
-        .bind(changeset_id)
-        .bind(branch_id)
-        .bind(parent_id)
-        .bind(merge_parent)
-        .bind(message)
-        .bind(author)
-        .fetch_one(&mut *tx)
-        .await?
-        .get("created_at");
-
-        // Apply operations as feature_versions
-        for op in operations {
-            match op {
-                DiffOp::Insert {
-                    feature_id,
-                    geometry_wkb,
-                    properties,
-                    native,
-                    valid_from,
-                    valid_to,
-                } => {
-                    sqlx::query(
-                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, valid_from, valid_to, native_geometry, native_crs_wkt, created_at)
-                         VALUES ($1, $2, $3, 'insert', ST_GeomFromWKB($4, 4326), $5, $6, $7, ST_GeomFromWKB($8, $9), $10, $11)",
-                    )
-                    .bind(feature_id)
-                    .bind(dataset_id)
-                    .bind(changeset_id)
-                    .bind(geometry_wkb)
-                    .bind(properties)
-                    .bind(valid_from)
-                    .bind(valid_to)
-                    .bind(native.as_ref().map(|n| n.wkb()))
-                    .bind(native.as_ref().map(|n| n.srid().unwrap_or(0)))
-                    .bind(native.as_ref().and_then(|n| n.crs_wkt()))
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                DiffOp::Update {
-                    feature_id,
-                    geometry_wkb,
-                    properties,
-                    native,
-                    valid_from,
-                    valid_to,
-                } => {
-                    // fill omitted fields from this branch's own chain, never other branches
-                    let previous = sqlx::query(
-                        "WITH RECURSIVE chain AS (
-                            SELECT id, parent_id FROM changesets WHERE id = $2
-                          UNION ALL
-                            SELECT c.id, c.parent_id FROM changesets c JOIN chain ch ON ch.parent_id = c.id
-                        )
-                        SELECT ST_AsBinary(fv.geometry) as geom, fv.properties,
-                               fv.valid_from, fv.valid_to
-                        FROM feature_versions fv
-                        JOIN chain ch ON fv.changeset_id = ch.id
-                        WHERE fv.feature_id = $1 AND fv.operation != 'delete'
-                        ORDER BY fv.id DESC LIMIT 1",
-                    )
-                    .bind(feature_id)
-                    .bind(changeset_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!("feature {feature_id} on branch {branch_id}"))
-                    })?;
-                    let geom = geometry_wkb.clone().unwrap_or_else(|| previous.get("geom"));
-                    let props = properties
-                        .clone()
-                        .unwrap_or_else(|| previous.get("properties"));
-                    let (from, to) = if valid_from.is_none() && valid_to.is_none() {
-                        (previous.get("valid_from"), previous.get("valid_to"))
-                    } else {
-                        (*valid_from, *valid_to)
-                    };
-                    // native is not inherited the way the fields above are: an
-                    // omitted one means the new version has no original
-                    sqlx::query(
-                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, valid_from, valid_to, native_geometry, native_crs_wkt, created_at)
-                         VALUES ($1, $2, $3, 'update', ST_GeomFromWKB($4, 4326), $5, $6, $7, ST_GeomFromWKB($8, $9), $10, $11)",
-                    )
-                    .bind(feature_id)
-                    .bind(dataset_id)
-                    .bind(changeset_id)
-                    .bind(&geom)
-                    .bind(&props)
-                    .bind(from)
-                    .bind(to)
-                    .bind(native.as_ref().map(|n| n.wkb()))
-                    .bind(native.as_ref().map(|n| n.srid().unwrap_or(0)))
-                    .bind(native.as_ref().and_then(|n| n.crs_wkt()))
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                DiffOp::Delete { feature_id } => {
-                    // no valid time on a delete: there is no version to be true
-                    sqlx::query(
-                        "INSERT INTO feature_versions (feature_id, dataset_id, changeset_id, operation, geometry, properties, created_at)
-                         VALUES ($1, $2, $3, 'delete', NULL, '{}', $4)",
-                    )
-                    .bind(feature_id)
-                    .bind(dataset_id)
-                    .bind(changeset_id)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-        }
-
-        // Advance branch head
-        sqlx::query("UPDATE branches SET head = $1 WHERE id = $2")
-            .bind(changeset_id)
-            .bind(branch_id)
-            .execute(&mut *tx)
-            .await?;
+        let OpenChangeset {
+            changeset_id,
+            created_at: now,
+            ..
+        } = changeset;
 
         // `merge_parent` is what tells the two apart: `merge` is the only caller
         // that passes one, and it passes the source head it brought in.
@@ -2538,6 +2381,18 @@ impl PgStore {
         let fields_json = serde_json::to_value(&schema.fields).unwrap();
         let rules_json = serde_json::to_value(&schema.geometry_rules).unwrap();
         let mut tx = self.pool.begin().await?;
+        let domains = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DOMAIN_COLUMNS} FROM domains WHERE dataset_id = $1 FOR SHARE"
+        )))
+        .bind(schema.dataset_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(domain_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+        schema
+            .check_definition(&domains)
+            .map_err(StoreError::Conflict)?;
         sqlx::query(
             "INSERT INTO dataset_schemas (dataset_id, fields, geometry_rules)
              VALUES ($1, $2, $3)
@@ -2548,6 +2403,10 @@ impl PgStore {
         .bind(&rules_json)
         .execute(&mut *tx)
         .await?;
+        let violations = check_stored_features(&mut tx, schema.dataset_id).await?;
+        if !violations.is_empty() {
+            return Err(stored_features_conflict(&violations));
+        }
         // field names only: a subscriber learns the shape changed without the
         // payload carrying the whole schema to an arbitrary url
         let field_names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
@@ -2569,27 +2428,7 @@ impl PgStore {
         &self,
         dataset_id: Uuid,
     ) -> Result<Option<DatasetSchema>, StoreError> {
-        let row = sqlx::query(
-            "SELECT dataset_id, fields, geometry_rules FROM dataset_schemas WHERE dataset_id = $1",
-        )
-        .bind(dataset_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(|r| {
-            let fields: Vec<FieldDef> = serde_json::from_value(r.get("fields")).unwrap_or_default();
-            let geometry_rules: GeometryRules = serde_json::from_value(r.get("geometry_rules"))
-                .unwrap_or(GeometryRules {
-                    allowed_types: vec![],
-                    bounds: None,
-                    max_vertices: None,
-                });
-            DatasetSchema {
-                dataset_id: r.get("dataset_id"),
-                fields,
-                geometry_rules,
-            }
-        }))
+        load_dataset_schema(&self.pool, dataset_id).await
     }
 
     /// Run data quality checks on a branch and return a report.
@@ -2612,6 +2451,15 @@ impl PgStore {
         .fetch_one(self.source_pool(external.as_ref()).await?)
         .await?;
 
+        let errors = if external.is_some() {
+            Vec::new()
+        } else {
+            let mut conn = self.pool.acquire().await?;
+            let dataset_id = self.get_branch(branch_id).await?.dataset_id;
+            let rules = dataset_write_rules(&mut conn, dataset_id).await?;
+            check_branch_features(&mut conn, branch_id, &rules).await?
+        };
+
         let null_geometry_count: i64 = stats_row.get("null_geom");
         let invalid_geometry_count: i64 = stats_row.get("invalid_geom");
         let valid_features = total - null_geometry_count - invalid_geometry_count;
@@ -2620,7 +2468,7 @@ impl PgStore {
             branch_id,
             total_features: total,
             valid_features,
-            errors: vec![],
+            errors,
             statistics: QualityStatistics {
                 null_geometry_count,
                 invalid_geometry_count,
@@ -2638,7 +2486,16 @@ impl PgStore {
         writer: &Writer,
     ) -> Result<Option<(Changeset, usize)>, StoreError> {
         self.ensure_branch_versioned(branch_id).await?;
-        let head = self.get_branch(branch_id).await?.head;
+        let branch = self.get_branch(branch_id).await?;
+        let head = branch.head;
+        let geometry_type = self.get_dataset(branch.dataset_id).await?.geometry_type;
+        // ST_MakeValid can turn a polygon into a GeometryCollection, which fails the geometry type check
+        let collection_type = match geometry_type {
+            GeometryType::Point | GeometryType::MultiPoint => Some(1),
+            GeometryType::LineString | GeometryType::MultiLineString => Some(2),
+            GeometryType::Polygon | GeometryType::MultiPolygon => Some(3),
+            GeometryType::GeometryCollection | GeometryType::Geometry => None,
+        };
         // Find features with invalid geometries
         let rows = sqlx::query(
             "WITH RECURSIVE chain AS (
@@ -2655,13 +2512,17 @@ impl PgStore {
                 JOIN chain ch ON fv.changeset_id = ch.id
                 ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
             )
-            SELECT feature_id, ST_AsBinary(ST_MakeValid(geometry)) as fixed_geom, properties
+            SELECT feature_id,
+                   ST_AsBinary(CASE WHEN $2::int IS NULL THEN ST_MakeValid(geometry)
+                                    ELSE ST_CollectionExtract(ST_MakeValid(geometry), $2) END) AS fixed_geom,
+                   properties
             FROM latest
             WHERE operation != 'delete'
               AND geometry IS NOT NULL
               AND NOT ST_IsValid(geometry)",
         )
         .bind(branch_id)
+        .bind(collection_type)
         .fetch_all(&self.pool)
         .await?;
 
@@ -3873,7 +3734,7 @@ fn denied_dataset(dataset_id: Uuid) -> StoreError {
     ))
 }
 
-fn op_feature_id(op: &DiffOp) -> Uuid {
+pub(crate) fn op_feature_id(op: &DiffOp) -> Uuid {
     match op {
         DiffOp::Insert { feature_id, .. }
         | DiffOp::Update { feature_id, .. }
@@ -4140,7 +4001,7 @@ fn dataset_from_row(row: sqlx::postgres::PgRow) -> Result<Dataset, StoreError> {
         id: row.get("id"),
         name: row.get("name"),
         srid: row.get("srid"),
-        geometry_type: parse_geometry_type(row.get::<String, _>("geometry_type")),
+        geometry_type: parse_geometry_type(row.get::<String, _>("geometry_type"))?,
         created_at: row.get("created_at"),
         created_by: row.get("created_by"),
         // the column has a CHECK constraint, so an unknown value cannot be stored
@@ -4149,18 +4010,8 @@ fn dataset_from_row(row: sqlx::postgres::PgRow) -> Result<Dataset, StoreError> {
     })
 }
 
-fn parse_geometry_type(s: String) -> GeometryType {
-    match s.as_str() {
-        "point" => GeometryType::Point,
-        "linestring" => GeometryType::LineString,
-        "polygon" => GeometryType::Polygon,
-        "multipoint" => GeometryType::MultiPoint,
-        "multilinestring" => GeometryType::MultiLineString,
-        "multipolygon" => GeometryType::MultiPolygon,
-        "geometrycollection" => GeometryType::GeometryCollection,
-        "geometry" => GeometryType::Geometry,
-        _ => GeometryType::Point,
-    }
+pub(crate) fn parse_geometry_type(s: String) -> Result<GeometryType, StoreError> {
+    GeometryType::parse(&s).map_err(stored_value_error)
 }
 
 fn parse_mr_status(s: String) -> MergeRequestStatus {

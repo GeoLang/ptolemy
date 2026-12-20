@@ -629,6 +629,9 @@ impl IntoResponse for QgisError {
             QgisError::Store(ptolemy_storage::StoreError::NotFound(m)) => {
                 (StatusCode::NOT_FOUND, m)
             }
+            QgisError::Store(e @ ptolemy_storage::StoreError::RuleViolations(_)) => {
+                crate::errors::store_error_status(&e)
+            }
             // database errors are logged, never echoed: they can carry
             // connection details and schema internals
             QgisError::Store(ptolemy_storage::StoreError::Db(e)) => {

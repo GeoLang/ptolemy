@@ -66,8 +66,8 @@ goes through these steps:
 1. Resolve. An update's omitted geometry, properties and valid times come
    from the branch chain, as the `previous` query in `commit_onto` fetches
    them now. The result is a `ResolvedVersion`, the row
-   about to be written, with the parent version beside it for updates and
-   deletes.
+   about to be written. Stage 3 adds the parent version beside it for
+   updates and deletes, for `$originalFeature`.
 2. Apply the default subtype and its default values, on insert only
    (stage 1).
 3. Run calculation rules (stage 3).
@@ -123,8 +123,8 @@ branches, in one transaction that always rolls back, and answers every
 violation. One check can span many request bodies, each inside axum's 2 MB
 default, since one dataset's features can exceed one body.
 
-- `POST /api/v1/checks` with `{"skip_calculation_rules": bool}` creates a
-  check and answers its id.
+- `POST /api/v1/checks` creates a check and answers its id. Stage 3 adds
+  `{"skip_calculation_rules": bool}`.
 - `POST /api/v1/checks/{id}/edits` with `{"branch_id": .., "operations":
   [..]}` appends operations, in the `DiffOpRequest` shape the branch commit
   takes. It can be called any number of times, for any branches.
@@ -156,7 +156,6 @@ rules over the source data before anything is written.
 CREATE TABLE rule_checks (
     id UUID PRIMARY KEY,
     created_by TEXT NOT NULL,
-    skip_calculation_rules BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE rule_check_operations (
@@ -179,8 +178,7 @@ CREATE TABLE rule_check_topology_rules (
 
 `POST /api/v1/checks` deletes checks created more than a day before. Each
 route needs `ptolemy:write` and a write grant on every branch it names, since
-the run locks those branches. `skip_calculation_rules` is accepted under the
-same scope as on a commit, see stage 3.
+the run locks those branches.
 
 The route is built in stage 1 with the stage 1 checks. Each later stage adds
 its checks to `apply_operations`, and the route runs them with no change of
@@ -235,8 +233,9 @@ dependency on `ptolemy-core`. It runs `validate_properties` unchanged, then:
 | `geometrycollection` | GeometryCollection |
 | `geometry` | any |
 
-WKB is read into `geo_types` with `geozero`, as
-`crates/ptolemy-core/src/geoconvert.rs` reads it.
+WKB and EWKB are read by a `geozero` processor, `wkb_shape` in
+`crates/ptolemy-core/src/geoconvert.rs`, which returns the geometry type, the
+vertex count and the bounding box.
 
 Default subtype: `datasets.default_subtype_code` names the subtype an insert
 gets when it leaves `subtype_field` out or sets it to null, as ArcGIS gives a
@@ -318,23 +317,23 @@ edit, which must fix it.
 
 ### Parts
 
-- [ ] `ResolvedVersion`, `apply_operations` and the reordered
+- [x] `ResolvedVersion`, `apply_operations` and the reordered
       `commit_onto`.
-- [ ] `DatasetWriteRules`, its load and `check`.
-- [ ] `StoreError::RuleViolations` and its answer in every error type.
-- [ ] `validate_commit` and its two calls deleted.
-- [ ] `FieldDef.domain`, `FieldType::Date` and `FieldBound`.
-- [ ] `datasets.default_subtype_code`, `is_default` on `create_subtype`, and
+- [x] `DatasetWriteRules`, its load and `check`.
+- [x] `StoreError::RuleViolations` and its answer in every error type.
+- [x] `validate_commit` and its two calls deleted.
+- [x] `FieldDef.domain`, `FieldType::Date` and `FieldBound`.
+- [x] `datasets.default_subtype_code`, `is_default` on `create_subtype`, and
       the default subtype on insert.
-- [ ] Refusals in `create_domain`, `delete_domain`, `create_subtype`,
+- [x] Refusals in `create_domain`, `delete_domain`, `create_subtype`,
       `delete_subtype` and `set_dataset_schema`.
-- [ ] `check_stored_features`, called by `set_dataset_schema` and
+- [x] `check_stored_features`, called by `set_dataset_schema` and
       `create_subtype`.
-- [ ] `repair_geometries` keeps the dataset's geometry family.
-- [ ] `quality_report` errors.
-- [ ] The check-only routes but `/topology-rules`, and migration 044.
-- [ ] Migration 043.
-- [ ] `docs/reference.md`: "Dataset schema", the check-only route, and the
+- [x] `repair_geometries` keeps the dataset's geometry family.
+- [x] `quality_report` errors.
+- [x] The check-only routes but `/topology-rules`, and migration 044.
+- [x] Migration 043.
+- [x] `docs/reference.md`: "Dataset schema", the check-only route, and the
       "Domains, subtypes, attribute rules" and "Geometry type constraints"
       rows of "Not built".
 
@@ -896,7 +895,8 @@ as under "Rule creation over stored features".
 - [ ] Constraint rules in `check_stored_features`.
 - [ ] `skip_calculation_rules` on commits and checks, and the
       `ptolemy:arcgis-delta` scope.
-- [ ] Rule route changes and migration 046.
+- [ ] Rule route changes and migration 046, which also adds
+      `rule_checks.skip_calculation_rules BOOLEAN NOT NULL DEFAULT FALSE`.
 - [ ] `docs/reference.md`: attribute rules, the subset and its left-out
       names, and the new scope under "Tool tokens and API keys".
 

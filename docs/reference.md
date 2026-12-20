@@ -247,6 +247,7 @@ curl -X POST http://localhost:3000/api/v1/datasets \
   -d '{
     "name": "parcels",
     "created_by": "you",
+    "geometry_type": "polygon",
     "external_table": "public.parcels",
     "external_id_column": "gid",
     "external_geometry_column": "geom"
@@ -441,10 +442,58 @@ cannot be attached. `project_id` is on every dataset read and ignored on create.
 ## Dataset schema
 
 `PUT /api/v1/datasets/{id}/schema` sets typed fields with `required`,
-`allowed_values`, `min` and `max`. `POST /api/v1/branches/{id}/commit` and
-ArcGIS `applyEdits` refuse properties that break it. Batch commit, imports, sync
-push and the QGIS writes do not check it, and `geometry_rules` are stored and
-never checked.
+`allowed_values`, `min`, `max` and `domain`, the name of a domain of the same
+dataset. A `date` field holds RFC 3339 text, and its `min` and `max` are RFC 3339
+too. `geometry_rules` takes `allowed_types` (WKB type names), `bounds` in
+EPSG:4326 and `max_vertices`.
+
+Every write checks each inserted or updated feature against the schema, the
+dataset's `geometry_type`, its domains and its subtypes: branch commit, batch
+commit, merge, conflict resolution, GeoJSON and CSV import, sync push, the QGIS
+writes, ArcGIS `applyEdits`, repair, incidents and the CLI. An update is checked
+with its omitted geometry and properties filled from the branch. One broken rule
+refuses the whole write with 422, one line per violation:
+`feature <uuid>: <rule>: <message>`. ArcGIS answers it as Esri error code 400.
+
+Creating a dataset needs a `geometry_type` from the table below, in lowercase.
+A missing one answers 422 and an unknown one answers 400.
+
+| `geometry_type` | Accepted geometries |
+|---|---|
+| `point` | Point |
+| `multipoint` | MultiPoint |
+| `linestring`, `multilinestring` | LineString, MultiLineString |
+| `polygon`, `multipolygon` | Polygon, MultiPolygon |
+| `geometrycollection` | GeometryCollection |
+| `geometry` | any |
+
+A domain is `coded_value` (`coded_values` as `[{"code", "name"}]`) or `range`
+(`range_min` and `range_max`, or `range_min_date` and `range_max_date` for a
+`date` domain). Integer and float codes compare as numbers. A field's domain is
+its subtype's `domain_assignments` entry when there is one, else its own
+`domain`. Null passes every domain.
+
+Subtypes of one dataset all read one `subtype_field`, and its value must be one
+of their codes. The first subtype must set `is_default`. An insert that leaves
+the subtype field out gets the default subtype, and every key of the subtype's
+`default_values` the insert does not have. Updates get no defaults.
+
+Setting a schema or creating a subtype checks the live features of every branch
+first, and answers 409 listing `branch <uuid>: feature <uuid>: ...` for each one
+that breaks it. Deleting a domain a field or subtype uses, or the default subtype
+while others exist, answers 409. Schemas and subtypes stored before migration 043
+were never checked: `GET /api/v1/branches/{id}/quality` lists the features that
+break the rules, and each must be fixed in its next edit.
+
+The check routes run edits through every check without writing anything. `POST
+/api/v1/checks` answers an id. `POST /api/v1/checks/{id}/edits` with
+`{"branch_id", "operations"}`, in the branch commit's operation shape, appends
+edits and can be called any number of times for any branches. `POST
+/api/v1/checks/{id}/run` locks every named branch, applies the edits in the
+order they arrived, answers `{"violations": [{"branch_id", "feature_id",
+"field", "rule", "message"}]}`, rolls back and deletes the check. Edits to one
+branch are visible to the checks of later branches. Checks older than a day are
+deleted when the next one is created.
 
 ## Audit log
 
@@ -528,7 +577,8 @@ take `orderByFields` over their own columns, and carry an object id only when
 ### Edits and attachments
 
 `applyEdits` makes the batch one commit on `main`, and any failure refuses all
-of it. Only a layer with a real integer `objectid` field takes edits.
+of it. Only a layer with a real integer `objectid` field takes edits. A `date`
+field is `esriFieldTypeDate`, read and written as epoch milliseconds.
 
 Attachments: per-feature list and download, `queryAttachments`, and multipart
 `addAttachment`, `updateAttachment` and `deleteAttachments` up to 32 MiB, the
@@ -622,7 +672,7 @@ are outside this codebase.
 | GET DELETE | `/api/v1/projects/{project_id}/attachments/{id}` | Download or delete one project attachment |
 | POST | `/api/v1/invitations/accept` | Accept an invitation as the authenticated caller |
 | GET | `/api/v1/datasets` | List datasets |
-| POST | `/api/v1/datasets` | Create dataset |
+| POST | `/api/v1/datasets` | Create dataset, `geometry_type` is required |
 | GET | `/api/v1/datasets/{id}` | Get dataset |
 | PATCH | `/api/v1/datasets/{id}` | Set dataset visibility (dataset admin) |
 | GET | `/api/v1/datasets/{id}/branches` | List branches |
@@ -638,8 +688,12 @@ are outside this codebase.
 | GET | `/api/v1/branches/{id}/features/count` | Feature count |
 | GET | `/api/v1/branches/{id}/features/at?at=` | Features as of an RFC 3339 instant |
 | GET | `/api/v1/branches/{id}/tiles/{z}/{x}/{y}` | MVT vector tiles |
-| POST | `/api/v1/branches/{id}/commit` | Commit changes, checked against the dataset schema |
-| POST | `/api/v1/branches/{id}/batch` | Batch commit, not checked against the schema |
+| POST | `/api/v1/branches/{id}/commit` | Commit changes, checked against the dataset's rules |
+| POST | `/api/v1/branches/{id}/batch` | Batch commit, checked the same way |
+| POST | `/api/v1/checks` | Create a check of edits that is never written |
+| POST | `/api/v1/checks/{id}/edits` | Append edits for one branch to a check |
+| POST | `/api/v1/checks/{id}/run` | Run a check, answer every violation, delete it |
+| DELETE | `/api/v1/checks/{id}` | Delete a check that was not run |
 | POST | `/api/v1/branches/{target}/merge/{source}` | Merge branches |
 | GET | `/api/v1/diff/{from}/{to}` | Diff changesets |
 | GET | `/api/v1/sync/pull` | Pull branch snapshot (full or incremental) |
@@ -662,8 +716,8 @@ are outside this codebase.
 | GET | `/conflicts` | Conflict resolution UI. Sends the token pasted into its header field |
 | GET | `/api/v1/datasets/{id}/schema` | Get dataset schema |
 | PUT | `/api/v1/datasets/{id}/schema` | Set dataset schema |
-| GET | `/api/v1/branches/{id}/quality` | Data quality report. The error and null-field lists are always empty |
-| POST | `/api/v1/branches/{id}/repair` | Repair invalid geometries with `ST_MakeValid`, as one commit |
+| GET | `/api/v1/branches/{id}/quality` | Data quality report. `errors` lists the live features that break the dataset's rules. The null-field list is always empty |
+| POST | `/api/v1/branches/{id}/repair` | Repair invalid geometries with `ST_MakeValid`, keeping the dataset's geometry family, as one commit |
 | GET | `/api/v1/datasets/{id}/webhooks` | List webhook subscriptions (admin) |
 | POST | `/api/v1/datasets/{id}/webhooks` | Subscribe, `url` must be http or https on a public host (admin) |
 | DELETE | `/api/v1/webhooks/{id}` | Delete subscription (admin) |
@@ -745,11 +799,11 @@ are outside this codebase.
 | GET | `/api/v1/rasters/{id}/stats` | Band statistics |
 | **Domains & Rules** | | |
 | GET | `/api/v1/datasets/{id}/domains` | List domains |
-| POST | `/api/v1/datasets/{id}/domains` | Create domain (coded value / range) |
+| POST | `/api/v1/datasets/{id}/domains` | Create domain (coded value, numeric range or date range) |
 | GET | `/api/v1/domains/{id}` | Get domain |
 | DELETE | `/api/v1/domains/{id}` | Delete domain |
 | GET | `/api/v1/datasets/{id}/subtypes` | List subtypes |
-| POST | `/api/v1/datasets/{id}/subtypes` | Create subtype |
+| POST | `/api/v1/datasets/{id}/subtypes` | Create subtype, `is_default` makes it the dataset's default |
 | GET | `/api/v1/subtypes/{id}` | Get subtype |
 | DELETE | `/api/v1/subtypes/{id}` | Delete subtype |
 | GET | `/api/v1/datasets/{id}/attribute-rules` | List attribute rules |
@@ -943,8 +997,7 @@ and MobilityDB routes.
 | Rate limiting | None. Put a proxy in front |
 | Feature locking | None. Use branches and the merge conflict flow |
 | Topology rule engine | None. PostGIS Topology under `/api/v1/topologies` is a separate subsystem |
-| Domains, subtypes, attribute rules | Stored and served, enforced nowhere. There is no expression engine |
-| Geometry type constraints | Stored and never checked |
+| Attribute rules | Stored and served, enforced nowhere. There is no expression engine |
 | Multi-tenancy | None. One instance is one tenant |
 | Parcel split and merge | `POST /api/v1/parcels/split` and `/parcels/merge` answer the input geometry as hex WKB and a message telling the caller to do it elsewhere. The geoprocessing `split` and `merge` routes do compute a geometry |
 | Pluggable storage backends | `DataStore` in `ptolemy-core` is implemented by `ptolemy-geopackage`, `ptolemy-mongodb` and `ptolemy-elasticsearch`, and no binary uses any of them. The server and CLI use `PgStore`, which does not implement it |

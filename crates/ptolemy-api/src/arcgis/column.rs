@@ -233,7 +233,9 @@ impl Read {
         match kind {
             Kind::Oid => Read::Int8,
             Kind::Integer | Kind::Double => Read::Float8,
-            Kind::GlobalId | Kind::Text | Kind::BooleanText | Kind::JsonText => Read::Text,
+            Kind::GlobalId | Kind::Text | Kind::BooleanText | Kind::JsonText | Kind::Date => {
+                Read::Text
+            }
         }
     }
 }

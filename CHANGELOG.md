@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-20: **every write is checked against the dataset's rules**. Branch
+  commit, batch commit, merge, conflict resolution, imports, sync push, the QGIS
+  writes, ArcGIS `applyEdits`, repair, incidents and the CLI check the schema,
+  `geometry_rules`, the dataset's `geometry_type`, coded-value and range domains,
+  and subtypes. One broken rule refuses the whole write with 422. Domains take a
+  `date` range, fields take a `date` type, and a dataset's default subtype fills
+  in an insert that leaves the subtype out. Setting a schema or creating a
+  subtype that stored features break answers 409. `/api/v1/checks` runs edits
+  through every check without writing them. The quality report lists features
+  that break the rules. Migration 043 refuses to run over domains and subtypes
+  that break the new constraints, and names the dataset.
+
+### Changed
+
+- 2026-12-20: **creating a dataset needs a `geometry_type`**. A missing one
+  answers 422 and an unknown one answers 400, where both used to make a `point`
+  dataset. The CLI's `dataset create --geometry-type` is required too. Datasets
+  that were created as `point` and hold other geometries refuse edits with 422.
+
 ### Removed
 
 - 2026-12-17: **routes that did nothing**. The replication feed was always empty.
