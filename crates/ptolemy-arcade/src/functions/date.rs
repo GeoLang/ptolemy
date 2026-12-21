@@ -9,8 +9,21 @@ use super::{Context, Outcome, takes};
 use crate::ArcadeError;
 use crate::value::Value;
 
+fn within_supported_years(value: Value) -> Result<Value, ArcadeError> {
+    let year = match &value {
+        Value::Date(date) => date.year(),
+        Value::DateOnly(date) => date.year(),
+        _ => return Ok(value),
+    };
+    // bson turns on the time crate's large-dates feature, which accepts years past 9999
+    if year.abs() > 9999 {
+        return Err(out_of_range());
+    }
+    Ok(value)
+}
+
 pub fn call(name: &str, arguments: &[Value], context: &Context) -> Outcome {
-    Some(match name {
+    let result = match name {
         "date" => construct_date(arguments, context),
         "dateadd" => date_add(arguments),
         "datediff" => date_diff(arguments),
@@ -48,7 +61,8 @@ pub fn call(name: &str, arguments: &[Value], context: &Context) -> Outcome {
             i32::from(time.millisecond())
         }),
         _ => return None,
-    })
+    };
+    Some(result.and_then(within_supported_years))
 }
 
 fn out_of_range() -> ArcadeError {
