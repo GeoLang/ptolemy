@@ -112,7 +112,7 @@ pub enum Variable {
 /// A parsed clause: a tree over resolved columns and Rust values.
 ///
 /// `BETWEEN`, `NOT IN`, `NOT LIKE` and `IS NOT NULL` are not here. Each is
-/// exactly what SQL defines it as, so [`Parser::condition`] builds that instead
+/// exactly what SQL defines it as, so `Parser::condition` builds that instead
 /// and there is one less shape to render: `a BETWEEN x AND y` is
 /// `a >= x AND a <= y`, and the three negated forms are `NOT` over the plain
 /// one, three-valued logic included.
@@ -126,7 +126,7 @@ pub enum Predicate {
     Or(Vec<Predicate>),
     Compare {
         column: Cell,
-        /// One of the six SQL spellings, from [`Parser`] and never from a
+        /// One of the six SQL spellings, from `Parser` and never from a
         /// client's text.
         op: &'static str,
         value: Value,
