@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::attribute_rules::{
-    CalculationRules, ParentVersion, load_attribute_rules, native_from_columns,
+    CalculationRules, ParentVersion, RuleRun, load_attribute_rules, native_from_columns,
 };
 use crate::postgres::{
     PgStore, StoreError, branch_features_subquery, op_feature_id, parse_geometry_type,
@@ -106,12 +106,19 @@ pub(crate) async fn open_changeset(
 
 pub(crate) async fn apply_operations(
     conn: &mut PgConnection,
+    store: &PgStore,
     changeset: &OpenChangeset,
     operations: &[DiffOp],
     calculation_rules: CalculationRules,
 ) -> Result<Vec<ValidationError>, StoreError> {
     let rules = dataset_write_rules(conn, changeset.dataset_id).await?;
     let attribute_rules = load_attribute_rules(conn, changeset.dataset_id, &rules).await?;
+    let run = RuleRun {
+        store,
+        branch_id: changeset.branch_id,
+        now: changeset.created_at,
+        hidden_feature: None,
+    };
     let mut violations = Vec::new();
     let mut touched = Touched {
         ids: Vec::new(),
@@ -137,13 +144,7 @@ pub(crate) async fn apply_operations(
             };
             violations.extend(
                 attribute_rules
-                    .calculate(
-                        conn,
-                        changeset.created_at,
-                        &mut version,
-                        parent.as_ref(),
-                        sent_properties,
-                    )
+                    .calculate(conn, &run, &mut version, parent.as_ref(), sent_properties)
                     .await?,
             );
         }
@@ -151,7 +152,7 @@ pub(crate) async fn apply_operations(
         if !attribute_rules.is_empty() {
             violations.extend(
                 attribute_rules
-                    .constrain(conn, changeset.created_at, &version, parent.as_ref())
+                    .constrain(conn, &run, &version, parent.as_ref())
                     .await?,
             );
         }
@@ -677,7 +678,7 @@ impl PgStore {
             )
             .await?;
             for violation in
-                apply_operations(&mut tx, &changeset, operations, calculation_rules).await?
+                apply_operations(&mut tx, self, &changeset, operations, calculation_rules).await?
             {
                 violations.push(BranchViolation {
                     branch_id: *branch_id,

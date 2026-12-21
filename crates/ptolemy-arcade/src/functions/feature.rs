@@ -20,11 +20,7 @@ pub fn call(name: &str, arguments: &[Value], context: &Context) -> Outcome {
         },
         "feature" => construct(arguments),
         "domain" => match arguments {
-            [Value::Feature(feature), Value::Text(field)] => field_domain(feature, field, None)
-                .map(|domain| match domain {
-                    Some(domain) => domain_dictionary(domain),
-                    None => Value::Null,
-                }),
+            [Value::Feature(feature), Value::Text(field)] => domain(feature, field, None),
             _ => return wrong_arguments("Domain", "a Feature and a field name"),
         },
         "domainname" => domain_name(arguments),
@@ -126,6 +122,17 @@ fn field_domain<'a>(
         .field(field_name)
         .and_then(|field| field.domain.as_deref());
     Ok(named.and_then(|name| class.domains.iter().find(|domain| domain.name == name)))
+}
+
+pub(super) fn domain(
+    feature: &Feature,
+    field: &str,
+    subtype: Option<&Value>,
+) -> Result<Value, ArcadeError> {
+    Ok(match field_domain(feature, field, subtype)? {
+        Some(domain) => domain_dictionary(domain),
+        None => Value::Null,
+    })
 }
 
 fn esri_domain_type(field_type: DomainFieldType) -> &'static str {

@@ -141,6 +141,8 @@ struct CreateDatasetRequest {
     native_srid: Option<i32>,
     #[serde(default)]
     native_crs_wkt: Option<String>,
+    #[serde(default)]
+    source_catalog_id: Option<Uuid>,
 }
 
 impl CreateDatasetRequest {
@@ -200,6 +202,7 @@ async fn create_dataset(
         project_id: None,
         native_srid: req.native_srid,
         native_crs_wkt: req.native_crs_wkt,
+        source_catalog_id: req.source_catalog_id,
     };
     // with auth on the creator gets an admin permission row, which also flips
     // the dataset to enforced: from here on only granted users may write to it

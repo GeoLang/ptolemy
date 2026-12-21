@@ -30,6 +30,7 @@ pub struct Geometry {
 
 #[derive(Debug, Clone)]
 pub struct FeatureClass {
+    pub dataset_id: Uuid,
     pub fields: Vec<FieldDef>,
     pub domains: Vec<Domain>,
     pub subtypes: Option<Subtypes>,
@@ -43,6 +44,61 @@ pub struct Feature {
     pub attributes: Vec<(String, Value)>,
     pub geometry: Option<Geometry>,
     pub class: Option<Arc<FeatureClass>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeatureSetSource {
+    pub class: Arc<FeatureClass>,
+    pub branch_id: Uuid,
+    // a stored feature checked as an insert, which an insert does not see yet
+    pub hidden_feature: Option<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub enum WhereTerm {
+    Sql {
+        clause: String,
+        variables: Vec<(String, Value)>,
+    },
+    Equals {
+        field: String,
+        value: Value,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpatialRelation {
+    Intersects,
+    Contains,
+    Within,
+    Touches,
+    Crosses,
+    Overlaps,
+    EnvelopeIntersects,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpatialFilter {
+    pub relation: SpatialRelation,
+    pub geometry: Arc<Geometry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeatureSetQuery {
+    pub source: Arc<FeatureSetSource>,
+    pub filters: Vec<WhereTerm>,
+    pub spatial_filters: Vec<SpatialFilter>,
+    pub order: Option<String>,
+    pub limit: Option<u64>,
+    // None reads every field
+    pub fields: Option<Vec<String>>,
+    pub include_geometry: bool,
+}
+
+#[derive(Debug)]
+pub enum FeatureSet {
+    Query(FeatureSetQuery),
+    DistinctRows(Vec<Arc<Feature>>),
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +122,8 @@ pub enum Value {
     Dictionary(DictionaryRef),
     Feature(Arc<Feature>),
     Geometry(Arc<Geometry>),
+    FeatureSet(Arc<FeatureSet>),
+    Datastore,
     Function(Arc<FunctionDeclaration>),
     Builtin(String),
 }
@@ -166,6 +224,8 @@ impl Value {
             Value::Dictionary(_) => "Dictionary",
             Value::Feature(_) => "Feature",
             Value::Geometry(geometry) => geometry_type_name(geometry),
+            Value::FeatureSet(_) => "FeatureSet",
+            Value::Datastore => "FeatureSetCollection",
             Value::Function(_) | Value::Builtin(_) => "Function",
         }
     }
@@ -236,7 +296,12 @@ fn json_at(value: &Value, depth: usize) -> Result<Json, ArcadeError> {
                         .collect::<Result<_, ArcadeError>>()?,
                 )
             }
-            Value::Feature(_) | Value::Geometry(_) | Value::Function(_) | Value::Builtin(_) => {
+            Value::Feature(_)
+            | Value::Geometry(_)
+            | Value::FeatureSet(_)
+            | Value::Datastore
+            | Value::Function(_)
+            | Value::Builtin(_) => {
                 return Err(ArcadeError::new(format!(
                     "a {} cannot be stored in a field",
                     value.type_name()
@@ -332,6 +397,12 @@ fn text_at(value: &Value, depth: usize) -> Result<String, ArcadeError> {
         }
         Value::Function(declaration) => format!("function {}", declaration.name.written),
         Value::Builtin(name) => format!("function {name}"),
+        Value::FeatureSet(_) | Value::Datastore => {
+            return Err(ArcadeError::new(format!(
+                "a {} has no text",
+                value.type_name()
+            )));
+        }
     })
 }
 
@@ -433,6 +504,8 @@ pub fn strictly_equal(a: &Value, b: &Value) -> bool {
         (Value::Dictionary(x), Value::Dictionary(y)) => Arc::ptr_eq(x, y),
         (Value::Feature(x), Value::Feature(y)) => Arc::ptr_eq(x, y),
         (Value::Geometry(x), Value::Geometry(y)) => Arc::ptr_eq(x, y),
+        (Value::FeatureSet(x), Value::FeatureSet(y)) => Arc::ptr_eq(x, y),
+        (Value::Datastore, Value::Datastore) => true,
         (Value::Function(x), Value::Function(y)) => Arc::ptr_eq(x, y),
         (Value::Builtin(x), Value::Builtin(y)) => x.eq_ignore_ascii_case(y),
         _ => false,

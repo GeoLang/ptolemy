@@ -18,8 +18,8 @@
 //! Without that, two pages of the same query could show the same row twice and
 //! miss another.
 
-use super::column::Column;
-use super::{Bind, Layer, shown};
+use super::where_clause::Columns;
+use super::{Bind, shown};
 
 /// The most sort terms one request may name. A client orders by one or two
 /// fields; this is only here so a list cannot be a way to make the server build
@@ -29,9 +29,9 @@ const MAX_TERMS: usize = 32;
 /// One `field [ASC|DESC]`, as written. The field is still the client's text here:
 /// what it may name depends on which kind of query it orders, so resolving it is
 /// the renderer's job.
-pub(super) struct Term {
-    pub(super) field: String,
-    pub(super) descending: bool,
+pub struct Term {
+    pub field: String,
+    pub descending: bool,
 }
 
 impl Term {
@@ -45,7 +45,7 @@ impl Term {
 /// The terms `orderByFields` names, or a refusal naming what could not be read.
 /// An empty list is no ordering rather than an error: `orderByFields=` is what a
 /// client sends when it has nothing to sort by.
-pub(super) fn parse(raw: &str) -> Result<Vec<Term>, String> {
+pub fn parse(raw: &str) -> Result<Vec<Term>, String> {
     let mut terms = Vec::new();
     for piece in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if terms.len() == MAX_TERMS {
@@ -79,30 +79,29 @@ pub(super) fn parse(raw: &str) -> Result<Vec<Term>, String> {
     Ok(terms)
 }
 
-/// The `ORDER BY` body for a query that answers rows of the layer, over the
-/// layer's own fields and with the paging tiebreaker last.
+/// The `ORDER BY` body for a query that answers rows, over `columns` and with
+/// `tiebreak` last.
 ///
 /// Nulls sort last in both directions rather than taking PostgreSQL's default,
 /// which flips with the direction: a client that pages a partly-empty field
 /// should not find the empty rows at one end of one page and the other end of the
 /// next.
-pub(super) fn rows_sql(
+pub fn rows_sql(
     terms: &[Term],
-    layer: &Layer,
+    columns: &dyn Columns,
+    tiebreak: &str,
     next: &mut i32,
     binds: &mut Vec<Bind>,
 ) -> Result<String, String> {
     let mut parts = Vec::new();
     for term in terms {
-        let field = layer
-            .field(&term.field)
-            .ok_or_else(|| format!("the layer has no field '{}'", shown(&term.field)))?;
-        let held = Column::of(field).natural(next, binds);
+        let cell = columns
+            .cell(&term.field)
+            .ok_or_else(|| columns.missing(&term.field))?;
+        let held = cell.natural(next, binds);
         parts.push(format!("{held}{} NULLS LAST", term.direction()));
     }
-    // the object id is the order paging runs in, and the feature id settles the
-    // rows that have no object id to be ordered by
-    parts.push("oid NULLS LAST, id".to_string());
+    parts.push(tiebreak.to_string());
     Ok(parts.join(", "))
 }
 
@@ -115,11 +114,7 @@ pub(super) fn rows_sql(
 ///
 /// `unique` is how many leading columns are unique across the answer's rows, and
 /// they are appended as the tiebreaker.
-pub(super) fn columns_sql(
-    terms: &[Term],
-    columns: &[String],
-    unique: usize,
-) -> Result<String, String> {
+pub fn columns_sql(terms: &[Term], columns: &[String], unique: usize) -> Result<String, String> {
     let at_of = |name: &str| {
         columns
             .iter()
@@ -149,9 +144,9 @@ pub(super) fn columns_sql(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Field, Kind, Oid};
+    use super::super::column::{Cell, Column};
+    use super::super::{Field, Kind};
     use super::*;
-    use uuid::Uuid;
 
     fn field(name: &str, kind: Kind) -> Field {
         Field {
@@ -161,20 +156,34 @@ mod tests {
         }
     }
 
+    struct Layer {
+        fields: Vec<Field>,
+    }
+
+    impl Columns for Layer {
+        fn cell(&self, name: &str) -> Option<Cell> {
+            self.fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+                .map(|field| Cell::Field(Column::of(field)))
+        }
+
+        fn missing(&self, name: &str) -> String {
+            format!("the layer has no field '{}'", shown(name))
+        }
+    }
+
     fn layer() -> Layer {
         Layer {
-            name: "places".to_string(),
-            geometry: "esriGeometryPoint",
-            dataset_id: Uuid::nil(),
-            branch_id: Uuid::nil(),
             fields: vec![
                 field("objectid", Kind::Oid),
                 field("name", Kind::Text),
                 field("pop", Kind::Integer),
             ],
-            oid: Oid::RowNumber,
         }
     }
+
+    const PAGING: &str = "oid NULLS LAST, id";
 
     /// The SQL and the binds a list of order terms renders to, numbered from `$2`
     /// the way a query numbers them.
@@ -182,7 +191,7 @@ mod tests {
         let terms = parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
         let mut next = 2;
         let mut binds = Vec::new();
-        let sql = rows_sql(&terms, &layer(), &mut next, &mut binds)
+        let sql = rows_sql(&terms, &layer(), PAGING, &mut next, &mut binds)
             .unwrap_or_else(|e| panic!("{raw}: {e}"));
         assert_eq!(next as usize, 2 + binds.len(), "{raw}: {sql}");
         (sql, binds)
@@ -195,7 +204,7 @@ mod tests {
         };
         let mut next = 2;
         let mut binds = Vec::new();
-        match rows_sql(&terms, &layer(), &mut next, &mut binds) {
+        match rows_sql(&terms, &layer(), PAGING, &mut next, &mut binds) {
             Ok(sql) => panic!("'{raw}' was accepted as '{sql}'"),
             Err(why) => why,
         }
@@ -306,7 +315,7 @@ mod tests {
             if let Ok(terms) = parse(raw) {
                 let mut next = 2;
                 let mut binds = Vec::new();
-                if let Ok(sql) = rows_sql(&terms, &layer, &mut next, &mut binds) {
+                if let Ok(sql) = rows_sql(&terms, &layer, PAGING, &mut next, &mut binds) {
                     assert_eq!(next as usize, 2 + binds.len(), "{raw}: {sql}");
                 }
                 let columns = vec!["name".to_string(), "pop".to_string()];

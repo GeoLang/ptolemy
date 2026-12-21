@@ -203,12 +203,12 @@ fn unsupported_functions_lists_names_outside_the_subset() {
     let program = parse(
         "function Local(x) { return x }
          var n = NextSequenceValue('seq');
-         Local(Upper('a')) + Hash('b') + Count($datastore)",
+         Local(Upper('a')) + Hash('b') + Count($layer)",
     )
     .unwrap();
     assert_eq!(
         program.unsupported_functions(),
-        vec!["NextSequenceValue", "Hash", "$datastore"]
+        vec!["NextSequenceValue", "Hash", "$layer"]
     );
 }
 

@@ -6,6 +6,7 @@ pub mod array;
 pub mod date;
 pub mod dictionary;
 pub mod feature;
+pub mod feature_set;
 pub mod geometry;
 pub mod logical;
 pub mod math;
@@ -177,7 +178,15 @@ pub const GEOMETRY: &[&str] = &[
 
 pub fn is_supported(name: &str) -> bool {
     [
-        LOGICAL, MATH, TEXT, DATE, ARRAY, DICTIONARY, FEATURE, GEOMETRY,
+        LOGICAL,
+        MATH,
+        TEXT,
+        DATE,
+        ARRAY,
+        DICTIONARY,
+        FEATURE,
+        GEOMETRY,
+        feature_set::FEATURE_SET,
     ]
     .iter()
     .any(|family| family.contains(&name))

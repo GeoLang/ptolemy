@@ -33,8 +33,8 @@
 //! dataset whose dates are written any other way will not compare the way a
 //! client expects, and nothing here can tell that it is happening.
 
-use super::column::{Cell, Column, placeholder};
-use super::{Bind, Layer, shown};
+use super::column::{Cell, placeholder};
+use super::{Bind, shown};
 
 /// The longest clause this parser will look at. Long enough for the object id
 /// lists real clients send, short enough that a clause cannot be a way to make
@@ -76,7 +76,7 @@ const OPERATORS: [&str; 7] = ["and", "or", "not", "is", "in", "like", "between"]
 /// `having` clause runs after it and names the columns that answer carries.
 /// Resolving through here is what keeps a client's text out of the SQL in both
 /// cases: whatever it named, the renderer is handed a [`Cell`] this crate built.
-pub(super) trait Columns {
+pub trait Columns {
     /// The cell an identifier names, or `None` when this answer carries none of
     /// that name.
     fn cell(&self, name: &str) -> Option<Cell>;
@@ -100,14 +100,11 @@ pub(super) trait Columns {
     }
 }
 
-impl Columns for Layer {
-    fn cell(&self, name: &str) -> Option<Cell> {
-        self.field(name).map(|field| Cell::Field(Column::of(field)))
-    }
-
-    fn missing(&self, name: &str) -> String {
-        format!("the layer has no field '{}'", shown(name))
-    }
+// arcade's Filter binds @name from the variable of that name
+pub enum Variable {
+    Number(f64),
+    Text(String),
+    Null,
 }
 
 // ─── The tree ───────────────────────────────────────────────────────
@@ -119,7 +116,7 @@ impl Columns for Layer {
 /// and there is one less shape to render: `a BETWEEN x AND y` is
 /// `a >= x AND a <= y`, and the three negated forms are `NOT` over the plain
 /// one, three-valued logic included.
-pub(super) enum Predicate {
+pub enum Predicate {
     /// A comparison of two literals, worked out here rather than in the
     /// database. `1=1` is what an Esri client sends for "no filter", and that is
     /// nearly the only form of it that occurs. `None` is SQL's unknown.
@@ -150,13 +147,13 @@ pub(super) enum Predicate {
 /// A comparison's value, already in the shape its column is compared in. Text
 /// is optional because `NULL` is a value a client can write and SQL compares
 /// with, always to unknown.
-pub(super) enum Value {
+pub enum Value {
     Number(f64),
     Text(Option<String>),
 }
 
 /// The values an `IN` list holds, in one shape for the whole list.
-pub(super) enum List {
+pub enum List {
     Numbers(Vec<f64>),
     Texts(Vec<Option<String>>),
 }
@@ -168,7 +165,7 @@ impl Predicate {
     ///
     /// Every value and every key is a placeholder. Nothing a client wrote is
     /// rendered here, which is the whole point of parsing it first.
-    pub(super) fn sql(&self, next: &mut i32, binds: &mut Vec<Bind>) -> String {
+    pub fn sql(&self, next: &mut i32, binds: &mut Vec<Bind>) -> String {
         match self {
             Predicate::Const(None) => "NULL".to_string(),
             Predicate::Const(Some(true)) => "TRUE".to_string(),
@@ -234,6 +231,7 @@ enum Token {
     /// An arithmetic character: a sign when a number follows it, and arithmetic
     /// anywhere else, which is refused.
     Sign(char),
+    Variable(String),
 }
 
 impl Token {
@@ -249,6 +247,7 @@ impl Token {
             Token::Comma => ",".to_string(),
             Token::Op(op) => (*op).to_string(),
             Token::Sign(sign) => sign.to_string(),
+            Token::Variable(name) => format!("@{}", shown(name)),
         }
     }
 }
@@ -349,6 +348,17 @@ fn tokens(clause: &str) -> Result<Vec<Token>, String> {
                 out.push(Token::Number(number));
                 at = end;
             }
+            '@' if next.is_some_and(|held| held.is_alphabetic() || held == '_') => {
+                at += 1;
+                let start = at;
+                while chars
+                    .get(at)
+                    .is_some_and(|held| held.is_alphanumeric() || *held == '_')
+                {
+                    at += 1;
+                }
+                out.push(Token::Variable(chars[start..at].iter().collect()));
+            }
             _ if c.is_alphabetic() || c == '_' => {
                 let start = at;
                 while chars
@@ -446,6 +456,23 @@ impl Lit {
             Lit::Text(text) => Some(text.clone()),
             Lit::Null => None,
         }
+    }
+}
+
+fn lit_of(variable: &Variable) -> Lit {
+    match variable {
+        Variable::Number(value) => Lit::Number(*value, value.to_string()),
+        Variable::Text(text) => Lit::Text(text.clone()),
+        Variable::Null => Lit::Null,
+    }
+}
+
+pub fn equals(column: Cell, variable: &Variable) -> Predicate {
+    let value = value_of(&column, &lit_of(variable));
+    Predicate::Compare {
+        column,
+        op: "=",
+        value,
     }
 }
 
@@ -570,7 +597,11 @@ fn digits<const N: usize>(bytes: &[u8], at: [usize; N]) -> bool {
 
 /// The clause as a predicate over whatever `columns` resolves an identifier
 /// against, or a refusal naming what could not be read.
-pub(super) fn parse(clause: &str, columns: &dyn Columns) -> Result<Predicate, String> {
+pub fn parse(
+    clause: &str,
+    columns: &dyn Columns,
+    variables: &[(String, Variable)],
+) -> Result<Predicate, String> {
     if clause.len() > MAX_LENGTH {
         return Err(format!(
             "a where clause longer than {MAX_LENGTH} characters"
@@ -584,6 +615,7 @@ pub(super) fn parse(clause: &str, columns: &dyn Columns) -> Result<Predicate, St
         tokens,
         at: 0,
         columns,
+        variables,
         depth: 0,
     };
     let predicate = parser.or_expr()?;
@@ -602,6 +634,7 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
     columns: &'a dyn Columns,
+    variables: &'a [(String, Variable)],
     depth: usize,
 }
 
@@ -849,6 +882,16 @@ impl Parser<'_> {
                 let word = word.clone();
                 self.word_operand(&word)
             }
+            Token::Variable(name) => {
+                let (_, variable) = self
+                    .variables
+                    .iter()
+                    .find(|(held, _)| held.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| format!("@{} names no variable", shown(name)))?;
+                let lit = lit_of(variable);
+                self.at += 1;
+                Ok(Operand::Lit(lit))
+            }
             Token::Open => Err(
                 if matches!(self.after(), Some(Token::Word(word)) if word.eq_ignore_ascii_case("select"))
                 {
@@ -949,9 +992,9 @@ fn number(spelling: String) -> Result<Lit, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Field, Kind, Oid};
+    use super::super::column::Column;
+    use super::super::{Field, Kind};
     use super::*;
-    use uuid::Uuid;
 
     fn field(name: &str, kind: Kind) -> Field {
         Field {
@@ -963,12 +1006,25 @@ mod tests {
 
     /// A layer with one field of every kind, so a test can say which shape a
     /// comparison should take.
+    struct Layer {
+        fields: Vec<Field>,
+    }
+
+    impl Columns for Layer {
+        fn cell(&self, name: &str) -> Option<Cell> {
+            self.fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+                .map(|field| Cell::Field(Column::of(field)))
+        }
+
+        fn missing(&self, name: &str) -> String {
+            format!("the layer has no field '{}'", shown(name))
+        }
+    }
+
     fn layer() -> Layer {
         Layer {
-            name: "places".to_string(),
-            geometry: "esriGeometryPoint",
-            dataset_id: Uuid::nil(),
-            branch_id: Uuid::nil(),
             fields: vec![
                 field("objectid", Kind::Oid),
                 field("name", Kind::Text),
@@ -979,7 +1035,6 @@ mod tests {
                 field("seen", Kind::Text),
                 field("globalid", Kind::GlobalId),
             ],
-            oid: Oid::RowNumber,
         }
     }
 
@@ -987,7 +1042,7 @@ mod tests {
     /// query numbers them.
     fn rendered(clause: &str) -> (String, Vec<Bind>) {
         let layer = layer();
-        let predicate = parse(clause, &layer).unwrap_or_else(|e| panic!("{clause}: {e}"));
+        let predicate = parse(clause, &layer, &[]).unwrap_or_else(|e| panic!("{clause}: {e}"));
         let mut next = 2;
         let mut binds = Vec::new();
         let sql = predicate.sql(&mut next, &mut binds);
@@ -1000,7 +1055,7 @@ mod tests {
     }
 
     fn refusal(clause: &str) -> String {
-        match parse(clause, &layer()) {
+        match parse(clause, &layer(), &[]) {
             Ok(_) => panic!("'{clause}' was accepted"),
             Err(why) => why,
         }
@@ -1316,7 +1371,7 @@ mod tests {
             "pop between 1 and 2",
             "name not like 'a'",
         ] {
-            assert!(parse(clause, &layer()).is_ok(), "{clause}");
+            assert!(parse(clause, &layer(), &[]).is_ok(), "{clause}");
         }
     }
 
@@ -1366,7 +1421,7 @@ mod tests {
     fn date_is_still_a_field_name() {
         let mut layer = layer();
         layer.fields.push(field("date", Kind::Text));
-        let predicate = parse("date = '2024-03-01'", &layer).unwrap();
+        let predicate = parse("date = '2024-03-01'", &layer, &[]).unwrap();
         let mut next = 2;
         let mut binds = Vec::new();
         assert_eq!(
@@ -1390,7 +1445,7 @@ mod tests {
         layer.fields.push(field(hostile, Kind::Text));
         // the tokenizer reads `it` and then an unterminated string, which is
         // what a client naming that field gets: there is no way to write it
-        assert!(parse("it's IS NULL", &layer).is_err());
+        assert!(parse("it's IS NULL", &layer, &[]).is_err());
         // reached the other way, as the renderer sees it
         let column = Column {
             name: hostile.to_string(),
@@ -1500,7 +1555,7 @@ mod tests {
         assert!(refusal(&nots).contains("nested deeper"));
         // and what fits still parses
         let shallow = format!("{}pop=1{}", "(".repeat(30), ")".repeat(30));
-        assert!(parse(&shallow, &layer()).is_ok());
+        assert!(parse(&shallow, &layer(), &[]).is_ok());
     }
 
     /// A chain is a flat list rather than a tree, so a long one costs no depth
@@ -1545,7 +1600,7 @@ mod tests {
         // a unicode field name is a field name, since a property key can be one
         let mut layer = layer();
         layer.fields.push(field("café", Kind::Text));
-        assert!(parse("café IS NULL", &layer).is_ok());
+        assert!(parse("café IS NULL", &layer, &[]).is_ok());
     }
 
     /// The clause is request text, so the parser has to be total: every input
@@ -1554,7 +1609,7 @@ mod tests {
     fn nothing_panics_whatever_arrives() {
         let layer = layer();
         let check = |clause: &str| {
-            if let Ok(predicate) = parse(clause, &layer) {
+            if let Ok(predicate) = parse(clause, &layer, &[]) {
                 let mut next = 2;
                 let mut binds = Vec::new();
                 let sql = predicate.sql(&mut next, &mut binds);
@@ -1627,5 +1682,33 @@ mod tests {
                 .collect();
             check(&clause);
         }
+    }
+
+    #[test]
+    fn a_variable_binds_as_one_value() {
+        let variables = [
+            ("id".to_string(), Variable::Text("a' OR 'a'='a".to_string())),
+            ("size".to_string(), Variable::Number(3.0)),
+        ];
+        let predicate = parse("name = @ID AND pop > @size", &layer(), &variables).unwrap();
+        let mut next = 2;
+        let mut binds = Vec::new();
+        let sql = predicate.sql(&mut next, &mut binds);
+        assert!(!sql.contains("OR"), "{sql}");
+        assert_eq!(
+            binds,
+            vec![
+                Bind::Text(Some("name".to_string())),
+                Bind::Text(Some("a' OR 'a'='a".to_string())),
+                Bind::Text(Some("pop".to_string())),
+                Bind::Number(3.0),
+            ]
+        );
+        assert_eq!(
+            parse("name = @missing", &layer(), &variables)
+                .err()
+                .unwrap(),
+            "@missing names no variable"
+        );
     }
 }

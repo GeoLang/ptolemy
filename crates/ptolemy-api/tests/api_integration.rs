@@ -6927,6 +6927,7 @@ async fn seed_unowned_dataset(state: &AppState) -> (Uuid, Uuid) {
         project_id: None,
         native_srid: None,
         native_crs_wkt: None,
+        source_catalog_id: None,
     };
     state.create_dataset(&ds, None).await.unwrap();
     let branch = ptolemy_core::branch::Branch {
@@ -23655,7 +23656,10 @@ async fn test_rule_creation_refuses_a_parse_error_and_an_unsupported_name() {
     for (expression, expected) in [
         ("$feature.width >", "line 1"),
         (r#"Hash("x") == """#, "Hash"),
-        (r#"Count($datastore) > 0"#, "$datastore"),
+        (
+            r#"FeatureSetById($datastore, "1") == null"#,
+            "FeatureSetById",
+        ),
     ] {
         let (status, body) = post_json(
             &app,
@@ -23941,4 +23945,561 @@ async fn test_skip_calculation_rules_needs_a_tool_token_with_the_arcgis_delta_sc
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{caller} check: {body}");
     }
+}
+
+// ─── FeatureSet rules ───────────────────────────────────────────────
+
+async fn join_project(state: &AppState, project_id: Uuid, dataset_ids: &[Uuid]) {
+    sqlx::query("UPDATE datasets SET project_id = $1 WHERE id = ANY($2)")
+        .bind(project_id)
+        .bind(dataset_ids)
+        .execute(state.unguarded_pool())
+        .await
+        .unwrap();
+}
+
+fn unique_name(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::now_v7().simple())
+}
+
+#[tokio::test]
+async fn test_feature_set_constraint_refuses_a_duplicate_and_reads_a_quote_as_text() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"asset_id": "a"})
+        )]),
+    )
+    .await;
+    // created over the stored feature, which an insert check must not count as its own duplicate
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        constraint_rule(
+            "unique asset",
+            "insert",
+            r#"var id = $feature.asset_id; return Count(Filter($featureSet, "asset_id = @id")) == 0;"#,
+            "the asset id is taken",
+        ),
+    )
+    .await;
+
+    let duplicate = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(
+            duplicate,
+            point_wkb(2.0, 2.0),
+            json!({"asset_id": "a"})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(duplicate, "unique asset")],
+        "{message}"
+    );
+    assert!(message.contains("the asset id is taken"), "{message}");
+
+    let quoted = "a' OR 'a'='a";
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(3.0, 3.0),
+            json!({"asset_id": quoted})
+        )]),
+    )
+    .await;
+    let second_quoted = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([insert_at(
+            second_quoted,
+            point_wkb(4.0, 4.0),
+            json!({"asset_id": quoted})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(second_quoted, "unique asset")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_calculation_rule_reads_a_feature_inserted_earlier_in_the_same_commit() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        calculation_rule("earlier", "earlier", "Count($featureSet)"),
+    )
+    .await;
+
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(first, point_wkb(1.0, 1.0), json!({})),
+            insert_at(second, point_wkb(2.0, 2.0), json!({})),
+        ]),
+    )
+    .await;
+    assert_eq!(properties_of(&app, branch_id, first).await["earlier"], 0.0);
+    assert_eq!(properties_of(&app, branch_id, second).await["earlier"], 1.0);
+}
+
+fn zone_rule(zones: &str) -> Value {
+    constraint_rule(
+        "known zone",
+        "insert",
+        &format!(
+            r#"var code = $feature.zone; return Count(Filter(FeatureSetByName($datastore, "{zones}"), "code = @code")) > 0;"#
+        ),
+        "the zone does not exist",
+    )
+}
+
+#[tokio::test]
+async fn test_rule_on_dev_reads_main_of_another_dataset() {
+    let (app, state) = setup_app().await;
+    let zones_name = unique_name("zones");
+    let zones = create_named_dataset(&app, &zones_name, "point").await;
+    let zones_main = create_branch(&app, zones, "main").await;
+    let zones_dev = create_branch(&app, zones, "dev").await;
+    let sites = create_dataset(&app).await;
+    let sites_dev = create_branch(&app, sites, "dev").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[zones, sites]).await;
+    commit_features(
+        &app,
+        zones_main,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"code": "z1"})
+        )]),
+    )
+    .await;
+    commit_features(
+        &app,
+        zones_dev,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(2.0, 2.0),
+            json!({"code": "z2"})
+        )]),
+    )
+    .await;
+    add_attribute_rule(&app, sites, zone_rule(&zones_name)).await;
+
+    commit_features(
+        &app,
+        sites_dev,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"zone": "z1"})
+        )]),
+    )
+    .await;
+    let only_on_dev = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        sites_dev,
+        json!([insert_at(
+            only_on_dev,
+            point_wkb(2.0, 2.0),
+            json!({"zone": "z2"})
+        )]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(only_on_dev, "known zone")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_rule_reading_a_dataset_with_no_main_refuses_the_write() {
+    let (app, state) = setup_app().await;
+    let zones_name = unique_name("zones");
+    let zones = create_named_dataset(&app, &zones_name, "point").await;
+    let sites = create_dataset(&app).await;
+    let sites_main = create_branch(&app, sites, "main").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[zones, sites]).await;
+    add_attribute_rule(&app, sites, zone_rule(&zones_name)).await;
+
+    let site = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        sites_main,
+        json!([insert_at(site, point_wkb(1.0, 1.0), json!({"zone": "z1"}))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(site, "known zone")],
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("dataset '{zones_name}' has no main branch")),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_feature_set_by_name_finds_a_dataset_by_catalog_id_and_by_name() {
+    let (app, state) = setup_app().await;
+    let catalog_id = Uuid::now_v7();
+    let zones_name = unique_name("zones");
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/datasets",
+        json!({"name": zones_name, "geometry_type": "point", "srid": 4326,
+               "created_by": "test", "source_catalog_id": catalog_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let zones = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let (status, body) = get_json(&app, &format!("/api/v1/datasets/{zones}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source_catalog_id"], catalog_id.to_string(), "{body}");
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/datasets",
+        json!({"name": unique_name("copy"), "geometry_type": "point", "srid": 4326,
+               "created_by": "test", "source_catalog_id": catalog_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let zones_main = create_branch(&app, zones, "main").await;
+    commit_features(
+        &app,
+        zones_main,
+        json!([
+            insert_at(Uuid::now_v7(), point_wkb(1.0, 1.0), json!({})),
+            insert_at(Uuid::now_v7(), point_wkb(2.0, 2.0), json!({})),
+        ]),
+    )
+    .await;
+    let sites = create_dataset(&app).await;
+    let sites_main = create_branch(&app, sites, "main").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[zones, sites]).await;
+    let braced = format!("{{{}}}", catalog_id.to_string().to_uppercase());
+    add_attribute_rule(
+        &app,
+        sites,
+        calculation_rule(
+            "zone counts",
+            "counts",
+            &format!(
+                r#"Count(FeatureSetByName($datastore, "{braced}")) * 10 + Count(FeatureSetByName($datastore, "{zones_name}", ["*"], false))"#
+            ),
+        ),
+    )
+    .await;
+
+    let site = Uuid::now_v7();
+    commit_features(
+        &app,
+        sites_main,
+        json!([insert_at(site, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+    assert_eq!(properties_of(&app, sites_main, site).await["counts"], 22.0);
+}
+
+#[tokio::test]
+async fn test_check_rule_reads_an_insert_the_same_check_makes_to_another_main() {
+    let (app, state) = setup_app().await;
+    let zones_name = unique_name("zones");
+    let zones = create_named_dataset(&app, &zones_name, "point").await;
+    let zones_main = create_branch(&app, zones, "main").await;
+    let sites = create_dataset(&app).await;
+    let sites_main = create_branch(&app, sites, "main").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[zones, sites]).await;
+    add_attribute_rule(&app, sites, zone_rule(&zones_name)).await;
+    let before = (
+        history_len(&app, zones_main).await,
+        history_len(&app, sites_main).await,
+    );
+
+    let (status, body) = post_json(&app, "/api/v1/checks", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let check_id = body["id"].as_str().unwrap().to_string();
+    add_check_edits(
+        &app,
+        &check_id,
+        zones_main,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"code": "k"})
+        )]),
+    )
+    .await;
+    add_check_edits(
+        &app,
+        &check_id,
+        sites_main,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"zone": "k"})
+        )]),
+    )
+    .await;
+    let (status, body) =
+        post_json(&app, &format!("/api/v1/checks/{check_id}/run"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["violations"], json!([]), "{body}");
+    assert_eq!(
+        (
+            history_len(&app, zones_main).await,
+            history_len(&app, sites_main).await,
+        ),
+        before
+    );
+
+    let site = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        sites_main,
+        json!([insert_at(site, point_wkb(1.0, 1.0), json!({"zone": "k"}))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(site, "known zone")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_intersects_feature_set_gates_a_point_insert() {
+    let (app, state) = setup_app().await;
+    let lines_name = unique_name("lines");
+    let lines = create_named_dataset(&app, &lines_name, "linestring").await;
+    let lines_main = create_branch(&app, lines, "main").await;
+    let points = create_dataset(&app).await;
+    let points_main = create_branch(&app, points, "main").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[lines, points]).await;
+    commit_features(
+        &app,
+        lines_main,
+        json!([line_at(Uuid::now_v7(), &[(0.0, 0.0), (10.0, 0.0)])]),
+    )
+    .await;
+    add_attribute_rule(
+        &app,
+        points,
+        constraint_rule(
+            "on a line",
+            "insert",
+            &format!(
+                r#"Count(Intersects(FeatureSetByName($datastore, "{lines_name}"), Geometry($feature))) > 0"#
+            ),
+            "the point is on no line",
+        ),
+    )
+    .await;
+
+    commit_features(
+        &app,
+        points_main,
+        json!([insert_at(Uuid::now_v7(), point_wkb(5.0, 0.0), json!({}))]),
+    )
+    .await;
+    let off_line = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        points_main,
+        json!([insert_at(off_line, point_wkb(5.0, 5.0), json!({}))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(off_line, "on a line")],
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_datastore_does_not_reach_a_dataset_outside_the_project() {
+    let (app, state) = setup_app().await;
+    let outside_name = unique_name("outside");
+    let outside = create_named_dataset(&app, &outside_name, "point").await;
+    create_branch(&app, outside, "main").await;
+    let sites = create_dataset(&app).await;
+    let sites_main = create_branch(&app, sites, "main").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[sites]).await;
+    add_attribute_rule(
+        &app,
+        sites,
+        calculation_rule(
+            "outside count",
+            "count",
+            &format!(r#"Count(FeatureSetByName($datastore, "{outside_name}"))"#),
+        ),
+    )
+    .await;
+
+    let site = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        sites_main,
+        json!([insert_at(site, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(site, "outside count")],
+        "{message}"
+    );
+    assert!(message.contains("finds no dataset"), "{message}");
+}
+
+#[tokio::test]
+async fn test_rule_reads_an_external_dataset() {
+    let (app, state) = setup_app().await;
+    let (parcels, _) = setup_external(&app, &state).await;
+    let (_, body) = get_json(&app, &format!("/api/v1/datasets/{parcels}")).await;
+    let parcels_name = body["name"].as_str().unwrap().to_string();
+    let sites = create_dataset(&app).await;
+    let sites_main = create_branch(&app, sites, "main").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[parcels, sites]).await;
+    add_attribute_rule(
+        &app,
+        sites,
+        calculation_rule(
+            "owners",
+            "owners",
+            &format!(
+                r#"var parcels = FeatureSetByName($datastore, "{parcels_name}");
+                   First(OrderBy(parcels, "owner DESC")).owner + Count(Filter(parcels, "owner = 'bob'"))"#
+            ),
+        ),
+    )
+    .await;
+
+    let site = Uuid::now_v7();
+    commit_features(
+        &app,
+        sites_main,
+        json!([insert_at(site, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, sites_main, site).await["owners"],
+        "carol1"
+    );
+}
+
+#[tokio::test]
+async fn test_feature_set_by_relationship_name_reads_related_rows() {
+    let (app, _) = setup_app().await;
+    let parcels = create_dataset(&app).await;
+    let parcels_main = create_branch(&app, parcels, "main").await;
+    let owners = create_dataset(&app).await;
+    let owners_main = create_branch(&app, owners, "main").await;
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/datasets/{parcels}/relationships"),
+        json!({"name": "parcel to owner", "origin_dataset_id": parcels,
+               "destination_dataset_id": owners, "origin_foreign_key": "parcel_id",
+               "cardinality": "one_to_many"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    add_attribute_rule(
+        &app,
+        parcels,
+        json!({"name": "owner count", "rule_type": "calculation", "trigger_event": "update",
+               "field_name": "owner_count",
+               "expression": r#"Count(FeatureSetByRelationshipName($feature, "parcel to owner"))"#}),
+    )
+    .await;
+    add_attribute_rule(
+        &app,
+        owners,
+        calculation_rule(
+            "parcel name",
+            "parcel_name",
+            r#"First(FeatureSetByRelationshipName($feature, "parcel to owner"))?.name"#,
+        ),
+    )
+    .await;
+
+    let parcel = Uuid::now_v7();
+    commit_features(
+        &app,
+        parcels_main,
+        json!([insert_at(
+            parcel,
+            point_wkb(1.0, 1.0),
+            json!({"name": "lot 7"})
+        )]),
+    )
+    .await;
+    let owner = Uuid::now_v7();
+    commit_features(
+        &app,
+        owners_main,
+        json!([
+            insert_at(
+                owner,
+                point_wkb(1.0, 1.0),
+                json!({"parcel_id": parcel.to_string()})
+            ),
+            insert_at(
+                Uuid::now_v7(),
+                point_wkb(2.0, 2.0),
+                json!({"parcel_id": parcel.to_string()})
+            ),
+            insert_at(
+                Uuid::now_v7(),
+                point_wkb(3.0, 3.0),
+                json!({"parcel_id": Uuid::now_v7().to_string()})
+            ),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, owners_main, owner).await["parcel_name"],
+        "lot 7"
+    );
+
+    commit_features(
+        &app,
+        parcels_main,
+        json!([update_of(parcel, json!({"name": "lot 7"}))]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, parcels_main, parcel).await["owner_count"],
+        2.0
+    );
 }

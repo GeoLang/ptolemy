@@ -37,13 +37,13 @@ const GLOBAL_ID_TEXT: &str = "('{' || upper(id::text) || '}')";
 /// value here; the kind is what decides whether the read runs on numbers or on
 /// text.
 #[derive(Clone)]
-pub(super) struct Column {
-    pub(super) name: String,
-    pub(super) kind: Kind,
+pub struct Column {
+    pub name: String,
+    pub kind: Kind,
 }
 
 impl Column {
-    pub(super) fn of(field: &Field) -> Column {
+    pub fn of(field: &Field) -> Column {
         Column {
             name: field.name.clone(),
             kind: field.kind,
@@ -55,7 +55,7 @@ impl Column {
     /// A number against a text field compares as text: the field holds text,
     /// nothing declared its values to be numbers, and casting them to compare
     /// would answer on a reading of the data the layer never published.
-    pub(super) fn numeric(&self) -> bool {
+    pub fn numeric(&self) -> bool {
         matches!(self.kind, Kind::Oid | Kind::Integer | Kind::Double)
     }
 
@@ -68,7 +68,7 @@ impl Column {
     /// A global id is the guid text `/query` serves, so ordering or listing the
     /// distinct values of it answers what the client saw in the attributes rather
     /// than the bare uuid the comparison runs on.
-    pub(super) fn natural(&self, next: &mut i32, binds: &mut Vec<Bind>) -> String {
+    pub fn natural(&self, next: &mut i32, binds: &mut Vec<Bind>) -> String {
         match self.kind {
             Kind::Oid => "oid".to_string(),
             Kind::GlobalId => GLOBAL_ID_TEXT.to_string(),
@@ -84,7 +84,7 @@ impl Column {
     /// feature. Anything else compares the text as the client wrote it. A literal
     /// that is no uuid normalises to something no uuid equals, which answers no
     /// rows, and it is bound either way.
-    pub(super) fn literal(&self, text: Option<String>) -> Option<String> {
+    pub fn literal(&self, text: Option<String>) -> Option<String> {
         match self.kind {
             Kind::GlobalId => text.map(|held| {
                 held.trim()
@@ -104,7 +104,7 @@ impl Column {
     /// a dataset whose values disagree with its declared type answers no rows
     /// rather than failing the whole query: a schema can be declared after the
     /// rows were written.
-    pub(super) fn sql(&self, numeric: bool, next: &mut i32, binds: &mut Vec<Bind>) -> String {
+    pub fn sql(&self, numeric: bool, next: &mut i32, binds: &mut Vec<Bind>) -> String {
         match (self.kind, numeric) {
             // the object id is already a bigint in the CTE. float8 holds every
             // id below 2^53 exactly, which is every id anything here assigns
@@ -124,11 +124,11 @@ impl Column {
         }
     }
 
-    /// The property as text, with the key bound the way [`super::Oid::sql`] binds
+    /// The property as text, with the key bound the way `Oid::sql` in the ArcGIS facade binds
     /// it. A property key is a layer's own text rather than a client's, but
     /// binding it means no key can be quoted wrongly whatever it holds, and the
     /// query no longer needs `standard_conforming_strings` to be on.
-    pub(super) fn text(&self, next: &mut i32, binds: &mut Vec<Bind>) -> String {
+    pub fn text(&self, next: &mut i32, binds: &mut Vec<Bind>) -> String {
         let place = placeholder(next, binds, Bind::Text(Some(self.name.clone())));
         format!("(properties->>{place}::text)")
     }
@@ -142,7 +142,7 @@ impl Column {
 /// subquery renames every one of them to this crate's own `c1`..`cN`: a client's
 /// `outStatisticFieldName` maps to one of those and never becomes an identifier.
 #[derive(Clone)]
-pub(super) enum Cell {
+pub enum Cell {
     Field(Column),
     Aggregate {
         /// `c1`..`cN`, this crate's own text.
@@ -155,7 +155,7 @@ pub(super) enum Cell {
 
 impl Cell {
     /// The aggregated column at `at`, counting from zero, reading as `read`.
-    pub(super) fn aggregate(at: usize, read: Read) -> Cell {
+    pub fn aggregate(at: usize, read: Read) -> Cell {
         Cell::Aggregate {
             alias: alias_at(at),
             read,
@@ -166,7 +166,7 @@ impl Cell {
     /// is compared in. An aggregate answers this from its own SQL type rather than
     /// from an Esri type: a count is a whole number and the numeric aggregates are
     /// doubles, whatever the field they read declares.
-    pub(super) fn numeric(&self) -> bool {
+    pub fn numeric(&self) -> bool {
         match self {
             Cell::Field(column) => column.numeric(),
             Cell::Aggregate { read, .. } => !matches!(read, Read::Text),
@@ -176,17 +176,24 @@ impl Cell {
     /// The text a literal compares as against this cell. Only a column has a
     /// shape of its own to normalise into: an aggregated column holds whatever
     /// the statistic computed. See [`Column::literal`].
-    pub(super) fn literal(&self, text: Option<String>) -> Option<String> {
+    pub fn literal(&self, text: Option<String>) -> Option<String> {
         match self {
             Cell::Field(column) => column.literal(text),
             Cell::Aggregate { .. } => text,
         }
     }
 
+    pub fn natural(&self, next: &mut i32, binds: &mut Vec<Bind>) -> String {
+        match self {
+            Cell::Field(column) => column.natural(next, binds),
+            Cell::Aggregate { alias, .. } => alias.clone(),
+        }
+    }
+
     /// The cell as SQL, in the shape it is read in. An aggregate needs no bind and
     /// no guarded cast: the alias is fixed text and the column already holds a
     /// value of its own type, so a plain cast is all a comparison needs.
-    pub(super) fn sql(&self, numeric: bool, next: &mut i32, binds: &mut Vec<Bind>) -> String {
+    pub fn sql(&self, numeric: bool, next: &mut i32, binds: &mut Vec<Bind>) -> String {
         match self {
             Cell::Field(column) => column.sql(numeric, next, binds),
             Cell::Aggregate { alias, read } => match (read, numeric) {
@@ -201,13 +208,13 @@ impl Cell {
 /// The name the wrapping subquery gives the aggregated column at `at`, counting
 /// from `c1`. Generated here, so the answer's own column names stay out of the
 /// statement whatever a client called them.
-pub(super) fn alias_at(at: usize) -> String {
+pub fn alias_at(at: usize) -> String {
     format!("c{}", at + 1)
 }
 
 /// The next placeholder, with its value bound. Every literal in a query goes
 /// through here, which is what keeps request data out of the SQL text.
-pub(super) fn placeholder(next: &mut i32, binds: &mut Vec<Bind>, bind: Bind) -> String {
+pub fn placeholder(next: &mut i32, binds: &mut Vec<Bind>, bind: Bind) -> String {
     let at = *next;
     *next += 1;
     binds.push(bind);
@@ -220,7 +227,7 @@ pub(super) fn placeholder(next: &mut i32, binds: &mut Vec<Bind>, bind: Bind) -> 
 /// over a text column, and a guarded numeric read is a float8 whatever the field
 /// declares.
 #[derive(Clone, Copy)]
-pub(super) enum Read {
+pub enum Read {
     Int8,
     Float8,
     Text,
@@ -229,7 +236,7 @@ pub(super) enum Read {
 impl Read {
     /// How a column of this kind arrives when the query selects the value itself
     /// rather than a statistic over it, which is [`Column::natural`].
-    pub(super) fn of(kind: Kind) -> Read {
+    pub fn of(kind: Kind) -> Read {
         match kind {
             Kind::Oid => Read::Int8,
             Kind::Integer | Kind::Double => Read::Float8,
@@ -247,14 +254,14 @@ impl Read {
 /// features, so their columns are described here rather than by the layer's own
 /// field list: a statistic's name is the alias the client asked for, and its type
 /// is the statistic's own.
-pub(super) struct Out {
-    pub(super) field: Field,
-    pub(super) read: Read,
+pub struct Out {
+    pub field: Field,
+    pub read: Read,
 }
 
 impl Out {
     /// A selected value of the layer's own field, under its own name.
-    pub(super) fn of(field: &Field) -> Out {
+    pub fn of(field: &Field) -> Out {
         Out {
             field: Field {
                 name: field.name.clone(),
@@ -266,7 +273,7 @@ impl Out {
     }
 
     /// The column's value in one row, as the declared type.
-    pub(super) fn value(&self, row: &PgRow, at: usize) -> Value {
+    pub fn value(&self, row: &PgRow, at: usize) -> Value {
         match self.read {
             Read::Int8 => row
                 .get::<Option<i64>, _>(at)

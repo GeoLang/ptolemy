@@ -14,7 +14,7 @@ pub mod value;
 use std::collections::BTreeSet;
 use std::fmt;
 
-pub use host::{Answer, Bind, GeometryQuery, Host, Output};
+pub use host::{Answer, Bind, GeometryQuery, Host, Output, RelatedRows, Statistic};
 pub use interpreter::{Globals, evaluate};
 pub use value::Value;
 
@@ -93,7 +93,13 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
     })
 }
 
-const SUPPORTED_GLOBALS: &[&str] = &["$feature", "$originalfeature", "$editcontext"];
+const SUPPORTED_GLOBALS: &[&str] = &[
+    "$feature",
+    "$originalfeature",
+    "$editcontext",
+    "$datastore",
+    "$featureset",
+];
 
 impl Program {
     pub fn unsupported_functions(&self) -> Vec<String> {

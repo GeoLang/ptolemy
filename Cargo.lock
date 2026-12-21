@@ -2824,6 +2824,7 @@ name = "ptolemy-storage"
 version = "0.1.0"
 dependencies = [
  "projicio-core",
+ "ptolemy-arcade",
  "ptolemy-core",
  "serde",
  "serde_json",

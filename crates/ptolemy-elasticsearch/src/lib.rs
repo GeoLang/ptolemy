@@ -308,6 +308,7 @@ impl DataStore for ElasticsearchStore {
                     project_id: None,
                     native_srid: None,
                     native_crs_wkt: None,
+                    source_catalog_id: None,
                 });
             }
             Ok(out)

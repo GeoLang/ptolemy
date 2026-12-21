@@ -1512,6 +1512,7 @@ fn test_dataset_creation() {
         project_id: None,
         native_srid: None,
         native_crs_wkt: None,
+        source_catalog_id: None,
     };
     let json = serde_json::to_string(&ds).unwrap();
     let back: Dataset = serde_json::from_str(&json).unwrap();

@@ -292,7 +292,12 @@ impl<H: Host> Interpreter<'_, H> {
                     body,
                 } => {
                     let iterable = self.expression(iterable).await?;
-                    let keys = loop_keys(&iterable)?;
+                    let keys = match &iterable {
+                        Value::FeatureSet(set) => {
+                            functions::feature_set::rows(set, self.host).await?
+                        }
+                        other => loop_keys(other)?,
+                    };
                     self.iterate(variable, *declared, keys, body).await
                 }
                 Statement::ForOf {
@@ -302,7 +307,12 @@ impl<H: Host> Interpreter<'_, H> {
                     body,
                 } => {
                     let iterable = self.expression(iterable).await?;
-                    let values = loop_values(&iterable)?;
+                    let values = match &iterable {
+                        Value::FeatureSet(set) => {
+                            functions::feature_set::rows(set, self.host).await?
+                        }
+                        other => loop_values(other)?,
+                    };
                     self.iterate(variable, *declared, values, body).await
                 }
                 Statement::Break => Ok(Flow::Break),
@@ -550,6 +560,21 @@ impl<H: Host> Interpreter<'_, H> {
             return self.call_user(&function, arguments).await;
         }
         match callee.folded.as_str() {
+            "filter" if matches!(arguments.first(), Some(Value::FeatureSet(_))) => {
+                let variables = match arguments.get(1) {
+                    Some(Value::Text(clause)) => functions::feature_set::variable_names(clause)
+                        .into_iter()
+                        .filter_map(|name| {
+                            self.lookup(&Name::new(&name)).map(|value| (name, value))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                functions::feature_set::filter(&arguments, variables)
+            }
+            name if functions::feature_set::handles(name, &arguments) => {
+                functions::feature_set::call(name, &arguments, &self.context, self.host).await
+            }
             "map" | "filter" | "reduce" | "any" | "all" | "none" | "sort" => {
                 self.higher_order(&callee.folded, arguments).await
             }

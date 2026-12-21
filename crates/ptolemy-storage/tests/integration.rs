@@ -90,6 +90,7 @@ async fn create_test_dataset(store: &PgStore) -> Dataset {
         project_id: None,
         native_srid: None,
         native_crs_wkt: None,
+        source_catalog_id: None,
     };
     store.create_dataset(&ds, None).await.unwrap();
     ds
@@ -2376,6 +2377,7 @@ async fn test_mixed_geometry_dataset_round_trips() {
         project_id: None,
         native_srid: None,
         native_crs_wkt: None,
+        source_catalog_id: None,
     };
     store.create_dataset(&ds, None).await.unwrap();
 
@@ -2406,6 +2408,7 @@ async fn test_mixed_geometry_dataset_accepts_any_geometry() {
         project_id: None,
         native_srid: None,
         native_crs_wkt: None,
+        source_catalog_id: None,
     };
     store.create_dataset(&ds, None).await.unwrap();
     let branch = create_test_branch(&store, ds.id, "main").await;

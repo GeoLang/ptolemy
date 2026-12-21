@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use ptolemy_arcade::rule_result::{self, Calculation, Constraint};
 use ptolemy_arcade::value::{
-    Feature, FeatureClass, Geometry, SpatialReference, field_value, keys_match,
+    Feature, FeatureClass, FeatureSet, FeatureSetQuery, FeatureSetSource, Geometry,
+    SpatialReference, field_value, keys_match,
 };
 use ptolemy_arcade::{Globals, Program, Value as ArcadeValue, evaluate};
 use ptolemy_core::Crs;
@@ -265,7 +266,7 @@ impl PgStore {
         let id = Uuid::now_v7();
         let mut tx = self.pool.begin().await?;
         write_rule_row(&mut tx, id, dataset_id, definition, RowWrite::Insert).await?;
-        check_constraint_if_enabled(&mut tx, dataset_id, definition, program).await?;
+        check_constraint_if_enabled(&mut tx, self, dataset_id, definition, program).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -298,7 +299,8 @@ impl PgStore {
         )
         .await?;
         if enabling || new_expression {
-            check_constraint_if_enabled(&mut tx, current.dataset_id, &definition, program).await?;
+            check_constraint_if_enabled(&mut tx, self, current.dataset_id, &definition, program)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -382,6 +384,7 @@ async fn write_rule_row(
 
 async fn check_constraint_if_enabled(
     conn: &mut PgConnection,
+    store: &PgStore,
     dataset_id: Uuid,
     definition: &AttributeRuleDefinition,
     program: Program,
@@ -390,7 +393,7 @@ async fn check_constraint_if_enabled(
         return Ok(());
     }
     let rule = LoadedRule::new(definition, program).map_err(StoreError::Invalid)?;
-    let violations = check_stored_features(conn, dataset_id, rule).await?;
+    let violations = check_stored_features(conn, store, dataset_id, rule).await?;
     if !violations.is_empty() {
         return Err(stored_features_conflict(&violations));
     }
@@ -444,6 +447,13 @@ impl LoadedRule {
     }
 }
 
+pub(crate) struct RuleRun<'a> {
+    pub store: &'a PgStore,
+    pub branch_id: Uuid,
+    pub now: OffsetDateTime,
+    pub hidden_feature: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CalculationRules {
     Run,
@@ -473,13 +483,17 @@ pub(crate) fn native_from_columns(
 pub(crate) struct DatasetAttributeRules {
     rules: Vec<LoadedRule>,
     subtype_field: Option<String>,
-    class: Arc<FeatureClass>,
+    pub class: Arc<FeatureClass>,
     crs: Crs,
     // None for EPSG:4326, which needs no transform
-    projection: Option<Projection>,
+    pub projection: Option<Projection>,
+    pub project_id: Option<Uuid>,
 }
 
-async fn dataset_crs(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Crs, StoreError> {
+pub(crate) async fn dataset_crs(
+    conn: &mut PgConnection,
+    dataset_id: Uuid,
+) -> Result<Crs, StoreError> {
     let row = sqlx::query("SELECT native_srid, native_crs_wkt FROM datasets WHERE id = $1")
         .bind(dataset_id)
         .fetch_one(&mut *conn)
@@ -538,7 +552,28 @@ async fn rule_context(
         (_, true) | (Crs::Epsg(4326), _) => None,
         (crs, false) => Some(Projection::of(crs)?),
     };
-    let class = FeatureClass {
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT project_id FROM datasets WHERE id = $1")
+            .bind(dataset_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(DatasetAttributeRules {
+        rules,
+        subtype_field: write_rules.subtypes.as_ref().map(|s| s.field.clone()),
+        class: Arc::new(feature_class(dataset_id, write_rules, &crs)),
+        crs,
+        projection,
+        project_id,
+    })
+}
+
+pub(crate) fn feature_class(
+    dataset_id: Uuid,
+    write_rules: &DatasetWriteRules,
+    crs: &Crs,
+) -> FeatureClass {
+    FeatureClass {
+        dataset_id,
         fields: write_rules
             .schema
             .as_ref()
@@ -547,15 +582,8 @@ async fn rule_context(
         domains: write_rules.domains.clone(),
         subtypes: write_rules.subtypes.clone(),
         geometry_type: write_rules.geometry_type,
-        spatial_reference: spatial_reference(&crs),
-    };
-    Ok(DatasetAttributeRules {
-        rules,
-        subtype_field: write_rules.subtypes.as_ref().map(|s| s.field.clone()),
-        class: Arc::new(class),
-        crs,
-        projection,
-    })
+        spatial_reference: spatial_reference(crs),
+    }
 }
 
 fn property<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
@@ -578,7 +606,7 @@ impl DatasetAttributeRules {
         self.rules.is_empty()
     }
 
-    fn geometry(&self, state: &FeatureState<'_>) -> Result<Option<Geometry>, String> {
+    pub fn geometry(&self, state: &FeatureState<'_>) -> Result<Option<Geometry>, String> {
         let wkb = match (state.native, state.geometry_wkb) {
             (Some(native), _) if self.crs.names_native(native.srid(), native.crs_wkt()) => {
                 native.wkb().to_vec()
@@ -646,15 +674,17 @@ impl DatasetAttributeRules {
         }
     }
 
-    async fn run(
+    async fn evaluate_rule(
         &self,
         conn: &mut PgConnection,
         rule: &LoadedRule,
+        run: &RuleRun<'_>,
         globals: &Globals,
     ) -> Result<ArcadeValue, String> {
         let mut host = ArcadeHost {
             conn,
-            projection: self.projection.as_ref(),
+            rules: self,
+            run,
         };
         evaluate(&rule.program, globals, &mut host)
             .await
@@ -663,17 +693,22 @@ impl DatasetAttributeRules {
 
     fn globals(
         &self,
-        now: OffsetDateTime,
+        run: &RuleRun<'_>,
         operation: VersionOperation,
         feature: ArcadeValue,
         original: ArcadeValue,
     ) -> Globals {
+        let own_features = FeatureSetQuery::every_feature(Arc::new(FeatureSetSource {
+            class: self.class.clone(),
+            branch_id: run.branch_id,
+            hidden_feature: run.hidden_feature,
+        }));
         let edit_type = match operation {
             VersionOperation::Insert => "INSERT",
             VersionOperation::Update => "UPDATE",
             VersionOperation::Delete => "DELETE",
         };
-        Globals::new(now)
+        Globals::new(run.now)
             .with("$feature", feature)
             .with("$originalfeature", original)
             .with(
@@ -683,6 +718,11 @@ impl DatasetAttributeRules {
                     ("editTag".into(), ArcadeValue::text("")),
                 ]),
             )
+            .with(
+                "$featureset",
+                ArcadeValue::FeatureSet(Arc::new(FeatureSet::Query(own_features))),
+            )
+            .with("$datastore", ArcadeValue::Datastore)
     }
 
     fn parent_feature(
@@ -730,7 +770,7 @@ impl DatasetAttributeRules {
     pub async fn calculate(
         &self,
         conn: &mut PgConnection,
-        now: OffsetDateTime,
+        run: &RuleRun<'_>,
         version: &mut ResolvedVersion,
         parent: Option<&ParentVersion>,
         sent_properties: Option<&Value>,
@@ -751,7 +791,7 @@ impl DatasetAttributeRules {
                 violations.push(rule.violation(version.feature_id, message));
                 continue;
             }
-            let outcome = match self.evaluate_on(conn, rule, now, version, parent).await {
+            let outcome = match self.evaluate_on(conn, rule, run, version, parent).await {
                 Ok(value) => rule_result::calculation(value).map_err(|e| e.to_string()),
                 Err(message) => Err(message),
             };
@@ -772,14 +812,14 @@ impl DatasetAttributeRules {
         &self,
         conn: &mut PgConnection,
         rule: &LoadedRule,
-        now: OffsetDateTime,
+        run: &RuleRun<'_>,
         version: &ResolvedVersion,
         parent: Option<&ParentVersion>,
     ) -> Result<ArcadeValue, String> {
         let feature = self.current_feature(version, parent)?;
         let original = self.parent_feature(version.feature_id, parent)?;
-        let globals = self.globals(now, version.operation, feature, original);
-        self.run(conn, rule, &globals).await
+        let globals = self.globals(run, version.operation, feature, original);
+        self.evaluate_rule(conn, rule, run, &globals).await
     }
 
     fn edited_calculated_field(
@@ -887,7 +927,7 @@ impl DatasetAttributeRules {
     pub async fn constrain(
         &self,
         conn: &mut PgConnection,
-        now: OffsetDateTime,
+        run: &RuleRun<'_>,
         version: &ResolvedVersion,
         parent: Option<&ParentVersion>,
     ) -> Result<Vec<ValidationError>, StoreError> {
@@ -901,7 +941,7 @@ impl DatasetAttributeRules {
             if !self.applies(rule, version.operation, properties, parent) {
                 continue;
             }
-            let outcome = match self.evaluate_on(conn, rule, now, version, parent).await {
+            let outcome = match self.evaluate_on(conn, rule, run, version, parent).await {
                 Ok(value) => rule_result::constraint(value).map_err(|e| e.to_string()),
                 Err(message) => Err(message),
             };
@@ -923,6 +963,7 @@ impl DatasetAttributeRules {
 
 async fn check_stored_features(
     conn: &mut PgConnection,
+    store: &PgStore,
     dataset_id: Uuid,
     rule: LoadedRule,
 ) -> Result<Vec<BranchViolation>, StoreError> {
@@ -978,15 +1019,26 @@ async fn check_stored_features(
             {
                 continue;
             }
+            // an insert's rules run before its version is stored, so they never read it
+            let hidden_feature = match operation {
+                VersionOperation::Insert => Some(feature_id),
+                _ => None,
+            };
+            let run = RuleRun {
+                store,
+                branch_id,
+                now,
+                hidden_feature,
+            };
             let outcome = match context.feature(&state) {
                 Ok(feature) => {
                     let original = match operation {
                         VersionOperation::Update => feature.clone(),
                         _ => ArcadeValue::Null,
                     };
-                    let globals = context.globals(now, operation, feature, original);
+                    let globals = context.globals(&run, operation, feature, original);
                     context
-                        .run(conn, rule, &globals)
+                        .evaluate_rule(conn, rule, &run, &globals)
                         .await
                         .and_then(|value| rule_result::constraint(value).map_err(|e| e.to_string()))
                 }

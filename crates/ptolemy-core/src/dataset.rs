@@ -34,6 +34,8 @@ pub struct Dataset {
     pub native_srid: Option<i32>,
     #[serde(default)]
     pub native_crs_wkt: Option<String>,
+    #[serde(default)]
+    pub source_catalog_id: Option<Uuid>,
 }
 
 /// Who may read a dataset's content. `Private` is enforced only when auth is

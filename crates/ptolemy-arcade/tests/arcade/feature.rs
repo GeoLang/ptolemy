@@ -49,6 +49,7 @@ fn pole(kind: i64, material: i64) -> Value {
         domain_assignments: assignments,
     };
     let class = FeatureClass {
+        dataset_id: Uuid::nil(),
         fields,
         domains: vec![all_materials, steel_only.clone()],
         subtypes: Some(Subtypes {

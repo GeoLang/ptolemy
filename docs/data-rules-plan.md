@@ -1041,35 +1041,35 @@ service layer. `GET /api/v1/datasets/{id}` returns it.
 
 ### Parts
 
-- [ ] `esri_sql` moved out of the ArcGIS facade, with `@name` binding.
-- [ ] `FeatureSetQuery` and its SQL.
-- [ ] `$featureSet`, `$datastore`, lookup by catalogue id or name, and the
+- [x] `esri_sql` moved out of the ArcGIS facade, with `@name` binding.
+- [x] `FeatureSetQuery` and its SQL.
+- [x] `$featureSet`, `$datastore`, lookup by catalogue id or name, and the
       other dataset's `main`.
-- [ ] Relationship reads.
-- [ ] Migration 048 and `source_catalog_id` on the dataset routes.
-- [ ] `docs/reference.md`: FeatureSet functions, which branch each reads,
+- [x] Relationship reads.
+- [x] Migration 048 and `source_catalog_id` on the dataset routes.
+- [x] `docs/reference.md`: FeatureSet functions, which branch each reads,
       and `source_catalog_id`.
 
 ### Tests
 
 In `api_integration.rs`:
 
-- [ ] A constraint rule `Count(Filter($featureSet, "asset_id = @id")) == 0`
+- [x] A constraint rule `Count(Filter($featureSet, "asset_id = @id")) == 0`
       refuses a duplicate, and a value with a quote in it reads as one
       string.
-- [ ] A calculation rule reads a feature inserted earlier in the same commit.
-- [ ] A rule committed on `dev` of one dataset reads `main` of another, and
+- [x] A calculation rule reads a feature inserted earlier in the same commit.
+- [x] A rule committed on `dev` of one dataset reads `main` of another, and
       does not see a feature that exists only on the other dataset's `dev`.
       Another dataset with no `main` refuses the write.
-- [ ] `FeatureSetByName` finds a dataset by `source_catalog_id` and by name.
-- [ ] A check over two datasets: a rule on the first reads an insert the same
+- [x] `FeatureSetByName` finds a dataset by `source_catalog_id` and by name.
+- [x] A check over two datasets: a rule on the first reads an insert the same
       check makes to the second's `main`.
-- [ ] `Intersects(FeatureSetByName($datastore, "lines"), Geometry($feature))`
+- [x] `Intersects(FeatureSetByName($datastore, "lines"), Geometry($feature))`
       gates a point insert.
-- [ ] A dataset outside the project is not found through `$datastore`.
-- [ ] An external dataset is read.
-- [ ] `FeatureSetByRelationshipName` reads related rows.
-- [ ] The existing ArcGIS `where` and `orderByFields` tests pass after the
+- [x] A dataset outside the project is not found through `$datastore`.
+- [x] An external dataset is read.
+- [x] `FeatureSetByRelationshipName` reads related rows.
+- [x] The existing ArcGIS `where` and `orderByFields` tests pass after the
       move.
 
 ## Stage 5: validation rules, batch calculation rules and the error store

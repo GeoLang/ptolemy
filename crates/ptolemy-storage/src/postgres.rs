@@ -353,8 +353,8 @@ impl PgStore {
         sqlx::query(
             "INSERT INTO datasets (id, name, srid, geometry_type, created_at, created_by,
                                    external_table, external_id_column, external_geometry_column,
-                                   visibility, native_srid, native_crs_wkt)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                                   visibility, native_srid, native_crs_wkt, source_catalog_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(ds.id)
         .bind(&ds.name)
@@ -368,6 +368,7 @@ impl PgStore {
         .bind(ds.visibility.as_str())
         .bind(ds.native_srid)
         .bind(&ds.native_crs_wkt)
+        .bind(ds.source_catalog_id)
         .execute(&mut *tx)
         .await
         .map_err(|error| dataset_insert_error(error, &ds.name))?;
@@ -401,8 +402,8 @@ impl PgStore {
         sqlx::query(
             "INSERT INTO datasets (id, name, srid, geometry_type, created_at, created_by,
                                    external_table, external_id_column, external_geometry_column,
-                                   visibility)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                                   visibility, source_catalog_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(ds.id)
         .bind(&ds.name)
@@ -414,6 +415,7 @@ impl PgStore {
         .bind(table.id_column())
         .bind(table.geometry_column())
         .bind(ds.visibility.as_str())
+        .bind(ds.source_catalog_id)
         .execute(&mut *tx)
         .await
         .map_err(|error| dataset_insert_error(error, &ds.name))?;
@@ -700,7 +702,7 @@ impl PgStore {
         let row = sqlx::query(
             "SELECT id, name, srid, geometry_type, created_at, created_by,
                     external_table, external_id_column, external_geometry_column, visibility,
-                    project_id, native_srid, native_crs_wkt
+                    project_id, native_srid, native_crs_wkt, source_catalog_id
              FROM datasets WHERE id = $1",
         )
         .bind(id)
@@ -718,7 +720,8 @@ impl PgStore {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT d.id, d.name, d.srid, d.geometry_type, d.created_at, d.created_by,
                     d.external_table, d.external_id_column, d.external_geometry_column,
-                    d.visibility, d.project_id, d.native_srid, d.native_crs_wkt
+                    d.visibility, d.project_id, d.native_srid, d.native_crs_wkt,
+                    d.source_catalog_id
              FROM datasets d WHERE {visible} ORDER BY d.name"
         )))
         .bind(reader.bypass)
@@ -1246,7 +1249,7 @@ impl PgStore {
         )
         .await?;
         let violations =
-            apply_operations(&mut tx, &changeset, operations, calculation_rules).await?;
+            apply_operations(&mut tx, self, &changeset, operations, calculation_rules).await?;
         if !violations.is_empty() {
             return Err(StoreError::RuleViolations(violations));
         }
@@ -3649,6 +3652,16 @@ fn dataset_insert_error(error: sqlx::Error, name: &str) -> StoreError {
     if name_taken {
         return StoreError::AlreadyExists(format!("dataset name {name:?} is taken"));
     }
+    let catalog_id_taken = matches!(
+        &error,
+        sqlx::Error::Database(database_error)
+            if database_error.constraint() == Some("datasets_source_catalog_id_key")
+    );
+    if catalog_id_taken {
+        return StoreError::AlreadyExists(
+            "another dataset already has this source_catalog_id".into(),
+        );
+    }
     StoreError::Db(error)
 }
 
@@ -4038,6 +4051,7 @@ fn dataset_from_row(row: sqlx::postgres::PgRow) -> Result<Dataset, StoreError> {
         project_id: row.get("project_id"),
         native_srid: row.get("native_srid"),
         native_crs_wkt: row.get("native_crs_wkt"),
+        source_catalog_id: row.get("source_catalog_id"),
     })
 }
 

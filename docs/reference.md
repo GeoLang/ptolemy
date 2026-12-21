@@ -478,6 +478,11 @@ A missing one answers 422 and an unknown one answers 400.
 the CRS attribute rules compute in. Neither means EPSG:4326. `srid` keeps its
 meaning.
 
+`source_catalog_id` is the UUID of the class the dataset was loaded from: the
+`GDB_Items` UUID of a geodatabase class, or the `catalogID` of a service
+layer. It is unique across datasets, and `FeatureSetByName` finds a dataset by
+it. `GET /api/v1/datasets/{id}` returns it.
+
 A domain is `coded_value` (`coded_values` as `[{"code", "name"}]`) or `range`
 (`range_min` and `range_max`, or `range_min_date` and `range_max_date` for a
 `date` domain). Integer and float codes compare as numbers. A field's domain is
@@ -588,6 +593,8 @@ a value other than the stored one. Validation rules never run on a write.
 | `$originalFeature` | the stored feature on update and delete, null on insert |
 | `$editcontext.editType` | `INSERT`, `UPDATE` or `DELETE` |
 | `$editcontext.editTag` | `""` |
+| `$featureSet` | the feature's own dataset on the branch being written |
+| `$datastore` | the datasets in the rule dataset's project, or the rule dataset alone when it is in none |
 
 Feature attributes are the feature's properties, read without regard to case.
 Reading a property the feature does not have raises, so use `?.` or
@@ -619,6 +626,35 @@ functions compute on the ellipsoid. A geometry a calculation rule returns is
 stored as the native geometry and transformed to EPSG:4326. Each geometry
 function runs as one PostGIS statement.
 
+A FeatureSet read runs on the write's transaction. The rule's own dataset is
+read on the branch being written, with the write's earlier operations applied:
+a rule sees the features inserted before it in the same commit, and the feature
+it runs on in its stored state, or not at all on insert. Any other dataset is
+read on its `main`, whatever branch the rule's dataset is written on, and a
+dataset with no `main` refuses the write. A check also sees its own edits to
+another dataset's `main`. An external dataset is read through the external
+pool, outside the transaction. When a new constraint rule is checked over
+stored features as an insert, `$featureSet` leaves out the feature being
+checked, as a real insert does.
+
+`FeatureSetByName($datastore, title, fields, includeGeometry)` finds the
+dataset by `source_catalog_id` when the title is a UUID in braces, as ArcGIS
+writes it, and by name otherwise. `FeatureSetByRelationshipName($feature,
+name, fields, includeGeometry)` finds the relationship class by name with the
+feature's dataset on either side. From the origin side it reads the
+destination rows whose `origin_foreign_key` property equals the feature's
+`origin_primary_key`, and from the destination side the origin row the other
+way round. A key of `id` is the feature id.
+
+`Filter` takes an SQL-92 condition in the grammar of the ArcGIS `where`
+parameter, and `@name` in it binds the Arcade variable of that name as one
+value, so `Filter($featureSet, "asset_id = @id")` with `var id =
+$feature.asset_id` is safe whatever the id holds. `OrderBy` takes
+`field [ASC|DESC], ...`. `Filter`, `FilterBySubtypeCode`, `OrderBy`, `Top` and
+the spatial functions run no SQL. `First`, `Count`, `Distinct`, the statistics
+and `for` loops each run one statement. A spatial function given a FeatureSet
+compares in EPSG:4326, after transforming the geometry from the native CRS.
+
 `"skip_calculation_rules": true` on a commit or a check skips the calculation
 rules and keeps the values sent, for deltas ArcGIS already calculated. It needs
 the `ptolemy:arcgis-delta` scope, see
@@ -636,12 +672,12 @@ The Arcade subset, from Esri's
 | Array | All, Any, Array, Back, Count, DefaultValue, Distinct, Erase, Filter, First, Front, HasValue, Includes, IndexOf, Insert, Map, None, Pop, Push, Reduce, Resize, Reverse, Slice, Sort, Splice, Top | none |
 | Dictionary | Count, DefaultValue, Dictionary, Erase, FromJSON, GetKeys, GetValues, HasKey, HasValue, Insert | none |
 | Feature | DefaultValue, Domain, DomainCode, DomainName, Expects, Feature, HasKey, HasValue, Schema, SubtypeCode, SubtypeName, Subtypes | FeatureInFilter, GdbVersion, TimeReceived |
+| FeatureSet | FeatureSetByName, FeatureSetByRelationshipName, Filter, FilterBySubtypeCode, OrderBy, Top, First, Count, Distinct, Sum, Min, Max, Average, Mean, Stdev, Variance, Intersects, Contains, Within, Touches, Crosses, Overlaps, EnvelopeIntersects, Expects, and Schema, Domain, DomainName, DomainCode and Subtypes of a FeatureSet | FeatureSetById, FeatureSetByAssociation, FeatureSetByRelationshipClass, FeatureSetByPortalItem, FeatureSet, GetFeatureSet, GetFeatureSetInfo, GroupBy, GdbVersion, GetUser, Attachments |
 | Geometry | Angle, Area, AreaGeodetic, Bearing, Buffer, BufferGeodetic, Centroid, Clip, Contains, ConvexHull, Crosses, Cut, Densify, DensifyGeodetic, Difference, Disjoint, Distance, DistanceGeodetic, EnvelopeIntersects, Equals, Extent, Generalize, Geometry, Intersection, Intersects, IsSelfIntersecting, IsSimple, Length, LengthGeodetic, MultiPartToSinglePart, Multipoint, Overlaps, Point, Polygon, Polyline, Relate, Simplify, SymmetricDifference, Touches, Union, Within | ConvertDirection, DistanceToCoordinate, Length3D, MeasureToCoordinate, NearestCoordinate, NearestVertex, Offset, PointToCoordinate, RingIsClockwise, Rotate, SetGeometry |
 
-The FeatureSet, Debugging, Enterprise, AI, Portal, Track, Knowledge graph,
-Pixel and Voxel families are left out, as are the Database bundle
-(`NextSequenceValue`), `$datastore` and `$featureSet`. So are the Attachment,
-Portal, KnowledgeGraph, Pixel and Voxel types.
+The Debugging, Enterprise, AI, Portal, Track, Knowledge graph, Pixel and Voxel
+families are left out, as is the Database bundle (`NextSequenceValue`). So are
+the Attachment, Portal, KnowledgeGraph, Pixel and Voxel types.
 
 Where the subset differs from ArcGIS:
 
@@ -662,6 +698,12 @@ Where the subset differs from ArcGIS:
 - `Do` in a date pattern is the day followed by `o`. Esri prints `Do`.
 - A geometry in another spatial reference than the dataset's is not refused,
   where Esri's executor refuses one that differs from its own.
+- The statistics of a FeatureSet take a field name of a numeric field. An SQL
+  expression in its place is refused, and so is any field of a dataset with no
+  schema, whose properties all read as text.
+- `Distinct` reads its rows when it is called. Its answer takes `Count`,
+  `First`, `Top` and `for` loops, and the other FeatureSet functions refuse it.
+- `Expects` requests nothing: every attribute is always read.
 
 ## Audit log
 

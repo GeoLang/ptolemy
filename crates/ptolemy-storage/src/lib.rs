@@ -6,6 +6,7 @@ pub mod analyze;
 mod arcade_host;
 pub mod attribute_rules;
 mod crs;
+pub mod esri_sql;
 pub mod grant;
 pub mod permission;
 pub mod postgres;

@@ -26,9 +26,11 @@ use std::cell::RefCell;
 
 use serde_json::Value;
 
-use super::column::{Cell, Column, Out, Read, alias_at};
-use super::where_clause::Columns;
-use super::{Bind, Field, Kind, Layer, shown};
+use ptolemy_storage::esri_sql::column::{Cell, Column, Out, Read, alias_at};
+use ptolemy_storage::esri_sql::where_clause::Columns;
+use ptolemy_storage::esri_sql::{Bind, Field, Kind, shown};
+
+use super::Layer;
 
 /// The most statistics one request may ask for. A dashboard asks for a handful;
 /// this is only here so a list cannot be a way to make the server build something
@@ -572,6 +574,7 @@ fn identifier(name: &str) -> bool {
 mod tests {
     use super::super::Oid;
     use super::*;
+    use ptolemy_storage::esri_sql::where_clause;
     use uuid::Uuid;
 
     fn field(name: &str, kind: Kind) -> Field {
@@ -839,8 +842,8 @@ mod tests {
         let held = parse(raw, groups, &layer).unwrap_or_else(|e| panic!("{raw}: {e}"));
         assert_eq!(held.aliases().len(), held.outputs.len());
         let columns = held.having(&layer);
-        let predicate = super::super::where_clause::parse(clause, &columns)
-            .unwrap_or_else(|e| panic!("{clause}: {e}"));
+        let predicate =
+            where_clause::parse(clause, &columns, &[]).unwrap_or_else(|e| panic!("{clause}: {e}"));
         let mut next = 2;
         let mut binds = Vec::new();
         // the order a query renders them in: the answer's own columns, then the
@@ -859,7 +862,7 @@ mod tests {
     fn having_refusal(raw: &str, groups: Option<&str>, clause: &str) -> String {
         let layer = layer();
         let held = parse(raw, groups, &layer).unwrap_or_else(|e| panic!("{raw}: {e}"));
-        match super::super::where_clause::parse(clause, &held.having(&layer)) {
+        match where_clause::parse(clause, &held.having(&layer), &[]) {
             Ok(_) => panic!("'{clause}' was accepted"),
             Err(why) => why,
         }
@@ -1163,7 +1166,7 @@ mod tests {
             .map(|name| format!("AVG({name}) > 0"))
             .collect::<Vec<_>>()
             .join(" AND ");
-        let why = match super::super::where_clause::parse(&clause, &columns) {
+        let why = match where_clause::parse(&clause, &columns, &[]) {
             Ok(_) => panic!("{} aggregates were accepted", names.len()),
             Err(why) => why,
         };
@@ -1197,7 +1200,7 @@ mod tests {
         let check = |clause: &str| {
             // one resolver per clause, as a query builds one per request
             let columns = held.having(&layer);
-            if let Ok(predicate) = super::super::where_clause::parse(clause, &columns) {
+            if let Ok(predicate) = where_clause::parse(clause, &columns, &[]) {
                 let mut next = 2;
                 let mut binds = Vec::new();
                 let extra = columns.extra_sql(&mut next, &mut binds);
