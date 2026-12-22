@@ -36,9 +36,6 @@ const INVITATION_ACCEPT_PATH: &str = "/api/v1/invitations/accept";
 /// routes refuse a tool token.
 const DATASET_PROJECT_PATH: &str = "/api/v1/datasets/{id}/project";
 
-/// Shortest HS256 secret we accept, matching collecta.
-pub const MIN_SECRET_LEN: usize = 32;
-
 /// The ArcGIS FeatureServer frontend's root. Every route under it reads except
 /// `applyEdits` and the three attachment writes, which are gated like any other
 /// write. `extractChanges` and its two job routes read the branch's changesets,
@@ -529,20 +526,15 @@ impl AuthConfig {
             return Ok(Self::disabled());
         }
 
-        let secret = secret.unwrap_or_default();
-        if secret.is_empty() {
+        let Some(secret) = secret else {
             return Err(
                 "PLATFORM_JWT_SECRET is not set. Set it to 32+ random bytes shared with the other \
                  platform services, or set PTOLEMY_AUTH_DISABLED=true to run without auth."
                     .into(),
             );
-        }
-        if secret.len() < MIN_SECRET_LEN {
-            return Err(format!(
-                "PLATFORM_JWT_SECRET is {} bytes, need at least {MIN_SECRET_LEN}",
-                secret.len()
-            ));
-        }
+        };
+        platform_auth::check_signing_secret("PLATFORM_JWT_SECRET", secret)
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             secret: secret.to_string(),
             enabled: true,
@@ -1112,7 +1104,7 @@ mod tests {
     #[test]
     fn empty_or_blank_secret_verifies_no_token() {
         assert!(verified_jwt_caller(&forged_admin_token(SECRET), SECRET).is_some());
-        let blank = " ".repeat(MIN_SECRET_LEN);
+        let blank = " ".repeat(32);
         for secret in ["", blank.as_str()] {
             assert!(verified_jwt_caller(&forged_admin_token(secret), secret).is_none());
         }
@@ -1122,7 +1114,16 @@ mod tests {
     fn resolve_rejects_missing_secret() {
         let err = AuthConfig::resolve(None, false).unwrap_err();
         assert!(err.contains("PLATFORM_JWT_SECRET is not set"));
-        assert!(AuthConfig::resolve(Some(""), false).is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_blank_secret() {
+        for blank in ["", " ".repeat(32).as_str()] {
+            assert_eq!(
+                AuthConfig::resolve(Some(blank), false).unwrap_err(),
+                "PLATFORM_JWT_SECRET is empty or only whitespace"
+            );
+        }
     }
 
     #[test]

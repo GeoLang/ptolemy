@@ -63,6 +63,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-22: the server refuses to start when `PLATFORM_JWT_SECRET` is only
+  whitespace. 32 or more spaces were accepted, and then every token got 401.
 - 2026-12-22: **the error rows of a deleted feature are deleted by the next
   run**. Validate and calculate runs left them on the branch for good.
 - 2026-12-22: **the standalone Compose files start the server**. Their `command`

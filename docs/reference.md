@@ -76,10 +76,10 @@ docker run -p 3000:3000 \
   ghcr.io/geolang/ptolemy:master
 ```
 
-It refuses to start without `DATABASE_URL`, or without `PLATFORM_JWT_SECRET`
-unless `PTOLEMY_AUTH_DISABLED=true`. Wait on `/api/v1/readyz`, which answers
-once the database does, rather than `/api/v1/healthz`, which answers as soon as
-the process is up.
+It refuses to start without `DATABASE_URL`, or when `PLATFORM_JWT_SECRET` is
+unset, blank or under 32 bytes, unless `PTOLEMY_AUTH_DISABLED=true`. Wait on
+`/api/v1/readyz`, which answers once the database does, rather than
+`/api/v1/healthz`, which answers as soon as the process is up.
 
 Pair it with `postgis/postgis:16-3.4`. The first migration declares a PostGIS
 `geometry` column, so a database without PostGIS fails to migrate. A database
