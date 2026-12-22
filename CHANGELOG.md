@@ -9,6 +9,16 @@ All notable changes to this project will be documented in this file.
 - 2026-12-22: `ptolemy api-key create` and `ptolemy api-key list` print the
   key's user id, `apikey:<row id>`, which is the `user_id` a grant takes.
 
+### Changed
+
+- 2026-12-22: **a new dataset is private** unless the request sends
+  `"visibility": "public"`. It was public. `ptolemy dataset create` makes a
+  private dataset too, grants `admin` on it to the user id in `--created-by`, and
+  takes `--public`. Migration 051 changes the column default. Existing datasets
+  keep their visibility.
+- 2026-12-22: **vector tiles are sent as `private` with `Vary: Authorization`**, so
+  a shared cache or a signed-out browser does not serve a private dataset's tile.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

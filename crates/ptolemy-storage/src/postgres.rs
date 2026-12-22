@@ -343,10 +343,11 @@ impl PgStore {
     // ─── Dataset CRUD ───────────────────────────────────────────────
 
     /// Create a dataset. `grant_admin_to` is the verified creator identity when
-    /// auth is on: it gets an admin permission row in the same transaction, so a
-    /// dataset is never left with content but no owner. `None` (auth off) leaves
-    /// the dataset with no rows, and with auth on later such a dataset is
-    /// writable by instance admins only until one of them grants.
+    /// auth is on, or the owner the CLI names: it gets an admin permission row in
+    /// the same transaction, so a dataset is never left with content but no
+    /// owner. `None` (auth off) leaves the dataset with no rows, and with auth on
+    /// later such a dataset is writable, and readable when private, by instance
+    /// admins only until one of them grants.
     pub async fn create_dataset(
         &self,
         ds: &Dataset,

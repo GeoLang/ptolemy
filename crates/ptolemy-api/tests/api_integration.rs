@@ -5507,6 +5507,12 @@ fn new_dataset_body() -> Value {
     })
 }
 
+fn new_public_dataset_body() -> Value {
+    let mut body = new_dataset_body();
+    body["visibility"] = json!("public");
+    body
+}
+
 #[tokio::test]
 async fn test_auth_enabled_get_is_anonymous() {
     let app = setup_app_authed().await;
@@ -5765,7 +5771,7 @@ async fn create_dataset_authed(app: &axum::Router, admin: &str) -> String {
         "POST",
         "/api/v1/datasets",
         Some(admin),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -6586,7 +6592,8 @@ async fn test_authed_commit_author_is_token_subject() {
             "name": format!("audit_{}", Uuid::now_v7()),
             "geometry_type": "point",
             "srid": 4326,
-            "created_by": "someone-else"
+            "created_by": "someone-else",
+            "visibility": "public"
         })),
     )
     .await;
@@ -7026,7 +7033,7 @@ async fn seed_unowned_dataset(state: &AppState) -> (Uuid, Uuid) {
         created_at: time::OffsetDateTime::now_utc(),
         created_by: "legacy".into(),
         external: None,
-        visibility: Default::default(),
+        visibility: ptolemy_core::dataset::Visibility::Public,
         project_id: None,
         native_srid: None,
         native_crs_wkt: None,
@@ -7221,7 +7228,7 @@ async fn test_creator_owns_the_dataset_and_others_are_denied() {
         "POST",
         "/api/v1/datasets",
         Some(&creator),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -7443,6 +7450,156 @@ async fn test_features_at_time_geometry_is_wkb() {
 }
 
 // ─── Per-dataset read visibility ────────────────────────────────────
+
+async fn assert_new_dataset_is_private_to_carol(app: &axum::Router, creator: &str, body: Value) {
+    let carol = token_for_user("carol", Role::Editor);
+    let eve = token_for_user("eve", Role::Editor);
+    let (status, dataset) =
+        request_as(app, "POST", "/api/v1/datasets", Some(creator), Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    assert_eq!(dataset["visibility"], "private", "{dataset}");
+    let id = dataset["id"].as_str().unwrap();
+    let name = dataset["name"].as_str().unwrap();
+    let dataset_uri = format!("/api/v1/datasets/{id}");
+
+    for (who, token) in [("anonymous", None), ("another editor", Some(eve.as_str()))] {
+        let (status, body) = request_as(app, "GET", &dataset_uri, token, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{who}: {body}");
+        for uri in DATASET_LISTINGS {
+            assert!(
+                !listing_mentions(app, uri, token, id).await,
+                "{who} found the dataset in {uri}"
+            );
+        }
+        assert!(
+            !listing_mentions(app, "/arcgis/rest/services?f=json", token, name).await,
+            "{who} found the dataset in the ArcGIS services"
+        );
+    }
+
+    let (status, body) = request_as(app, "GET", &dataset_uri, Some(&carol), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (uri, needle) in [
+        ("/api/v1/datasets", id),
+        ("/api/v1/ogc/collections", id),
+        ("/api/v1/qgis/datasets", id),
+        ("/arcgis/rest/services?f=json", name),
+    ] {
+        assert!(
+            listing_mentions(app, uri, Some(&carol), needle).await,
+            "the creator did not find the dataset in {uri}"
+        );
+    }
+
+    let (status, body) = request_as(
+        app,
+        "POST",
+        &format!("{dataset_uri}/permissions"),
+        Some(&carol),
+        Some(json!({"user_id": "eve", "permission": "read", "granted_by": "carol"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = request_as(app, "GET", &dataset_uri, Some(&eve), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn test_new_dataset_is_private_to_its_creator() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let body = new_dataset_body();
+    let name = body["name"].clone();
+    assert_new_dataset_is_private_to_carol(&app, &carol, body).await;
+
+    let (_, datasets) = request_as(&app, "GET", "/api/v1/datasets", Some(&carol), None).await;
+    let dataset = datasets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dataset| dataset["name"] == name)
+        .unwrap();
+    let (status, branch) = request_as(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/datasets/{}/branches",
+            dataset["id"].as_str().unwrap()
+        ),
+        Some(&carol),
+        Some(json!({"name": "main", "created_by": "carol"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{branch}");
+    let branch_id = Uuid::parse_str(branch["id"].as_str().unwrap()).unwrap();
+    let (status, body) = commit_as(&app, branch_id, &carol).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn test_new_external_dataset_is_private_to_its_creator() {
+    let (app, state) = setup_app_authed_with_state().await;
+    create_external_fixture(&state).await;
+    let body = json!({
+        "name": format!("ext_{}", Uuid::now_v7()),
+        "created_by": "carol",
+        "geometry_type": "point",
+        "external_table": "ext_parcels",
+        "external_id_column": "parcel_id",
+        "external_geometry_column": "geom",
+    });
+    let carol_as_admin = token_for_user("carol", Role::Admin);
+    assert_new_dataset_is_private_to_carol(&app, &carol_as_admin, body).await;
+}
+
+#[tokio::test]
+async fn test_vector_tiles_are_not_cached_for_other_callers() {
+    let app = setup_app_authed().await;
+    let (dataset_id, branch_id, carol) = seed_private_dataset(&app).await;
+    for uri in [
+        format!("/api/v1/branches/{branch_id}/tiles/0/0/0"),
+        format!("/api/v1/datasets/{dataset_id}/tiles/WebMercatorQuad/0/0/0"),
+    ] {
+        let request = Request::builder()
+            .uri(&uri)
+            .header("authorization", format!("Bearer {carol}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let cache_control = response.headers()["cache-control"].to_str().unwrap();
+        assert!(
+            cache_control.starts_with("private,"),
+            "{uri}: {cache_control}"
+        );
+        // the cors layer adds its own vary header
+        let varies_by_token = response
+            .headers()
+            .get_all("vary")
+            .iter()
+            .any(|value| value.to_str().unwrap().contains("authorization"));
+        assert!(varies_by_token, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn test_dataset_created_with_auth_off_is_for_admins_once_auth_is_on() {
+    let (app, state) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let uri = format!("/api/v1/datasets/{dataset_id}");
+    let (status, body) = get_json(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let app = app_with_auth(state, AuthConfig::enabled(TEST_SECRET));
+    let creator = token_for_user("test", Role::Editor);
+    for token in [None, Some(creator.as_str())] {
+        let (status, body) = request_as(&app, "GET", &uri, token, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let root = token_for_user("root", Role::Admin);
+    let (status, body) = request_as(&app, "GET", &uri, Some(&root), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
 
 /// A private dataset owned by "carol", with one feature committed and the branch
 /// id of that content. Returns (dataset id, branch id, carol's token).
@@ -7680,7 +7837,7 @@ async fn test_public_dataset_reads_stay_anonymous() {
         "POST",
         "/api/v1/datasets",
         Some(&carol),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -7771,7 +7928,7 @@ async fn test_visibility_patch_needs_a_dataset_admin_grant() {
         "POST",
         "/api/v1/datasets",
         Some(&carol),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -8057,7 +8214,7 @@ async fn test_public_raster_reads_stay_anonymous() {
         "POST",
         "/api/v1/datasets",
         Some(&carol),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -8116,7 +8273,7 @@ async fn test_stac_search_collections_filter() {
             "POST",
             "/api/v1/datasets",
             Some(&carol),
-            Some(new_dataset_body()),
+            Some(new_public_dataset_body()),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -8578,7 +8735,7 @@ async fn seed_public_dataset(app: &axum::Router) -> (Uuid, Uuid, String) {
         "POST",
         "/api/v1/datasets",
         Some(&carol),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -9736,7 +9893,7 @@ async fn seed_owned_public_dataset(app: &axum::Router) -> (Uuid, String) {
         "POST",
         "/api/v1/datasets",
         Some(&carol),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -10051,7 +10208,7 @@ async fn test_dataset_admin_cannot_touch_another_dataset() {
         "POST",
         "/api/v1/datasets",
         Some(&frank),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{other}");
@@ -10373,7 +10530,7 @@ async fn test_public_datasets_stay_in_every_listing() {
         "POST",
         "/api/v1/datasets",
         Some(&carol),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -11514,7 +11671,7 @@ async fn test_dataset_attachment_upload_requires_write() {
         "POST",
         "/api/v1/datasets",
         Some(&editor),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -11870,7 +12027,7 @@ async fn owned_dataset(app: &axum::Router) -> (Uuid, Uuid, String) {
         "POST",
         "/api/v1/datasets",
         Some(&carol),
-        Some(new_dataset_body()),
+        Some(new_public_dataset_body()),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");
@@ -16455,7 +16612,7 @@ async fn owned_editable_layer(app: &axum::Router) -> (String, String, Uuid) {
         "/api/v1/datasets",
         Some(&carol),
         Some(json!({"name": name, "geometry_type": "point", "srid": 4326,
-                    "created_by": "carol"})),
+                    "created_by": "carol", "visibility": "public"})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dataset}");

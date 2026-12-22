@@ -12,7 +12,7 @@ echo ""
 echo "1. Creating dataset 'city_roads'..."
 DS=$(curl -s -X POST "$API/datasets" \
   -H "Content-Type: application/json" \
-  -d '{"name":"city_roads","srid":4326,"geometry_type":"linestring","created_by":"demo"}')
+  -d '{"name":"city_roads","srid":4326,"geometry_type":"linestring","created_by":"demo","visibility":"public"}')
 DS_ID=$(echo "$DS" | jq -r '.id')
 echo "   Dataset ID: $DS_ID"
 

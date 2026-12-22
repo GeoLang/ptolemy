@@ -608,7 +608,8 @@ async fn ogc_tile(
         StatusCode::OK,
         [
             ("content-type", "application/vnd.mapbox-vector-tile"),
-            ("cache-control", "public, max-age=3600"),
+            ("cache-control", "private, max-age=3600"),
+            ("vary", "authorization"),
         ],
         mvt,
     )

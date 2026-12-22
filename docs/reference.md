@@ -24,8 +24,9 @@ export PLATFORM_JWT_SECRET=$(openssl rand -hex 32)
 ```
 
 `serve` applies migrations before it binds `0.0.0.0:3000` (`--bind` changes
-it). The API is at `http://localhost:3000/api/v1`. Reads are anonymous and
-writes need a bearer token. `ptolemy api-key create dev --role admin` prints one.
+it). The API is at `http://localhost:3000/api/v1`. Public datasets can be read
+without a token, and everything else needs a bearer token.
+`ptolemy api-key create dev --role admin` prints one.
 
 The [published container](#container-image) can use an existing PostGIS
 database, including Neon. Set `DATABASE_URL` to that database's connection
@@ -271,8 +272,8 @@ EPSG:4326.
 column. Give that column an index, so a page stops reading once it is full.
 
 Every non-geometry column is published, and a `public` dataset is readable
-anonymously. Register a view that selects only the columns you want public, or
-register with `"visibility": "private"`.
+anonymously. Before you register with `"visibility": "public"`, make a view that
+selects only the columns you want public and register that.
 
 An ordinary GiST index on the geometry column is enough in any SRID. Spatial
 reads (bbox, intersects, within, vector tiles, OGC items and CQL2 spatial
@@ -375,14 +376,17 @@ push, branch creation, repair and compaction check:
 3. Otherwise the caller needs `write` or `admin` on the dataset, as a row or
    through its project.
 
-Denial is `403`. Creating a dataset with auth on grants its creator `admin`. A
-dataset with no rows and no project is writable by instance admins only.
+Denial is `403`. Creating a dataset with auth on grants its creator `admin`. So
+does `ptolemy dataset create`, to the user id in `--created-by`. A dataset
+created through the API with auth off gets no grant. A dataset with no rows and
+no project is writable by instance admins only, and readable by them only when
+it is private.
 Compute-only POSTs, such as geoprocessing, 3D, network analysis and similarity
 search, need the `editor` role and no grant.
 
 ### Dataset visibility
 
-Each dataset is `public` (the default) or `private`. Set it on create or with
+Each dataset is `private` (the default) or `public`. Set it on create or with
 `PATCH /api/v1/datasets/{id}` as an instance admin, a dataset admin or the
 project owner.
 
@@ -392,11 +396,8 @@ geoprocessing, analytics, sync pull and the vertical listings) needs an
 instance admin token, any grant on the dataset or one of its branches, or any
 role on its project. Otherwise it answers `404`, so ids cannot be probed.
 External datasets are covered the same way. Listings leave it out: `/api/v1/datasets`,
-`/api/v1/catalog/search`, `/api/v1/ogc/collections`, `/api/v1/stac/collections`
-and `/api/v1/qgis/datasets`.
-
-Raster tiles are not covered. `GET /api/v1/stac/search` returns tile ids and
-bounds from `raster_tiles` without naming a dataset.
+`/api/v1/catalog/search`, `/api/v1/ogc/collections`, `/api/v1/stac/collections`,
+`/api/v1/stac/search`, `/arcgis/rest/services` and `/api/v1/qgis/datasets`.
 
 ## Workspaces and projects
 
@@ -1271,6 +1272,10 @@ go before the subcommand and default to their environment variables.
 `export` writes a GeoJSON FeatureCollection to `--output` or stdout.
 `gpkg-export --branch <uuid> --output out.gpkg` writes a GeoPackage, with the
 layer named by `--layer` (`features` by default).
+
+`dataset create <name> --geometry-type polygon --created-by <user id>` makes a
+private dataset and grants that user `admin`. The user id is the token subject.
+Add `--public` to allow anonymous reads.
 
 ### Import
 

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use geo_types::{Coord, Geometry, LineString, MultiPolygon, Polygon};
 use geozero::{CoordDimensions, ToWkb};
 use ptolemy_core::branch::Branch;
-use ptolemy_core::dataset::{Dataset, GeometryType};
+use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
 use ptolemy_core::diff::DiffOp;
 use ptolemy_core::geoconvert::{ensure_geojson_is_wgs84, geojson_to_wkb, wkb_to_geojson};
 use ptolemy_storage::{PgStore, UserQuotas, api_key_subject, with_serving_settings};
@@ -224,9 +224,12 @@ enum DatasetCmd {
         /// Geometry type
         #[arg(long)]
         geometry_type: String,
-        /// Creator name
+        /// User id of the owner, who gets an admin grant on the dataset
         #[arg(long)]
         created_by: String,
+        /// Let anonymous callers read the dataset
+        #[arg(long)]
+        public: bool,
     },
     /// List all datasets
     List,
@@ -321,6 +324,7 @@ async fn main() -> anyhow::Result<()> {
                 srid,
                 geometry_type,
                 created_by,
+                public,
             } => {
                 let ds = Dataset {
                     id: Uuid::now_v7(),
@@ -331,15 +335,17 @@ async fn main() -> anyhow::Result<()> {
                     created_at: OffsetDateTime::now_utc(),
                     created_by,
                     external: None,
-                    visibility: Default::default(),
+                    visibility: if public {
+                        Visibility::Public
+                    } else {
+                        Visibility::Private
+                    },
                     project_id: None,
                     native_srid: None,
                     native_crs_wkt: None,
                     source_catalog_id: None,
                 };
-                // the CLI runs with database credentials, not a token: it is
-                // always unenforced and grants no creator row
-                store.create_dataset(&ds, None).await?;
+                store.create_dataset(&ds, Some(&ds.created_by)).await?;
                 println!("Created dataset '{}' ({})", name, ds.id);
             }
             DatasetCmd::List => {

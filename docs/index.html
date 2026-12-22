@@ -228,7 +228,7 @@
 <div class="card">
 <h3>Access</h3>
 <ul>
-<li>Dataset visibility: a private dataset answers 404 and is left out of listings for a caller with no grant</li>
+<li>Dataset visibility: a dataset is private unless created public, and a private one answers 404 and is left out of listings for a caller with no grant</li>
 <li>Webhooks, audit, metrics and PostGIS Topology need an admin token</li>
 <li>No multi-tenancy. One instance is one tenant</li>
 <li>No rate limiting. Put a proxy in front</li>
@@ -385,7 +385,6 @@
 <li>Catalog, collection and item routes declaring STAC 1.0.0</li>
 <li>A collection per raster catalog, an item per raster tile</li>
 <li>Spatial and temporal search</li>
-<li>Raster tiles are not covered by dataset visibility</li>
 </ul>
 </div>
 <div class="card">

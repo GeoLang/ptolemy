@@ -43,8 +43,8 @@ pub struct Dataset {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Visibility {
-    #[default]
     Public,
+    #[default]
     Private,
 }
 

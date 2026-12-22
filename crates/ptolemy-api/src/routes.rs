@@ -133,8 +133,8 @@ struct CreateDatasetRequest {
     external_id_column: Option<String>,
     #[serde(default)]
     external_geometry_column: Option<String>,
-    /// `public` (default) keeps anonymous reads; `private` limits reads to
-    /// callers holding a permission row on the dataset or one of its branches.
+    /// `private` (default) limits reads to callers holding a permission row on
+    /// the dataset or one of its branches; `public` allows anonymous reads.
     #[serde(default)]
     visibility: Option<String>,
     #[serde(default)]
@@ -557,7 +557,8 @@ async fn mvt_tile(
         StatusCode::OK,
         [
             ("content-type", "application/vnd.mapbox-vector-tile"),
-            ("cache-control", "public, max-age=300"),
+            ("cache-control", "private, max-age=300"),
+            ("vary", "authorization"),
         ],
         tile_data,
     )
@@ -928,10 +929,9 @@ impl IntoResponse for AppError {
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
-/// Absent means public, matching the column default.
 fn parse_visibility(s: Option<&str>) -> Result<Visibility, AppError> {
     match s {
-        None => Ok(Visibility::Public),
+        None => Ok(Visibility::default()),
         Some(v) => Visibility::parse(v).ok_or_else(|| {
             AppError::BadRequest(format!(
                 "invalid visibility: '{v}'. Must be 'public' or 'private'"

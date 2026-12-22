@@ -20,6 +20,7 @@ PARCELS=$(curl -sf -X POST "$API/datasets" \
   -d '{
     "name": "parcels",
     "geometry_type": "polygon",
+    "visibility": "public",
     "schema": {
       "apn": "string",
       "address": "string",
@@ -45,6 +46,7 @@ SALES=$(curl -sf -X POST "$API/datasets" \
   -d '{
     "name": "sales",
     "geometry_type": "point",
+    "visibility": "public",
     "schema": {
       "address": "string",
       "sale_date": "string",
@@ -68,6 +70,7 @@ ZONING=$(curl -sf -X POST "$API/datasets" \
   -d '{
     "name": "zoning",
     "geometry_type": "polygon",
+    "visibility": "public",
     "schema": {
       "zone_code": "string",
       "zone_name": "string",

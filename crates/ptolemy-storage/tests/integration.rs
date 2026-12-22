@@ -5,7 +5,7 @@
 //! Example: DATABASE_URL=postgres://postgres:postgres@localhost/ptolemy_test cargo test
 
 use ptolemy_core::branch::Branch;
-use ptolemy_core::dataset::{Dataset, GeometryType};
+use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
 use ptolemy_storage::permission::{Reader, Writer};
 use ptolemy_storage::postgres::{MergeResult, PgStore};
@@ -3250,6 +3250,16 @@ async fn migrate_carries_a_database_v0_1_0_left_without_a_ledger() {
     assert_eq!(ledger_version, latest);
     let carried = store.get_dataset(dataset_id).await.unwrap();
     assert_eq!(carried.name, "from v0.1.0");
+    assert_eq!(carried.visibility, Visibility::Public);
+
+    let new_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO datasets (id, name, created_by) VALUES ($1, 'after 051', 'upgrade')")
+        .bind(new_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let new = store.get_dataset(new_id).await.unwrap();
+    assert_eq!(new.visibility, Visibility::Private);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
