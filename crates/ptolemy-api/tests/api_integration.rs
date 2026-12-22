@@ -8019,8 +8019,8 @@ async fn test_auth_disabled_ignores_visibility() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// Three read handlers take the branch id in the request body, where the
-/// visibility layer cannot see it, so they check it themselves.
+/// `/surveys/compare` takes the branch id in the request body, where the
+/// visibility layer cannot see it, so it checks it itself.
 #[tokio::test]
 async fn test_body_scoped_reads_respect_visibility() {
     let app = setup_app_authed().await;
@@ -8028,33 +8028,14 @@ async fn test_body_scoped_reads_respect_visibility() {
     let eve = token_for_user("eve", Role::Editor);
     let feature = Uuid::now_v7();
 
-    let calls: Vec<(&str, Value)> = vec![
-        (
-            "/api/v1/parcels/split",
-            json!({
-                "branch_id": branch_id,
-                "feature_id": feature,
-                "line": [[0.0, 0.0], [1.0, 1.0]],
-                "author": "eve"
-            }),
-        ),
-        (
-            "/api/v1/parcels/merge",
-            json!({
-                "branch_id": branch_id,
-                "feature_ids": [feature, Uuid::now_v7()],
-                "author": "eve"
-            }),
-        ),
-        (
-            "/api/v1/surveys/compare",
-            json!({
-                "branch_id": branch_id,
-                "survey_a": feature,
-                "survey_b": Uuid::now_v7()
-            }),
-        ),
-    ];
+    let calls: Vec<(&str, Value)> = vec![(
+        "/api/v1/surveys/compare",
+        json!({
+            "branch_id": branch_id,
+            "survey_a": feature,
+            "survey_b": Uuid::now_v7()
+        }),
+    )];
 
     for (uri, body) in calls {
         let (status, resp) = request_as(&app, "POST", uri, Some(&eve), Some(body.clone())).await;
@@ -13198,7 +13179,7 @@ fn calls(args: &str, name: &str) -> bool {
 /// entry is either a POST that only computes, or grant management, which
 /// rbac.rs gates harder. Adding a route to this list is the only way to opt out,
 /// and it cannot be done from a request.
-const UNGATED_TEMPLATES: [&str; 50] = [
+const UNGATED_TEMPLATES: [&str; 48] = [
     // the FeatureServer's two queries take a POST body only because an object id
     // list is too long for a URL, and extractChanges takes one because the
     // generations it is asked about are JSON. They are the only ungated POSTs on
@@ -13247,8 +13228,6 @@ const UNGATED_TEMPLATES: [&str; 50] = [
     "/api/v1/networks/{id}/shortest-path",
     "/api/v1/networks/{id}/trace",
     "/api/v1/networks/{id}/tsp",
-    "/api/v1/parcels/merge",
-    "/api/v1/parcels/split",
     "/api/v1/pointclouds/{id}/profile",
     "/api/v1/pointclouds/{id}/query",
     "/api/v1/surveys/compare",

@@ -27,6 +27,12 @@ All notable changes to this project will be documented in this file.
   `q` must match, where the whole phrase had to. It takes a `bbox`, sorts by
   name and returns 200 rows at most.
 
+### Removed
+
+- 2026-12-22: `POST /api/v1/parcels/split` and `/parcels/merge`. They answered the
+  input geometry with a `split_queued` or `merge_queued` status and changed
+  nothing. `/branches/{id}/geoprocessing/split` and `/merge` compute the geometry.
+
 ### Fixed
 
 - 2026-12-22: the metadata and tag routes answer 404 for an unknown dataset id,

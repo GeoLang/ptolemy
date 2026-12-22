@@ -2,26 +2,24 @@
 // License, v. 3.0. If a copy of the AGPL was not distributed with this
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
-//! Real-estate domain endpoints: parcel search, comparable sales, and parcel editing.
+//! Real-estate domain endpoints: parcel search and comparable sales.
 
 use axum::{
     Json, Router,
     extract::{Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post},
+    routing::get,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{AppState, auth::Actor};
+use crate::AppState;
 
 pub fn real_estate_routes() -> Router<AppState> {
     Router::new()
         .route("/parcels/search", get(parcel_search))
         .route("/comps/search", get(comps_search))
-        .route("/parcels/split", post(parcel_split))
-        .route("/parcels/merge", post(parcel_merge))
 }
 
 // ─── Parcel Search ──────────────────────────────────────────────────
@@ -292,111 +290,6 @@ struct CompsSummary {
     median_price: f64,
     min_price: f64,
     max_price: f64,
-}
-
-// ─── Parcel Split ───────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ParcelSplitRequest {
-    branch_id: Uuid,
-    feature_id: Uuid,
-    /// Split line as [[x1,y1],[x2,y2]]
-    line: [[f64; 2]; 2],
-    #[allow(dead_code)]
-    author: String,
-}
-
-async fn parcel_split(
-    State(store): State<AppState>,
-    actor: Actor,
-    Json(req): Json<ParcelSplitRequest>,
-) -> Result<(StatusCode, Json<serde_json::Value>), RealEstateError> {
-    // the branch comes from the body, so the visibility layer cannot see it
-    crate::visibility::ensure_readable(&store, &actor, &[req.branch_id])
-        .await
-        .map_err(RealEstateError::Store)?;
-    // Get the feature
-    let features = store
-        .list_features_paginated(req.branch_id, None, 10000, None)
-        .await
-        .map_err(RealEstateError::Store)?;
-    let feature = features
-        .into_iter()
-        .find(|f| f.id == req.feature_id)
-        .ok_or_else(|| RealEstateError::BadRequest("feature not found".into()))?;
-
-    // Decode WKB to get polygon coordinates (simplified: assume WKB polygon)
-    let geom_hex = hex::encode(&feature.geometry_wkb);
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "split_queued",
-            "feature_id": req.feature_id,
-            "geometry_wkb_hex": geom_hex,
-            "split_line": req.line,
-            "message": "Use topoi parcel split for the actual geometry operation, then commit the two resulting polygons."
-        })),
-    ))
-}
-
-// ─── Parcel Merge ───────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ParcelMergeRequest {
-    branch_id: Uuid,
-    feature_ids: Vec<Uuid>,
-    #[allow(dead_code)]
-    author: String,
-}
-
-async fn parcel_merge(
-    State(store): State<AppState>,
-    actor: Actor,
-    Json(req): Json<ParcelMergeRequest>,
-) -> Result<(StatusCode, Json<serde_json::Value>), RealEstateError> {
-    // the branch comes from the body, so the visibility layer cannot see it
-    crate::visibility::ensure_readable(&store, &actor, &[req.branch_id])
-        .await
-        .map_err(RealEstateError::Store)?;
-    if req.feature_ids.len() < 2 {
-        return Err(RealEstateError::BadRequest(
-            "need at least 2 parcels to merge".into(),
-        ));
-    }
-
-    let features = store
-        .list_features_paginated(req.branch_id, None, 10000, None)
-        .await
-        .map_err(RealEstateError::Store)?;
-
-    let selected: Vec<_> = features
-        .into_iter()
-        .filter(|f| req.feature_ids.contains(&f.id))
-        .collect();
-
-    if selected.len() != req.feature_ids.len() {
-        return Err(RealEstateError::BadRequest(
-            "one or more features not found".into(),
-        ));
-    }
-
-    let hex_geoms: Vec<String> = selected
-        .iter()
-        .map(|f| hex::encode(&f.geometry_wkb))
-        .collect();
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "merge_queued",
-            "feature_ids": req.feature_ids,
-            "geometry_wkb_hexes": hex_geoms,
-            "message": "Use topoi parcel merge for the actual geometry operation, then commit the merged polygon."
-        })),
-    ))
 }
 
 // ─── Error ──────────────────────────────────────────────────────────

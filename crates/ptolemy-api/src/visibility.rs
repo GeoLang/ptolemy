@@ -472,8 +472,6 @@ mod tests {
             "/api/v1/branches/{id}/features/filter",
             "/api/v1/trajectories/{id}/simplify",
             "/api/v1/datasets/{id}/trajectories/nearest",
-            "/api/v1/parcels/split",
-            "/api/v1/parcels/merge",
             "/api/v1/surveys/compare",
             "/api/v1/coverage/simulate",
             "/api/v1/incidents/evacuate",

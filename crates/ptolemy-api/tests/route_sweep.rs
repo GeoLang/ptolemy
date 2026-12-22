@@ -462,14 +462,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"junction_ids":["{{features}}"]}"#,
     ),
     (
-        "POST /api/v1/parcels/merge",
-        r#"{"branch_id":"{{branches}}","feature_ids":["{{features}}"],"author":"sweep"}"#,
-    ),
-    (
-        "POST /api/v1/parcels/split",
-        r#"{"branch_id":"{{branches}}","feature_id":"{{features}}","line":[[0,0],[1,1]],"author":"sweep"}"#,
-    ),
-    (
         "POST /api/v1/pointclouds/{id}/patches",
         r#"{"bounds_wkb_hex":"0101000000000000000000F03F0000000000000040","num_points":1,"patch_hex":"00"}"#,
     ),

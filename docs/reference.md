@@ -1232,8 +1232,6 @@ are outside this codebase.
 | POST | `/api/v1/incidents/evacuate` | Danger-zone circle and the caller's assembly points by distance |
 | GET | `/api/v1/parcels/search` | Search a branch by bbox, apn, address or owner |
 | GET | `/api/v1/comps/search` | Comparable parcels within a radius of a point, nearest first |
-| POST | `/api/v1/parcels/split` | Answers the parcel geometry, does not split it |
-| POST | `/api/v1/parcels/merge` | Answers the parcels' geometries, does not merge them |
 
 A route that needs an extension answers `501` without it.
 
@@ -1286,7 +1284,6 @@ and MobilityDB routes.
 | Rate limiting | None. Put a proxy in front |
 | Feature locking | None. Use branches and the merge conflict flow |
 | Multi-tenancy | None. One instance is one tenant |
-| Parcel split and merge | `POST /api/v1/parcels/split` and `/parcels/merge` answer the input geometry as hex WKB and a message telling the caller to do it elsewhere. The geoprocessing `split` and `merge` routes do compute a geometry |
 | Pluggable storage backends | `DataStore` in `ptolemy-core` is implemented by `ptolemy-geopackage`, `ptolemy-mongodb` and `ptolemy-elasticsearch`, and no binary uses any of them. The server and CLI use `PgStore`, which does not implement it |
 
 ## CLI
