@@ -249,6 +249,29 @@ async fn record_finding(
     Ok(())
 }
 
+async fn record_findings(
+    conn: &mut PgConnection,
+    branch_id: Uuid,
+    rules: &[LoadedRule],
+    findings: &[Finding<'_>],
+) -> Result<(), StoreError> {
+    for finding in findings {
+        record_finding(conn, branch_id, finding).await?;
+    }
+    let rule_ids: Vec<Uuid> = rules.iter().map(|rule| rule.id).collect();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM attribute_rule_errors e
+         WHERE e.branch_id = $1 AND e.rule_id = ANY($2)
+           AND NOT EXISTS (SELECT 1 FROM {} f WHERE f.id = e.feature_id)",
+        branch_features_subquery("$1")
+    )))
+    .bind(branch_id)
+    .bind(rule_ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 impl DatasetAttributeRules {
     async fn evaluate_batch(
         &self,
@@ -334,27 +357,26 @@ impl PgStore {
             now: context.now,
             hidden_feature: None,
         };
-        let mut errors = 0;
+        let mut findings = Vec::new();
         for feature in &context.features {
             for rule in &context.rules.rules {
                 let message = context
                     .rules
                     .validation_message(&mut tx, rule, &run, feature)
                     .await;
-                errors += usize::from(message.is_some());
-                let finding = Finding {
+                findings.push(Finding {
                     rule,
                     feature,
                     message,
-                };
-                record_finding(&mut tx, branch_id, &finding).await?;
+                });
             }
         }
+        record_findings(&mut tx, branch_id, &context.rules.rules, &findings).await?;
         tx.commit().await?;
         Ok(ValidationRun {
             rules: context.rules.rules.len(),
             features: context.features.len(),
-            errors,
+            errors: findings.iter().filter(|f| f.message.is_some()).count(),
         })
     }
 
@@ -434,9 +456,7 @@ impl PgStore {
             ),
         };
         let mut tx = self.pool.begin().await?;
-        for finding in &findings {
-            record_finding(&mut tx, branch_id, finding).await?;
-        }
+        record_findings(&mut tx, branch_id, &context.rules.rules, &findings).await?;
         tx.commit().await?;
         Ok(CalculationRun {
             changeset_id,

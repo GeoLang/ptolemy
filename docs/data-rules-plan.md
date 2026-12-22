@@ -1153,8 +1153,9 @@ In `crates/ptolemy-api/src/domains.rs`, beside the attribute rule routes:
 ### Clearing
 
 A validation run deletes the rows of features that now pass, exceptions
-included. Commits leave rows alone, so an error on a feature edited since
-reads `current: false` until the next run. Deleting a rule, a branch or a
+included. Validation and calculation runs delete their rules' rows for features
+that were deleted from the branch. Commits leave rows alone, so an error on a
+feature edited since reads `current: false` until the next run. Deleting a rule, a branch or a
 compacted version deletes its rows by cascade. A merge does not carry rows
 between branches. The two `DELETE` routes clear rows by hand.
 

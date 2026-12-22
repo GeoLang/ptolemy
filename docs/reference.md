@@ -737,7 +737,9 @@ An error row holds the rule, the feature, the `feature_version_id` it was found
 on, the message, the rule's `error_number` and `severity`, the feature's
 geometry, and `is_exception`. A run replaces the row's message, version and
 geometry and keeps `is_exception`. Commits leave rows alone, so a row whose
-feature was edited since reads `"current": false` until the next run. Deleting
+feature was edited or deleted since reads `"current": false` until the next run.
+Every run deletes its rules' rows for features that are no longer on the branch,
+also when `feature_ids` limits it to other features. Deleting
 a rule or a branch deletes its rows, and a merge does not carry rows between
 branches.
 

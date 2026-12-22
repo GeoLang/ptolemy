@@ -41,6 +41,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-22: **jsonwebtoken is 12** everywhere, so the binary has one version.
+- 2026-12-22: **the aarch64 cross build no longer installs `libssl-dev`**, and
+  the Dockerfile no longer lists `libssl3`. The `ptolemy` binary has no OpenSSL
+  dependency. `curl` still brings `libssl3` into the image.
 - 2026-12-22: **serde_with is 3.21.0**, which fixes GHSA-7gcf-g7xr-8hxj.
 - 2026-12-22: **reqwest is 0.13**. Webhooks and OIDC calls use rustls with the
   system root certificates, where they used OpenSSL.
@@ -59,6 +63,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-22: **the error rows of a deleted feature are deleted by the next
+  run**. Validate and calculate runs left them on the branch for good.
+- 2026-12-22: **the standalone Compose files start the server**. Their `command`
+  repeated the image's `ptolemy` entrypoint and put `--database-url` after
+  `serve`, where it is not accepted. Both now use the image's default command
+  and `DATABASE_URL`.
 - 2026-12-22: **pages of an external dataset are fast again**. `features/filter`,
   OGC items and the exports read every row of the table and converted each
   geometry to JSON for nothing. They now go in the order of the id column and

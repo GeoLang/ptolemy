@@ -29,13 +29,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-    command:
-      - ptolemy
-      - serve
-      - --bind
-      - "0.0.0.0:3000"
-      - --database-url
-      - "${NEON_DATABASE_URL}"
     restart: unless-stopped
 
   prometheus:

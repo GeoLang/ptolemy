@@ -35,7 +35,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
-    command: ["ptolemy", "serve", "--bind", "0.0.0.0:3000", "--database-url", "postgres://ptolemy:ptolemy@db/ptolemy"]
     restart: unless-stopped
 
   prometheus:

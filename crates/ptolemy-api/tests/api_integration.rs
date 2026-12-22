@@ -5493,7 +5493,7 @@ fn expired_token(secret: &str, role: Role) -> String {
             exp: now - 3600,
             role: role.as_str().to_string(),
         },
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap()
 }
@@ -8737,7 +8737,7 @@ fn tool_token(scopes: &[&str]) -> String {
             "token_use": "tool",
             "scope": scopes,
         }),
-        &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
     )
     .unwrap()
 }
@@ -24866,6 +24866,75 @@ async fn test_validation_after_a_fix_deletes_the_row() {
     .await;
     let counts = validate(&app, branch_id).await;
     assert_eq!(counts["errors"], 0, "{counts}");
+    assert!(rule_errors(&app, branch_id, "").await.is_empty());
+}
+
+#[tokio::test]
+async fn test_validation_deletes_the_rows_of_deleted_features() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, named, unnamed) = named_and_unnamed(&app).await;
+    let rule_id = add_attribute_rule(&app, dataset_id, validation_rule("always", "false")).await;
+    let other_rule_id = add_attribute_rule(
+        &app,
+        dataset_id,
+        validation_rule("needs a name", NEEDS_A_NAME),
+    )
+    .await;
+    validate(&app, branch_id).await;
+    assert_eq!(rule_errors(&app, branch_id, "").await.len(), 3);
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "delete", "feature_id": unnamed}]),
+    )
+    .await;
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/validate"),
+        json!({"rule_ids": [rule_id], "feature_ids": [named]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let errors = rule_errors(&app, branch_id, &format!("rule_id={rule_id}")).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["feature_id"], named.to_string());
+    let errors = rule_errors(&app, branch_id, &format!("rule_id={other_rule_id}")).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+
+    validate(&app, branch_id).await;
+    let errors = rule_errors(&app, branch_id, "").await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["feature_id"], named.to_string());
+}
+
+#[tokio::test]
+async fn test_calculation_deletes_the_rows_of_deleted_features() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, _, unnamed) = named_and_unnamed(&app).await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        batch_calculation_rule(
+            "kind from name",
+            "kind",
+            r#"IIf(IsEmpty($feature?.name), {"errorMessage": "no name"}, "tree")"#,
+        ),
+    )
+    .await;
+    let calculate_path = format!("/api/v1/branches/{branch_id}/calculate");
+    let (status, body) = post_json(&app, &calculate_path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rule_errors(&app, branch_id, "").await.len(), 1);
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "delete", "feature_id": unnamed}]),
+    )
+    .await;
+    let (status, body) = post_json(&app, &calculate_path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(rule_errors(&app, branch_id, "").await.is_empty());
 }
 

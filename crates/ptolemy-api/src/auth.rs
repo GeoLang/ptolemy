@@ -888,7 +888,7 @@ pub fn generate_token(secret: &str, sub: &str, role: Role, ttl_secs: u64) -> Str
     encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap()
 }
@@ -915,7 +915,7 @@ mod tests {
         jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap()
     }
@@ -1089,6 +1089,33 @@ mod tests {
             middleware_status(Method::POST, "/api/v1/datasets", &viewer).await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    fn forged_admin_token(secret: &str) -> String {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use hmac::{Hmac, KeyInit, Mac};
+
+        let claims = serde_json::json!({"sub": "u1", "exp": live_expiry(), "role": "admin"});
+        let signed_part = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        // jsonwebtoken does not sign with an empty key
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(signed_part.as_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("{signed_part}.{signature}")
+    }
+
+    #[test]
+    fn empty_or_blank_secret_verifies_no_token() {
+        assert!(verified_jwt_caller(&forged_admin_token(SECRET), SECRET).is_some());
+        let blank = " ".repeat(MIN_SECRET_LEN);
+        for secret in ["", blank.as_str()] {
+            assert!(verified_jwt_caller(&forged_admin_token(secret), secret).is_none());
+        }
     }
 
     #[test]
@@ -1556,7 +1583,7 @@ mod tests {
                 exp: now + 3600,
                 role: "editor".into(),
             },
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
 

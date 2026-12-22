@@ -5,7 +5,7 @@ RUN cargo build --release -p ptolemy-cli
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libssl3 curl \
+    ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 # amazon signs RDS certificates with its own roots, which no public root store
