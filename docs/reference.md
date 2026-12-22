@@ -394,7 +394,9 @@ A `private` dataset's content and everything derived from it (features,
 queries, OGC items, exports, tiles, history, diff, H3, similarity, QGIS,
 geoprocessing, analytics, sync pull and the vertical listings) needs an
 instance admin token, any grant on the dataset or one of its branches, or any
-role on its project. Otherwise it answers `404`, so ids cannot be probed.
+role on its project. Otherwise it answers `404`, so ids cannot be probed. The
+query parameters `dataset_id`, `branch_id`, `branch` and `since_changeset` answer
+the same `404` for an id that does not exist.
 External datasets are covered the same way. Listings leave it out: `/api/v1/datasets`,
 `/api/v1/catalog/search`, `/api/v1/ogc/collections`, `/api/v1/stac/collections`,
 `/api/v1/stac/search`, `/arcgis/rest/services` and `/api/v1/qgis/datasets`.
@@ -511,8 +513,9 @@ meaning.
 
 `source_catalog_id` is the UUID of the class the dataset was loaded from: the
 `GDB_Items` UUID of a geodatabase class, or the `catalogID` of a service
-layer. It is unique across datasets, and `FeatureSetByName` finds a dataset by
-it. `GET /api/v1/datasets/{id}` returns it.
+layer. Dataset names and `source_catalog_id` are unique per creator, and a second
+use by the same creator answers 409. `FeatureSetByName` finds a dataset by
+`source_catalog_id`. `GET /api/v1/datasets/{id}` returns it.
 
 A domain is `coded_value` (`coded_values` as `[{"code", "name"}]`) or `range`
 (`range_min` and `range_max`, or `range_min_date` and `range_max_date` for a
@@ -671,7 +674,8 @@ checked, as a real insert does.
 
 `FeatureSetByName($datastore, title, fields, includeGeometry)` finds the
 dataset by `source_catalog_id` when the title is a UUID in braces, as ArcGIS
-writes it, and by name otherwise. `FeatureSetByRelationshipName($feature,
+writes it, and by name otherwise. Two matches in the project refuse the write.
+`FeatureSetByRelationshipName($feature,
 name, fields, includeGeometry)` finds the relationship class by name with the
 feature's dataset on either side. From the origin side it reads the
 destination rows whose `origin_foreign_key` property equals the feature's
@@ -829,8 +833,9 @@ bounded batches.
 
 Point an Esri client at `/arcgis/rest/services`. Each dataset is a single-layer
 service named by its name or uuid, the layer id is always 0, and every request
-runs on `main`. Visibility applies as on the other read routes. Datasets whose
-`geometry_type` is `geometry` or `geometry_collection` are not served. The
+runs on `main`. When several datasets the caller can read share a name, the
+oldest has the name and the catalog lists the others by uuid. Visibility applies
+as on the other read routes. Datasets whose `geometry_type` is `geometry` or `geometry_collection` are not served. The
 routes answer permissive CORS.
 
 ### Query

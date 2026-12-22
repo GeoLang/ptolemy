@@ -81,7 +81,7 @@ pub fn mvt_simplify_tolerance(z: i32) -> f64 {
 /// external variant only has to swap the FROM clause. `columns` is the
 /// projection: the DISTINCT ON sorts every version in the chain, so a query
 /// that only counts should not drag geometry through it.
-pub(crate) fn latest_cte(columns: &str) -> String {
+fn latest_cte(columns: &str) -> String {
     format!(
         "WITH RECURSIVE chain AS (
         SELECT c.id, c.parent_id
@@ -379,7 +379,7 @@ impl PgStore {
         .bind(ds.source_catalog_id)
         .execute(&mut *tx)
         .await
-        .map_err(|error| dataset_insert_error(error, &ds.name))?;
+        .map_err(|error| dataset_insert_error(error, ds))?;
         if let Some(creator) = grant_admin_to {
             insert_creator_admin_grant(&mut tx, ds.id, creator).await?;
         }
@@ -426,7 +426,7 @@ impl PgStore {
         .bind(ds.source_catalog_id)
         .execute(&mut *tx)
         .await
-        .map_err(|error| dataset_insert_error(error, &ds.name))?;
+        .map_err(|error| dataset_insert_error(error, &ds))?;
 
         // no branch_created event: the dataset is being created here, so it has
         // no subscriptions yet and nobody could be told
@@ -730,7 +730,7 @@ impl PgStore {
                     d.external_table, d.external_id_column, d.external_geometry_column,
                     d.visibility, d.project_id, d.native_srid, d.native_crs_wkt,
                     d.source_catalog_id
-             FROM datasets d WHERE {visible} ORDER BY d.name"
+             FROM datasets d WHERE {visible} ORDER BY d.name, d.created_at, d.id"
         )))
         .bind(reader.bypass)
         .bind(reader.id.as_deref())
@@ -949,6 +949,21 @@ impl PgStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|r| r.get("id")).collect())
+    }
+
+    pub async fn query_ids_exist(&self, ids: &[Uuid]) -> Result<bool, StoreError> {
+        if ids.is_empty() {
+            return Ok(true);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT bool_and(EXISTS (SELECT 1 FROM datasets d WHERE d.id = named.id)
+                          OR EXISTS (SELECT 1 FROM branches b WHERE b.id = named.id)
+                          OR EXISTS (SELECT 1 FROM changesets c WHERE c.id = named.id))
+               FROM unnest($1::uuid[]) AS named(id)",
+        )
+        .bind(ids)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Which of `dataset_ids` this user may read: those they hold a permission row
@@ -3660,28 +3675,23 @@ pub(crate) async fn queue_named_event(
     Ok(event_id)
 }
 
-const DATASET_NAME_UNIQUE_CONSTRAINT: &str = "datasets_name_key";
-
-fn dataset_insert_error(error: sqlx::Error, name: &str) -> StoreError {
-    let name_taken = matches!(
-        &error,
-        sqlx::Error::Database(database_error)
-            if database_error.constraint() == Some(DATASET_NAME_UNIQUE_CONSTRAINT)
-    );
-    if name_taken {
-        return StoreError::AlreadyExists(format!("dataset name {name:?} is taken"));
+fn dataset_insert_error(error: sqlx::Error, dataset: &Dataset) -> StoreError {
+    let constraint = match &error {
+        sqlx::Error::Database(database_error) => database_error.constraint(),
+        _ => None,
+    };
+    let Dataset {
+        name, created_by, ..
+    } = dataset;
+    match constraint {
+        Some("datasets_created_by_name_key") => StoreError::AlreadyExists(format!(
+            "{created_by} already created a dataset named {name:?}"
+        )),
+        Some("datasets_created_by_source_catalog_id_key") => StoreError::AlreadyExists(format!(
+            "{created_by} already created a dataset with this source_catalog_id"
+        )),
+        _ => StoreError::Db(error),
     }
-    let catalog_id_taken = matches!(
-        &error,
-        sqlx::Error::Database(database_error)
-            if database_error.constraint() == Some("datasets_source_catalog_id_key")
-    );
-    if catalog_id_taken {
-        return StoreError::AlreadyExists(
-            "another dataset already has this source_catalog_id".into(),
-        );
-    }
-    StoreError::Db(error)
 }
 
 /// Give the creator an admin row so a dataset created with auth on always has an

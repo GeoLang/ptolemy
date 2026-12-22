@@ -19,7 +19,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::grant::WriteGrant;
-use crate::postgres::{PgStore, StoreError, latest_cte};
+use crate::postgres::{PgStore, StoreError};
 use crate::topology::{Scope, check_rule, validate_topology_rule};
 use crate::write_rules::{
     BranchViolation, check_stored_features, dataset_write_rules, stored_features_conflict,
@@ -580,19 +580,30 @@ impl PgStore {
                 .await?
                 .ok_or_else(|| StoreError::Invalid("the dataset has no main branch".into()))?;
 
-        let measured = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{latest},
-             live AS (
-                 SELECT count(*) AS feature_count, ST_Extent(geometry) AS extent
-                   FROM latest WHERE operation <> 'delete'
+        let changesets: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE chain AS (
+                 SELECT c.id, c.parent_id, 0 AS depth FROM changesets c
+                   JOIN branches b ON b.head = c.id WHERE b.id = $1
+               UNION ALL
+                 SELECT c.id, c.parent_id, ch.depth + 1 FROM changesets c
+                   JOIN chain ch ON ch.parent_id = c.id
              )
-             SELECT (SELECT head FROM branches WHERE id = $1) AS head, feature_count,
-                    ST_XMin(extent) AS west, ST_YMin(extent) AS south,
-                    ST_XMax(extent) AS east, ST_YMax(extent) AS north
-               FROM live",
-            latest = latest_cte("fv.feature_id, fv.operation, fv.geometry"),
-        )))
+             SELECT id FROM chain ORDER BY depth",
+        )
         .bind(main_branch)
+        .fetch_all(&mut *tx)
+        .await?;
+        // postgres sorts every column of the inner select, so box3d replaces the whole geometry there
+        let measured = sqlx::query(
+            "SELECT count(*) AS feature_count,
+                    min(ST_XMin(box)) AS west, min(ST_YMin(box)) AS south,
+                    max(ST_XMax(box)) AS east, max(ST_YMax(box)) AS north
+               FROM (SELECT DISTINCT ON (feature_id) operation, box3d(geometry) AS box
+                       FROM feature_versions WHERE changeset_id = ANY($1)
+                      ORDER BY feature_id, created_at DESC, id DESC) latest
+              WHERE operation <> 'delete'",
+        )
+        .bind(&changesets)
         .fetch_one(&mut *tx)
         .await?;
         let (Some(west), Some(south), Some(east), Some(north)) = (
@@ -619,7 +630,7 @@ impl PgStore {
         )
         .bind(grant.id())
         .bind(version)
-        .bind(measured.get::<Uuid, _>("head"))
+        .bind(changesets[0])
         .bind(measured.get::<i64, _>("feature_count"))
         .bind(west)
         .bind(south)

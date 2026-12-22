@@ -15,6 +15,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-22: **dataset names and `source_catalog_id` are unique per creator**, not
+  across the instance. The 409 for a used one showed that someone else's private
+  dataset exists. The ArcGIS service name goes to the oldest dataset with it, and
+  `FeatureSetByName` refuses a name that two datasets of the project share.
+  Migration 052 changes the constraints.
 - 2026-12-22: **a new dataset is private** unless the request sends
   `"visibility": "public"`. It was public. `ptolemy dataset create` makes a
   private dataset too, grants `admin` on it to the user id in `--created-by`, and
@@ -35,6 +40,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-22: a uuid in a query string answered 404 only when it was the id of
+  private content, so the answer showed that the id exists. Only `dataset_id`,
+  `branch_id`, `branch` and `since_changeset` are checked now, and each answers 404
+  for an unknown id too.
+- 2026-12-22: publishing sorts a bounding box per feature version instead of the
+  whole geometry. 2 million polygons took 0.9 s, down from 3 s or more.
+- 2026-12-22: `scripts/re-setup.sh` sends requests the API accepts and takes a token
+  in `PTOLEMY_TOKEN`.
 - 2026-12-22: the metadata and tag routes answer 404 for an unknown dataset id,
   as they do for a private one. Reads answered 200.
 

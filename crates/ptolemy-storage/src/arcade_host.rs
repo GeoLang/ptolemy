@@ -382,19 +382,23 @@ impl Host for ArcadeHost<'_> {
             )))
             .bind(title),
         };
-        let found: Option<Uuid> = lookup
+        let found: Vec<Uuid> = lookup
             .bind(self.rules.class.dataset_id)
             .bind(self.rules.project_id)
-            .fetch_optional(&mut *self.conn)
+            .fetch_all(&mut *self.conn)
             .await
             .map_err(|e| e.to_string())?;
-        let dataset_id = found.ok_or_else(|| {
-            format!(
+        match found.as_slice() {
+            [dataset_id] => self.source_of(*dataset_id, title).await,
+            [] => Err(format!(
                 "FeatureSetByName finds no dataset '{}' in the rule's datastore",
                 shown(title)
-            )
-        })?;
-        self.source_of(dataset_id, title).await
+            )),
+            _ => Err(format!(
+                "FeatureSetByName finds more than one dataset '{}' in the rule's datastore",
+                shown(title)
+            )),
+        }
     }
 
     async fn related_rows(

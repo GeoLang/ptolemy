@@ -10,7 +10,8 @@
 //! layer rather than a per-handler check because reads resolve a dataset in
 //! dozens of places: handlers that build their own SQL, that take a branch id in
 //! the path, that take one in a query parameter. What they all share is the id
-//! itself, so the layer resolves every uuid the request names.
+//! itself, so the layer resolves every uuid in the path and every uuid in a
+//! parameter listed in [`CHECKED_QUERY_PARAMETERS`].
 //!
 //! An id may name a dataset or any of the things that belong to one: a branch, a
 //! changeset, a merge request, a feature, a raster or point cloud catalog and its
@@ -53,21 +54,29 @@ use crate::{
     errors::store_error_status,
 };
 
-/// Every uuid the request names, in the path or in a query value.
-fn referenced_ids(uri: &axum::http::Uri) -> Option<Vec<Uuid>> {
-    let Query(query) = Query::<Vec<(String, String)>>::try_from_uri(uri).ok()?;
-    let path_ids = uri
-        .path()
+/// The query parameters that choose which dataset a handler reads. The other
+/// parameters that take an id only filter rows of a dataset checked here, or of
+/// the datasets the handler already limited to visible ones.
+const CHECKED_QUERY_PARAMETERS: [&str; 4] =
+    ["branch", "branch_id", "dataset_id", "since_changeset"];
+
+fn path_ids(uri: &axum::http::Uri) -> Vec<Uuid> {
+    uri.path()
         .split('/')
         .filter_map(decoded_segment)
-        .filter_map(|segment| Uuid::parse_str(&segment).ok());
-    let query_ids = query
-        .iter()
-        .filter_map(|(_, value)| Uuid::parse_str(value).ok());
-    let mut ids: Vec<Uuid> = path_ids.chain(query_ids).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    Some(ids)
+        .filter_map(|segment| Uuid::parse_str(&segment).ok())
+        .collect()
+}
+
+fn checked_query_ids(uri: &axum::http::Uri) -> Option<Vec<Uuid>> {
+    let Query(query) = Query::<Vec<(String, String)>>::try_from_uri(uri).ok()?;
+    Some(
+        query
+            .iter()
+            .filter(|(name, _)| CHECKED_QUERY_PARAMETERS.contains(&name.as_str()))
+            .filter_map(|(_, value)| Uuid::parse_str(value).ok())
+            .collect(),
+    )
 }
 
 // the decoding axum's Path extractor applies to each raw segment
@@ -110,8 +119,6 @@ async fn allowed(
     Ok(private.iter().all(|id| readable.contains(id)))
 }
 
-const CATALOG_SEARCH_ROUTE: &str = "/api/v1/catalog/search";
-
 pub async fn visibility_middleware(
     State(store): State<AppState>,
     request: Request,
@@ -122,19 +129,24 @@ pub async fn visibility_middleware(
     if request.extensions().get::<AuthEnabled>().is_none() {
         return next.run(request).await;
     }
-    // search words are free text, and a uuid typed there answers 404 only when it is private
-    if route_template(request.extensions()) == Some(CATALOG_SEARCH_ROUTE) {
-        return next.run(request).await;
-    }
 
-    let Some(ids) = referenced_ids(request.uri()) else {
+    let Some(query_ids) = checked_query_ids(request.uri()) else {
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({"error": "malformed query string"})),
         )
             .into_response();
     };
-    match allowed(&store, request.extensions().get::<Claims>(), &ids).await {
+    let ids = [path_ids(request.uri()), query_ids.clone()].concat();
+    let claims = request.extensions().get::<Claims>();
+    let readable = async {
+        // handlers answer 200 with no rows for unknown ids, and private ids answer 404
+        if !store.query_ids_exist(&query_ids).await? {
+            return Ok(false);
+        }
+        allowed(&store, claims, &ids).await
+    };
+    match readable.await {
         Ok(true) => next.run(request).await,
         Ok(false) => not_found(),
         Err(e) => {
@@ -274,7 +286,8 @@ mod tests {
     use axum::http::Method;
 
     fn ids_of(uri: &str) -> Vec<Uuid> {
-        referenced_ids(&uri.parse().unwrap()).unwrap()
+        let uri = uri.parse().unwrap();
+        [path_ids(&uri), checked_query_ids(&uri).unwrap()].concat()
     }
 
     #[test]
@@ -287,13 +300,11 @@ mod tests {
             vec![a]
         );
         // sync and the vertical listings take the branch as a query parameter
-        let mut expected = vec![a, b];
-        expected.sort_unstable();
         assert_eq!(
             ids_of(&format!(
                 "/api/v1/sync/pull?branch_id={a}&since_changeset={b}"
             )),
-            expected
+            vec![a, b]
         );
     }
 
@@ -305,9 +316,9 @@ mod tests {
     }
 
     #[test]
-    fn dedups_repeated_ids() {
+    fn ignores_ids_in_unchecked_parameters() {
         let a = Uuid::now_v7();
-        assert_eq!(ids_of(&format!("/api/v1/diff/{a}/{a}")), vec![a]);
+        assert!(ids_of(&format!("/api/v1/datasets?x={a}&cursor={a}&q={a}")).is_empty());
     }
 
     fn percent_encoded(id: Uuid) -> String {

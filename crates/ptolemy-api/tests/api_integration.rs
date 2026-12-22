@@ -273,6 +273,128 @@ async fn test_duplicate_dataset_name_is_a_conflict() {
 }
 
 #[tokio::test]
+async fn a_name_or_catalog_id_used_by_someone_else_is_free() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let eve = token_for_user("eve", Role::Editor);
+    let catalog_id = Uuid::now_v7();
+    let named = |name: &str| json!({"name": name, "geometry_type": "point", "created_by": "x"});
+    let mut catalogued = named("wells");
+    catalogued["source_catalog_id"] = json!(catalog_id);
+    let create = async |token: &str, body: &Value| {
+        request_as(
+            &app,
+            "POST",
+            "/api/v1/datasets",
+            Some(token),
+            Some(body.clone()),
+        )
+        .await
+    };
+
+    for body in [named("parcels"), catalogued.clone()] {
+        let (status, created) = create(&carol, &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let hidden = format!("/api/v1/datasets/{}", created["id"].as_str().unwrap());
+        let (status, _) = request_as(&app, "GET", &hidden, Some(&eve), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, created) = create(&eve, &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["created_by"], "eve");
+    }
+
+    let mut renamed = catalogued;
+    renamed["name"] = json!("wells 2");
+    for (body, refusal) in [
+        (named("parcels"), "eve already created a dataset named"),
+        (renamed, "source_catalog_id"),
+    ] {
+        let (status, answer) = create(&eve, &body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        let message = answer["error"].as_str().unwrap();
+        assert!(message.contains(refusal), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn an_arcgis_service_name_stays_with_the_oldest_dataset() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let eve = token_for_user("eve", Role::Editor);
+    let (first, _) = dataset_with_one_point(&app, &carol, "parcels", "public").await;
+    let (second, second_branch) = dataset_with_one_point(&app, &eve, "parcels", "public").await;
+    let (status, body) = commit_as(&app, second_branch, &eve).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (_, catalog) = request_as(&app, "GET", "/arcgis/rest/services?f=json", None, None).await;
+    let names: Vec<&str> = catalog["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|service| service["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["parcels", second.to_string().as_str()]);
+    for (service, count) in [
+        ("parcels", 1),
+        (&first.to_string(), 1),
+        (&second.to_string(), 2),
+    ] {
+        let uri = format!(
+            "/arcgis/rest/services/{service}/FeatureServer/0/query?where=1%3D1&returnCountOnly=true&f=json"
+        );
+        let (_, body) = request_as(&app, "GET", &uri, None, None).await;
+        assert_eq!(body["count"], count, "{service}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn the_real_estate_setup_script_creates_datasets_with_schemas() {
+    let app = setup_app_authed().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let run = async |token: &str| {
+        tokio::process::Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/re-setup.sh"
+            ))
+            .arg(&url)
+            .env("PTOLEMY_TOKEN", token)
+            .output()
+            .await
+            .unwrap()
+    };
+
+    let refused = run("not a token").await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("POST /datasets"));
+
+    let editor = token_for_user("carol", Role::Editor);
+    let output = run(&editor).await;
+    assert!(output.status.success(), "{output:?}");
+    let (_, datasets) = request_as(&app, "GET", "/api/v1/datasets", None, None).await;
+    let datasets = datasets.as_array().unwrap();
+    let names: Vec<&str> = datasets
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["parcels", "sales", "zoning"]);
+    for (dataset, field_count) in datasets.iter().zip([12, 10, 7]) {
+        let uri = format!("/api/v1/datasets/{}", dataset["id"].as_str().unwrap());
+        let (_, schema) = request_as(&app, "GET", &format!("{uri}/schema"), None, None).await;
+        assert_eq!(
+            schema["fields"].as_array().unwrap().len(),
+            field_count,
+            "{schema}"
+        );
+        let (_, branches) = request_as(&app, "GET", &format!("{uri}/branches"), None, None).await;
+        assert_eq!(branches[0]["name"], "main", "{branches}");
+    }
+}
+
+#[tokio::test]
 async fn test_dataset_create_needs_a_known_geometry_type() {
     let (app, _) = setup_app().await;
     let (status, body) = post_json(
@@ -7757,6 +7879,73 @@ async fn test_percent_encoded_private_ids_are_404_for_outsiders() {
     }
 }
 
+#[tokio::test]
+async fn a_private_id_in_a_query_answers_like_an_unknown_one() {
+    let app = setup_app_authed().await;
+    let (dataset_id, branch_id, carol) = seed_private_dataset(&app).await;
+    let branch_uri = format!("/api/v1/branches/{branch_id}");
+    let (_, branch) = request_as(&app, "GET", &branch_uri, Some(&carol), None).await;
+    let changeset_id = Uuid::parse_str(branch["head"].as_str().unwrap()).unwrap();
+    let (_, listed) = request_as(
+        &app,
+        "GET",
+        &format!("{branch_uri}/features"),
+        Some(&carol),
+        None,
+    )
+    .await;
+    let feature_id = Uuid::parse_str(listed["features"][0]["id"].as_str().unwrap()).unwrap();
+    let (open_dataset, open_branch) = dataset_with_one_point(&app, &carol, "open", "public").await;
+    let eve = token_for_user("eve", Role::Editor);
+
+    let uris = [
+        "/api/v1/datasets?x=".to_string(),
+        "/api/v1/datasets?branch_id=".to_string(),
+        "/arcgis/rest/services?f=json&x=".to_string(),
+        "/api/v1/crs/search?q=".to_string(),
+        "/api/v1/catalog/search?q=".to_string(),
+        "/api/v1/stac/search?collections=".to_string(),
+        "/api/v1/reviews?dataset_id=".to_string(),
+        "/api/v1/sensors?branch_id=".to_string(),
+        "/api/v1/sync/pull?branch_id=".to_string(),
+        "/api/v1/sync/status?branch_id=".to_string(),
+        format!("/api/v1/sync/status?branch_id={open_branch}&local_head="),
+        format!("/api/v1/sync/pull?branch_id={open_branch}&since_changeset="),
+        format!("/api/v1/sensors/readings?branch_id={open_branch}&sensor_id="),
+        format!("/api/v1/fields/ndvi?branch_id={open_branch}&field_id="),
+        format!("/api/v1/branches/{open_branch}/features?x="),
+        format!("/api/v1/branches/{open_branch}/features?cursor="),
+        format!("/api/v1/branches/{open_branch}/analytics/buffer?distance=1&feature_id="),
+        format!("/api/v1/branches/{open_branch}/rule-errors?rule_id="),
+        format!("/api/v1/qgis/branches/{open_branch}/sync?since="),
+        format!("/api/v1/ogc/collections/{open_dataset}/items?branch="),
+    ];
+    for uri in uris {
+        for token in [None, Some(eve.as_str())] {
+            let answer = async |id: Uuid| {
+                let (status, body) =
+                    request_as(&app, "GET", &format!("{uri}{id}"), token, None).await;
+                (status, body.to_string().replace(&id.to_string(), "<id>"))
+            };
+            let unknown = answer(Uuid::nil()).await;
+            for private in [dataset_id, branch_id, changeset_id, feature_id] {
+                assert_eq!(answer(private).await, unknown, "{uri}{private}");
+            }
+        }
+    }
+
+    for (uri, id) in [
+        ("/api/v1/reviews?dataset_id=", dataset_id),
+        ("/api/v1/sensors?branch_id=", branch_id),
+    ] {
+        let uri = format!("{uri}{id}");
+        let (status, body) = request_as(&app, "GET", &uri, Some(&eve), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        let (status, body) = request_as(&app, "GET", &uri, Some(&carol), None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    }
+}
+
 /// A query-shaped POST is a read, and it is covered too.
 #[tokio::test]
 async fn test_private_dataset_query_posts_are_404_for_outsiders() {
@@ -10731,6 +10920,35 @@ async fn a_dataset_is_searchable_from_publish_to_unpublish() {
     let mut kept = listing_metadata("Toronto lots");
     kept["source"] = Value::Null;
     assert_eq!(metadata, kept);
+}
+
+#[tokio::test]
+async fn a_listing_counts_the_latest_version_of_each_feature() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, moved) = branch_with_one_point(&app).await;
+    let deleted = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(deleted, point_wkb(90.0, 80.0), json!({})),
+            insert_at(Uuid::now_v7(), point_wkb(10.1, 20.2), json!({})),
+        ]),
+    )
+    .await;
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            {"type": "update", "feature_id": moved, "geometry_wkb_hex": point_wkb(30.3, 40.4)},
+            {"type": "delete", "feature_id": deleted},
+        ]),
+    )
+    .await;
+
+    let published = publish_as(&app, "unused", dataset_id, "", "1").await;
+    assert_eq!(published["feature_count"], 2, "{published}");
+    assert_eq!(published["coverage"], json!([10.1, 20.2, 30.3, 40.4]));
 }
 
 #[tokio::test]
@@ -24942,6 +25160,45 @@ async fn test_feature_set_by_name_finds_a_dataset_by_catalog_id_and_by_name() {
     )
     .await;
     assert_eq!(properties_of(&app, sites_main, site).await["counts"], 22.0);
+}
+
+#[tokio::test]
+async fn a_rule_reading_a_name_two_datasets_of_the_project_share_refuses_the_write() {
+    let (app, state) = setup_app().await;
+    let mut datasets = Vec::new();
+    for creator in ["carol", "dave"] {
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/datasets",
+            json!({"name": "zones", "geometry_type": "point", "created_by": creator}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let zones = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+        create_branch(&app, zones, "main").await;
+        datasets.push(zones);
+    }
+    let sites = create_dataset(&app).await;
+    let sites_main = create_branch(&app, sites, "main").await;
+    datasets.push(sites);
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &datasets).await;
+    add_attribute_rule(&app, sites, zone_rule("zones")).await;
+
+    let message = refused_commit(
+        &app,
+        sites_main,
+        json!([insert_at(
+            Uuid::now_v7(),
+            point_wkb(1.0, 1.0),
+            json!({"zone": "z1"})
+        )]),
+    )
+    .await;
+    assert!(
+        message.contains("more than one dataset 'zones'"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

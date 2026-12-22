@@ -582,8 +582,9 @@ const MIXED_GEOMETRY: &str = "the dataset holds features of differing geometry t
      Read it through /api/v1/ogc or the native API instead.";
 
 /// The dataset a `{service}` segment names: by id when it is a uuid, otherwise
-/// by exact name. Both are unique, and the id wins so a dataset cannot be
-/// shadowed by another whose name is a uuid.
+/// by exact name. The id wins so a dataset cannot be shadowed by another whose
+/// name is a uuid, and of several datasets with one name the oldest wins, so a
+/// new one cannot take over the URL. [`catalog`] lists the others by id.
 ///
 /// A dataset the caller may not read is simply absent, exactly as it is from
 /// every other listing.
@@ -606,7 +607,7 @@ async fn resolve(
            FROM datasets d
            LEFT JOIN branches b ON b.dataset_id = d.id AND b.name = 'main'
           WHERE {visible} AND (d.id IS NOT DISTINCT FROM $3::uuid OR d.name = $4)
-          ORDER BY (d.id IS NOT DISTINCT FROM $3::uuid) DESC
+          ORDER BY (d.id IS NOT DISTINCT FROM $3::uuid) DESC, d.created_at, d.id
           LIMIT 1"
     )))
     .bind(reader.bypass)
@@ -762,7 +763,10 @@ async fn catalog(
     let reader = actor.reader();
     let visible = ptolemy_storage::visible_datasets_sql("d", 1, 2);
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT d.name, d.geometry_type FROM datasets d WHERE {visible} ORDER BY d.name"
+        "SELECT CASE WHEN row_number() OVER (PARTITION BY d.name ORDER BY d.created_at, d.id) = 1
+                     THEN d.name ELSE d.id::text END AS service,
+                d.geometry_type
+           FROM datasets d WHERE {visible} ORDER BY d.name, d.created_at, d.id"
     )))
     .bind(reader.bypass)
     .bind(reader.id.as_deref())
@@ -776,7 +780,7 @@ async fn catalog(
         .iter()
         .filter(|row| esri_geometry_type(row.get::<String, _>("geometry_type").as_str()).is_some())
         .map(|row| {
-            let name: String = row.get("name");
+            let name: String = row.get("service");
             json!({
                 "name": name,
                 "type": "FeatureServer",
