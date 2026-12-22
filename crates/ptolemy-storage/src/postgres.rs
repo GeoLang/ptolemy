@@ -3543,6 +3543,10 @@ pub struct AttachmentMeta {
     pub created_at: OffsetDateTime,
 }
 
+pub fn api_key_subject(id: Uuid) -> String {
+    format!("apikey:{id}")
+}
+
 /// The fields auth needs from a live `api_keys` row.
 #[derive(Debug, Clone)]
 pub struct ApiKeyIdentity {

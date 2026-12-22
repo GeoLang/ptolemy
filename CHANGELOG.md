@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-22: `ptolemy api-key create` and `ptolemy api-key list` print the
+  key's user id, `apikey:<row id>`, which is the `user_id` a grant takes.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

@@ -10,7 +10,7 @@ use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType};
 use ptolemy_core::diff::DiffOp;
 use ptolemy_core::geoconvert::{ensure_geojson_is_wgs84, geojson_to_wkb, wkb_to_geojson};
-use ptolemy_storage::{PgStore, UserQuotas, with_serving_settings};
+use ptolemy_storage::{PgStore, UserQuotas, api_key_subject, with_serving_settings};
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
 use std::sync::Arc;
@@ -567,6 +567,7 @@ async fn main() -> anyhow::Result<()> {
                 role,
                 expires_days,
             } => {
+                let id = Uuid::now_v7();
                 let key = generate_api_key();
                 let key_hash = hash_api_key(&key);
                 let key_prefix = api_key_prefix(&key_hash);
@@ -584,7 +585,7 @@ async fn main() -> anyhow::Result<()> {
                     "INSERT INTO api_keys (id, name, key_hash, key_prefix, role, expires_at, created_at)
                      VALUES ($1, $2, $3, $4, $5, $6, NOW())",
                 )
-                .bind(Uuid::now_v7())
+                .bind(id)
                 .bind(&name)
                 .bind(&key_hash)
                 .bind(&key_prefix)
@@ -594,21 +595,26 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
                 println!("API Key created (save this — it won't be shown again):");
                 println!("  Key:  {key}");
+                println!("  User ID: {}", api_key_subject(id));
                 println!("  Name: {name}");
                 println!("  Role: {role_enum}");
             }
             ApiKeyCmd::List => {
-                let rows = sqlx::query_as::<_, (String, String, String, Option<time::OffsetDateTime>)>(
-                    "SELECT key_prefix, name, role, expires_at FROM api_keys WHERE revoked_at IS NULL ORDER BY created_at DESC",
+                let rows = sqlx::query_as::<_, (Uuid, String, String, String, Option<time::OffsetDateTime>)>(
+                    "SELECT id, key_prefix, name, role, expires_at FROM api_keys WHERE revoked_at IS NULL ORDER BY created_at DESC",
                 )
                 .fetch_all(store.read_pool())
                 .await?;
-                println!("{:<16} {:<20} {:<8} EXPIRES", "PREFIX", "NAME", "ROLE");
-                for (prefix, name, role, expires) in rows {
+                println!(
+                    "{:<16} {:<43} {:<20} {:<8} EXPIRES",
+                    "PREFIX", "USER ID", "NAME", "ROLE"
+                );
+                for (id, prefix, name, role, expires) in rows {
                     let exp = expires
                         .map(|e| e.to_string())
                         .unwrap_or_else(|| "never".into());
-                    println!("{:<16} {:<20} {:<8} {}", prefix, name, role, exp);
+                    let user_id = api_key_subject(id);
+                    println!("{prefix:<16} {user_id:<43} {name:<20} {role:<8} {exp}");
                 }
             }
             ApiKeyCmd::Revoke { key } => {

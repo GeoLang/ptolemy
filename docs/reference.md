@@ -342,7 +342,8 @@ caller with auth off.
 
 An API key from `ptolemy api-key create` is sent as
 `Authorization: Bearer ptk_...`. Its subject is `apikey:<row id>` and it runs
-with the role stored on the row.
+with the role stored on the row. `create` and `list` print the subject as the
+user id, and a [grant](#grants) takes it unchanged as `user_id`.
 
 ### Grants
 
@@ -1298,7 +1299,8 @@ ptolemy api-key list
 ptolemy api-key revoke ptk_abc123
 ```
 
-The key is printed once and stored as a SHA-256 hash. `list` shows prefixes.
+The key is printed once and stored as a SHA-256 hash. `list` shows prefixes and
+user ids. The user id is the `user_id` of a [grant](#grants) to the key.
 `revoke` takes a prefix or the full key. `--role` takes `admin`, `editor` or
 `viewer`, and anything else becomes `viewer`. `--expires-days` defaults to 365,
 and `0` means never.

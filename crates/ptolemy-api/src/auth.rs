@@ -596,7 +596,7 @@ async fn authenticate_api_key(
         .await
         .map_err(|_| ())?;
     Ok(row.map(|row| Claims {
-        sub: format!("apikey:{}", row.id),
+        sub: ptolemy_storage::api_key_subject(row.id),
         // unused after the row is accepted; a far-future placeholder so the
         // claim shape stays the same as a JWT
         exp: 4_102_444_800,
