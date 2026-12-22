@@ -110,6 +110,8 @@ async fn allowed(
     Ok(private.iter().all(|id| readable.contains(id)))
 }
 
+const CATALOG_SEARCH_ROUTE: &str = "/api/v1/catalog/search";
+
 pub async fn visibility_middleware(
     State(store): State<AppState>,
     request: Request,
@@ -118,6 +120,10 @@ pub async fn visibility_middleware(
     // dev mode: no verified identity exists, so there is nothing to enforce
     // against and enforcing would lock the dev flow out of its own data
     if request.extensions().get::<AuthEnabled>().is_none() {
+        return next.run(request).await;
+    }
+    // search words are free text, and a uuid typed there answers 404 only when it is private
+    if route_template(request.extensions()) == Some(CATALOG_SEARCH_ROUTE) {
         return next.run(request).await;
     }
 

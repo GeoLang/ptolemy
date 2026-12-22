@@ -135,9 +135,10 @@ const QUERY: &[(&str, &str)] = &[
         "GET /api/v1/routes/{id}/subline",
         "from_measure=0&to_measure=1",
     ),
-    ("GET /api/v1/catalog/search", "q=sweep"),
-    // the tag filter is a second query in the same handler
-    ("GET /api/v1/catalog/search", "q=sweep&tag=sweep"),
+    (
+        "GET /api/v1/catalog/search",
+        "q=sweep&tag=sweep&bbox=-1,-1,1,1",
+    ),
     ("GET /api/v1/crs/search", "q=4326"),
     (
         "GET /api/v1/comps/search",
@@ -361,6 +362,10 @@ const BODY: &[(&str, &str)] = &[
     (
         "PUT /api/v1/datasets/{id}/metadata",
         r#"{"description":"sweep"}"#,
+    ),
+    (
+        "POST /api/v1/datasets/{id}/listing",
+        r#"{"version":"sweep"}"#,
     ),
     ("POST /api/v1/datasets/{id}/networks", r#"{"name":"sweep"}"#),
     (

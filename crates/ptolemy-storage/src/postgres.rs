@@ -81,7 +81,7 @@ pub fn mvt_simplify_tolerance(z: i32) -> f64 {
 /// external variant only has to swap the FROM clause. `columns` is the
 /// projection: the DISTINCT ON sorts every version in the chain, so a query
 /// that only counts should not drag geometry through it.
-fn latest_cte(columns: &str) -> String {
+pub(crate) fn latest_cte(columns: &str) -> String {
     format!(
         "WITH RECURSIVE chain AS (
         SELECT c.id, c.parent_id

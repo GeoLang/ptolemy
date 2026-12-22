@@ -10462,6 +10462,7 @@ async fn listing_mentions(
 async fn test_private_dataset_is_absent_from_every_listing() {
     let app = setup_app_authed().await;
     let (dataset_id, _, carol) = seed_private_dataset(&app).await;
+    publish_as(&app, &carol, dataset_id, "private roads", "1").await;
     let id = dataset_id.to_string();
     let eve = token_for_user("eve", Role::Editor);
     let root = token_for_user("root", Role::Admin);
@@ -10482,6 +10483,7 @@ async fn test_private_dataset_is_absent_from_every_listing() {
     // dataset has none)
     for uri in [
         "/api/v1/datasets",
+        "/api/v1/catalog/search",
         "/api/v1/ogc/collections",
         "/api/v1/qgis/datasets",
     ] {
@@ -10525,17 +10527,10 @@ async fn test_a_grant_puts_a_private_dataset_back_in_the_listings() {
 async fn test_public_datasets_stay_in_every_listing() {
     let app = setup_app_authed().await;
     let carol = token_for_user("carol", Role::Editor);
-    let (status, dataset) = request_as(
-        &app,
-        "POST",
-        "/api/v1/datasets",
-        Some(&carol),
-        Some(new_public_dataset_body()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{dataset}");
-    let id = dataset["id"].as_str().unwrap().to_string();
-    let name = dataset["name"].as_str().unwrap().to_string();
+    let name = format!("public_{}", Uuid::now_v7());
+    let (dataset_id, _) = dataset_with_one_point(&app, &carol, &name, "public").await;
+    publish_as(&app, &carol, dataset_id, "", "1").await;
+    let id = dataset_id.to_string();
 
     // tagged so the tag branch of catalog search is exercised too
     let (status, body) = request_as(
@@ -10581,23 +10576,21 @@ async fn test_catalog_search_limit_counts_only_visible_rows() {
     let tag = format!("t{}", Uuid::now_v7().simple());
 
     let mut public_id = String::new();
-    for visibility in ["private", "public"] {
-        let mut body = new_dataset_body();
-        body["visibility"] = json!(visibility);
-        let (status, ds) =
-            request_as(&app, "POST", "/api/v1/datasets", Some(&carol), Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{ds}");
-        let id = ds["id"].as_str().unwrap().to_string();
-        request_as(
+    // search sorts by name, so the private row comes first
+    for (name, visibility) in [("a_roads", "private"), ("b_roads", "public")] {
+        let (dataset_id, _) = dataset_with_one_point(&app, &carol, name, visibility).await;
+        publish_as(&app, &carol, dataset_id, "", "1").await;
+        let (status, body) = request_as(
             &app,
             "POST",
-            &format!("/api/v1/datasets/{id}/tags"),
+            &format!("/api/v1/datasets/{dataset_id}/tags"),
             Some(&carol),
             Some(json!({"tag": tag})),
         )
         .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
         if visibility == "public" {
-            public_id = id;
+            public_id = dataset_id.to_string();
         }
     }
 
@@ -10608,6 +10601,490 @@ async fn test_catalog_search_limit_counts_only_visible_rows() {
         listing_mentions(&app, &uri, None, &public_id).await,
         "the private row consumed the limit window"
     );
+}
+
+// ─── Published listings ─────────────────────────────────────────────
+
+async fn dataset_with_one_point(
+    app: &axum::Router,
+    token: &str,
+    name: &str,
+    visibility: &str,
+) -> (Uuid, Uuid) {
+    let (status, dataset) = request_as(
+        app,
+        "POST",
+        "/api/v1/datasets",
+        Some(token),
+        Some(json!({"name": name, "geometry_type": "point", "srid": 4326,
+                    "created_by": "test", "visibility": visibility})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    let dataset_id = Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap();
+    let (status, branch) = request_as(
+        app,
+        "POST",
+        &format!("/api/v1/datasets/{dataset_id}/branches"),
+        Some(token),
+        Some(json!({"name": "main", "created_by": "test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{branch}");
+    let branch_id = Uuid::parse_str(branch["id"].as_str().unwrap()).unwrap();
+    let (status, body) = commit_as(app, branch_id, token).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    (dataset_id, branch_id)
+}
+
+fn listing_metadata(description: &str) -> Value {
+    json!({
+        "description": description,
+        "license": "Open Government Licence – Toronto",
+        "license_url": "https://open.toronto.ca/open-data-licence/",
+        "attribution": "City of Toronto",
+        "keywords": ["cadastre"],
+    })
+}
+
+async fn publish_as(
+    app: &axum::Router,
+    token: &str,
+    dataset_id: Uuid,
+    description: &str,
+    version: &str,
+) -> Value {
+    let (status, body) = request_as(
+        app,
+        "PUT",
+        &format!("/api/v1/datasets/{dataset_id}/metadata"),
+        Some(token),
+        Some(listing_metadata(description)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "metadata: {body}");
+    let (status, body) = request_as(
+        app,
+        "POST",
+        &format!("/api/v1/datasets/{dataset_id}/listing"),
+        Some(token),
+        Some(json!({"version": version})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish: {body}");
+    body
+}
+
+async fn found_names(app: &axum::Router, query: &str, token: Option<&str>) -> Vec<String> {
+    let uri = format!("/api/v1/catalog/search?{query}");
+    let (status, body) = request_as(app, "GET", &uri, token, None).await;
+    assert_eq!(status, StatusCode::OK, "GET {uri}: {body}");
+    body.as_array()
+        .unwrap()
+        .iter()
+        .map(|listing| listing["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_dataset_is_searchable_from_publish_to_unpublish() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let (dataset_id, branch_id) = dataset_with_one_point(&app, &carol, "parcels", "public").await;
+    let (status, body) = request_as(
+        &app,
+        "POST",
+        &format!("/api/v1/branches/{branch_id}/commit"),
+        Some(&carol),
+        Some(json!({"message": "second", "author": "x", "operations": [
+            {"type": "insert", "geometry_wkb_hex": point_wkb(-79.5, 43.25), "properties": {}}
+        ]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(found_names(&app, "", Some(&carol)).await.is_empty());
+
+    let published = publish_as(&app, &carol, dataset_id, "Toronto lots", " 2026-12-22 ").await;
+    let (status, found) = request_as(&app, "GET", "/api/v1/catalog/search", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found, json!([published]));
+    let mut expected = json!({
+        "id": dataset_id,
+        "name": "parcels",
+        "description": "Toronto lots",
+        "license": "Open Government Licence – Toronto",
+        "license_url": "https://open.toronto.ca/open-data-licence/",
+        "attribution": "City of Toronto",
+        "version": "2026-12-22",
+        "coverage": [-79.5, 1.0, 1.0, 43.25],
+        "feature_count": 2,
+        "geometry_type": "point",
+        "visibility": "public",
+        "branch_id": branch_id,
+        "changed_since_version": false,
+    });
+    expected["published_at"] = published["published_at"].clone();
+    assert!(published["published_at"].is_string(), "{published}");
+    assert_eq!(published, expected);
+
+    let (status, body) = commit_as(&app, branch_id, &carol).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (_, found) = request_as(&app, "GET", "/api/v1/catalog/search", None, None).await;
+    assert_eq!(found[0]["changed_since_version"], true, "{found}");
+    assert_eq!(found[0]["feature_count"], 2, "{found}");
+
+    let republished = publish_as(&app, &carol, dataset_id, "Toronto lots", "2027-01-05").await;
+    assert_eq!(republished["version"], "2027-01-05");
+    assert_eq!(republished["feature_count"], 3);
+    assert_eq!(republished["changed_since_version"], false);
+
+    let listing_uri = format!("/api/v1/datasets/{dataset_id}/listing");
+    for _ in 0..2 {
+        let (status, body) = request_as(&app, "DELETE", &listing_uri, Some(&carol), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    assert!(found_names(&app, "", Some(&carol)).await.is_empty());
+    let metadata_uri = format!("/api/v1/datasets/{dataset_id}/metadata");
+    let (status, metadata) = request_as(&app, "GET", &metadata_uri, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{metadata}");
+    let mut kept = listing_metadata("Toronto lots");
+    kept["source"] = Value::Null;
+    assert_eq!(metadata, kept);
+}
+
+#[tokio::test]
+async fn publishing_refuses_a_dataset_that_is_not_ready() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let listing_uri = format!("/api/v1/datasets/{dataset_id}/listing");
+    let metadata_uri = format!("/api/v1/datasets/{dataset_id}/metadata");
+    let refusal = async |version: &str| {
+        let (status, body) = post_json(&app, &listing_uri, json!({"version": version})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        body["error"].as_str().unwrap().to_string()
+    };
+    let put_metadata =
+        async |body: Value| request_as(&app, "PUT", &metadata_uri, None, Some(body)).await;
+
+    assert!(refusal("1").await.contains("license"));
+    for credit in ["license", "license_url", "attribution"] {
+        let mut metadata = listing_metadata("");
+        metadata.as_object_mut().unwrap().remove(credit);
+        let (status, body) = put_metadata(metadata).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(refusal("1").await.contains(credit), "without {credit}");
+    }
+    let mut blank_license = listing_metadata("");
+    blank_license["license"] = json!(" ");
+    put_metadata(blank_license).await;
+    assert!(refusal("1").await.contains("license"));
+
+    let (status, body) = put_metadata(listing_metadata("")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(refusal(" ").await.contains("version"));
+    assert!(refusal("1").await.contains("no main branch"));
+
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    assert!(refusal("1").await.contains("no features"));
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "insert", "feature_id": feature_id,
+                "geometry_wkb_hex": point_wkb(500000.0, 4833438.0), "properties": {}}]),
+    )
+    .await;
+    assert!(refusal("1").await.contains("longitude"));
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "delete", "feature_id": feature_id}]),
+    )
+    .await;
+    assert!(refusal("1").await.contains("no features"));
+    assert!(found_names(&app, "", None).await.is_empty());
+
+    let (status, _) = post_json(&app, &listing_uri, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn metadata_keeps_the_credits_of_a_published_dataset() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, _, _) = branch_with_one_point(&app).await;
+    let uri = format!("/api/v1/datasets/{dataset_id}/metadata");
+    publish_as(&app, "unused", dataset_id, "before", "1").await;
+
+    for credit in ["license", "license_url", "attribution"] {
+        let mut metadata = listing_metadata("after");
+        metadata.as_object_mut().unwrap().remove(credit);
+        let (status, body) = request_as(&app, "PUT", &uri, None, Some(metadata)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "without {credit}: {body}");
+    }
+    let mut scripted = listing_metadata("after");
+    scripted["license_url"] = json!("javascript:alert(1)");
+    let (status, body) = request_as(&app, "PUT", &uri, None, Some(scripted)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (_, found) = get_json(&app, "/api/v1/catalog/search").await;
+    assert_eq!(found[0]["description"], "before", "{found}");
+}
+
+#[tokio::test]
+async fn coverage_is_longitude_and_latitude_for_a_projected_dataset() {
+    let (app, state) = setup_app().await;
+    let (status, dataset) = post_json(
+        &app,
+        "/api/v1/datasets",
+        json!({"name": "utm", "geometry_type": "point", "srid": 26919, "native_srid": 26919,
+               "created_by": "test", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    let dataset_id = Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap();
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let (longitude, latitude): (f64, f64) = sqlx::query_as(
+        "SELECT ST_X(p), ST_Y(p) FROM (SELECT ST_Transform(
+             ST_SetSRID(ST_GeomFromWKB(decode($1, 'hex')), 26919), 4326) AS p) t",
+    )
+    .bind(NATIVE_HEX)
+    .fetch_one(state.read_pool())
+    .await
+    .unwrap();
+    commit_features(
+        &app,
+        branch_id,
+        json!([{"type": "insert", "geometry_wkb_hex": point_wkb(longitude, latitude),
+                "properties": {}, "native_geometry_wkb_hex": NATIVE_HEX, "native_srid": 26919}]),
+    )
+    .await;
+
+    let published = publish_as(&app, "unused", dataset_id, "", "1").await;
+    assert_eq!(
+        published["coverage"],
+        json!([longitude, latitude, longitude, latitude])
+    );
+    assert!((-72.0..-66.0).contains(&longitude), "{longitude}");
+}
+
+#[tokio::test]
+async fn every_search_word_must_match_and_any_field_can() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    for (name, description) in [
+        ("parcels", "Property boundaries with 100% zoning"),
+        ("toronto_census_da", "Population by area"),
+    ] {
+        let (dataset_id, _) = dataset_with_one_point(&app, &carol, name, "public").await;
+        publish_as(&app, &carol, dataset_id, description, "1").await;
+    }
+
+    // listing_metadata puts "City of Toronto" in the attribution and "cadastre" in the keywords
+    for (words, expected) in [
+        ("toronto%20zoning", vec!["parcels"]),
+        ("ZONING%20%20Toronto", vec!["parcels"]),
+        ("cadastre+population", vec!["toronto_census_da"]),
+        ("toronto", vec!["parcels", "toronto_census_da"]),
+        ("toronto+calgary", vec![]),
+        ("100%25", vec!["parcels"]),
+        ("s_da", vec!["toronto_census_da"]),
+        ("l_s", vec![]),
+        ("%25", vec!["parcels"]),
+    ] {
+        assert_eq!(
+            found_names(&app, &format!("q={words}"), None).await,
+            expected,
+            "q={words}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_box_filter_keeps_overlapping_coverage() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    for (name, [west, south, east, north]) in [
+        ("fiji", [177.0, -19.0, 179.0, -16.0]),
+        ("samoa", [-173.0, -14.0, -171.0, -13.0]),
+        ("toronto", [-79.6, 43.5, -79.1, 43.9]),
+    ] {
+        let (dataset_id, branch_id) = dataset_with_one_point(&app, &carol, name, "public").await;
+        let (status, body) = request_as(
+            &app,
+            "GET",
+            &format!("/api/v1/branches/{branch_id}/features"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = request_as(
+            &app,
+            "POST",
+            &format!("/api/v1/branches/{branch_id}/commit"),
+            Some(&carol),
+            Some(json!({"message": "corners", "author": "x", "operations": [
+                {"type": "delete", "feature_id": body["features"][0]["id"]},
+                {"type": "insert", "geometry_wkb_hex": point_wkb(west, south), "properties": {}},
+                {"type": "insert", "geometry_wkb_hex": point_wkb(east, north), "properties": {}},
+            ]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        publish_as(&app, &carol, dataset_id, "", "1").await;
+    }
+
+    for (bbox, expected) in [
+        ("-79.4,43.6,-79.3,43.7", vec!["toronto"]),
+        ("-79.1,43.9,-70,50", vec!["toronto"]),
+        ("-79.0999,43.6,-70,50", vec![]),
+        ("-79.4,43.91,-79.3,44", vec![]),
+        ("178,-20,-172,-10", vec!["fiji", "samoa"]),
+        ("179.5,-20,-172,-10", vec!["samoa"]),
+        ("179.5,-20,-175,-10", vec![]),
+        ("-180,-90,180,90", vec!["fiji", "samoa", "toronto"]),
+    ] {
+        assert_eq!(
+            found_names(&app, &format!("bbox={bbox}"), None).await,
+            expected,
+            "bbox={bbox}"
+        );
+    }
+    for bbox in ["", "1,2,3", "a,b,c,d", "0,10,1,5", "0,0,NaN,1", "0,0,1,1,1"] {
+        let uri = format!("/api/v1/catalog/search?bbox={bbox}");
+        let (status, body) = request_as(&app, "GET", &uri, None, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn the_search_limit_is_clamped() {
+    let (app, state) = setup_app().await;
+    let (dataset_id, _, _) = branch_with_one_point(&app).await;
+    publish_as(&app, "unused", dataset_id, "", "1").await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TEMP TABLE copies ON COMMIT DROP AS
+           SELECT gen_random_uuid() AS id, n FROM generate_series(1, 205) n;
+         INSERT INTO datasets (id, name, geometry_type, created_by, visibility)
+           SELECT id, 'copy_' || n, 'point', 'test', 'public' FROM copies;
+         INSERT INTO branches (id, dataset_id, name, created_by)
+           SELECT gen_random_uuid(), id, 'main', 'test' FROM copies;
+         INSERT INTO dataset_metadata (dataset_id, license, license_url, attribution, version,
+                                       version_changeset_id, published_at, coverage, feature_count)
+           SELECT c.id, m.license, m.license_url, m.attribution, m.version,
+                  m.version_changeset_id, m.published_at, m.coverage, m.feature_count
+             FROM copies c, dataset_metadata m WHERE m.dataset_id = '{dataset_id}'"
+    )))
+    .execute(state.unguarded_pool())
+    .await
+    .unwrap();
+
+    for (query, expected) in [
+        ("", 50),
+        ("limit=60", 60),
+        ("limit=1000000", 200),
+        ("limit=0", 1),
+        ("limit=-5", 1),
+    ] {
+        assert_eq!(
+            found_names(&app, query, None).await.len(),
+            expected,
+            "{query}"
+        );
+    }
+    let (status, _) = get_json(&app, "/api/v1/catalog/search?limit=many").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_published_private_dataset_answers_like_one_that_does_not_exist() {
+    let app = setup_app_authed().await;
+    let (dataset_id, branch_id, carol) = seed_private_dataset(&app).await;
+    publish_as(&app, &carol, dataset_id, "secret site plan", "1").await;
+    let eve = token_for_user("eve", Role::Editor);
+    let unknown = Uuid::now_v7();
+
+    let found = found_names(&app, "q=secret", Some(&carol)).await;
+    assert_eq!(found.len(), 1);
+    for token in [None, Some(eve.as_str())] {
+        // a uuid in the words is free text, so it must not answer 404 only for a private id
+        for words in ["secret", &dataset_id.to_string(), &branch_id.to_string()] {
+            let hits = found_names(&app, &format!("q={words}"), token).await;
+            assert!(hits.is_empty(), "q={words}: {hits:?}");
+        }
+        let sample_uri = format!("/api/v1/branches/{branch_id}/features?limit=10");
+        let (status, body) = request_as(&app, "GET", &sample_uri, token, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    for (method, path, body) in [
+        ("GET", "metadata", None),
+        ("PUT", "metadata", Some(listing_metadata("mine"))),
+        ("GET", "tags", None),
+        ("POST", "tags", Some(json!({"tag": "mine"}))),
+        ("DELETE", "tags/mine", None),
+        ("POST", "listing", Some(json!({"version": "2"}))),
+        ("DELETE", "listing", None),
+    ] {
+        for id in [dataset_id, unknown] {
+            let uri = format!("/api/v1/datasets/{id}/{path}");
+            let answer = request_as(&app, method, &uri, Some(&eve), body.clone()).await;
+            assert_eq!(
+                answer,
+                (StatusCode::NOT_FOUND, json!({"error": "not found"})),
+                "{method} {uri}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_a_dataset_to_private_hides_its_listing_and_sample() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let (dataset_id, branch_id) = dataset_with_one_point(&app, &carol, "parcels", "public").await;
+    publish_as(&app, &carol, dataset_id, "", "1").await;
+    let sample_uri = format!("/api/v1/branches/{branch_id}/features?limit=10");
+    let (status, _) = request_as(&app, "GET", &sample_uri, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found_names(&app, "", None).await, ["parcels"]);
+
+    let (status, body) = request_as(
+        &app,
+        "PATCH",
+        &format!("/api/v1/datasets/{dataset_id}"),
+        Some(&carol),
+        Some(json!({"visibility": "private"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = request_as(&app, "GET", &sample_uri, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(found_names(&app, "", None).await.is_empty());
+    assert_eq!(found_names(&app, "", Some(&carol)).await, ["parcels"]);
+}
+
+#[tokio::test]
+async fn publishing_needs_write_access() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let (dataset_id, _) = dataset_with_one_point(&app, &carol, "parcels", "public").await;
+    publish_as(&app, &carol, dataset_id, "", "1").await;
+    let uri = format!("/api/v1/datasets/{dataset_id}/listing");
+    let eve = token_for_user("eve", Role::Editor);
+
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(eve.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let version = Some(json!({"version": "2"}));
+        let (status, body) = request_as(&app, "POST", &uri, token, version).await;
+        assert_eq!(status, expected, "{body}");
+        let (status, body) = request_as(&app, "DELETE", &uri, token, None).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (_, found) = request_as(&app, "GET", "/api/v1/catalog/search", None, None).await;
+    assert_eq!(found[0]["version"], "1", "{found}");
 }
 
 /// Dev mode lists everything, as the rest of it does.

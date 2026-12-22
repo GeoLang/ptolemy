@@ -19,7 +19,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::grant::WriteGrant;
-use crate::postgres::{PgStore, StoreError};
+use crate::postgres::{PgStore, StoreError, latest_cte};
 use crate::topology::{Scope, check_rule, validate_topology_rule};
 use crate::write_rules::{
     BranchViolation, check_stored_features, dataset_write_rules, stored_features_conflict,
@@ -452,12 +452,37 @@ pub struct DatasetMetadataInput<'a> {
     pub description: &'a str,
     pub source: Option<&'a str>,
     pub license: Option<&'a str>,
+    pub license_url: Option<&'a str>,
     pub attribution: Option<&'a str>,
     pub keywords: &'a [String],
 }
 
+const LISTING_NEEDS_CREDITS: &str =
+    "a published dataset needs a license, a license_url and an attribution in its metadata";
+
+fn has_listing_credits(
+    license: Option<&str>,
+    license_url: Option<&str>,
+    attribution: Option<&str>,
+) -> bool {
+    [license, license_url, attribution]
+        .iter()
+        .all(|credit| credit.is_some_and(|text| !text.trim().is_empty()))
+}
+
 impl PgStore {
+    async fn ensure_dataset_exists(&self, dataset_id: Uuid) -> Result<(), StoreError> {
+        sqlx::query("SELECT 1 FROM datasets WHERE id = $1")
+            .bind(dataset_id)
+            .fetch_optional(&self.pool)
+            .await?
+            // visibility_middleware answers a private id with these same words
+            .ok_or_else(|| StoreError::NotFound("not found".into()))?;
+        Ok(())
+    }
+
     pub async fn add_dataset_tag(&self, grant: &WriteGrant, tag: &str) -> Result<(), StoreError> {
+        self.ensure_dataset_exists(grant.id()).await?;
         sqlx::query(
             "INSERT INTO dataset_tags (dataset_id, tag) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
@@ -475,6 +500,7 @@ impl PgStore {
         grant: &WriteGrant,
         tag: &str,
     ) -> Result<(), StoreError> {
+        self.ensure_dataset_exists(grant.id()).await?;
         sqlx::query("DELETE FROM dataset_tags WHERE dataset_id = $1 AND tag = $2")
             .bind(grant.id())
             .bind(tag)
@@ -488,18 +514,132 @@ impl PgStore {
         grant: &WriteGrant,
         input: &DatasetMetadataInput<'_>,
     ) -> Result<(), StoreError> {
+        self.ensure_dataset_exists(grant.id()).await?;
+        let mut tx = self.pool.begin().await?;
+        let published: Option<bool> = sqlx::query_scalar(
+            "SELECT version IS NOT NULL FROM dataset_metadata WHERE dataset_id = $1 FOR UPDATE",
+        )
+        .bind(grant.id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if published == Some(true)
+            && !has_listing_credits(input.license, input.license_url, input.attribution)
+        {
+            return Err(StoreError::Conflict(LISTING_NEEDS_CREDITS.into()));
+        }
         sqlx::query(
-            "INSERT INTO dataset_metadata (dataset_id, description, source, license, attribution, keywords, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, now())
+            "INSERT INTO dataset_metadata (dataset_id, description, source, license, license_url, attribution, keywords, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, now())
              ON CONFLICT (dataset_id) DO UPDATE SET
-                description = $2, source = $3, license = $4, attribution = $5, keywords = $6, updated_at = now()",
+                description = $2, source = $3, license = $4, license_url = $5, attribution = $6, keywords = $7, updated_at = now()",
         )
         .bind(grant.id())
         .bind(input.description)
         .bind(input.source)
         .bind(input.license)
+        .bind(input.license_url)
         .bind(input.attribution)
         .bind(input.keywords)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn publish_dataset(
+        &self,
+        grant: &WriteGrant,
+        version: &str,
+    ) -> Result<(), StoreError> {
+        let version = version.trim();
+        if version.is_empty() {
+            return Err(StoreError::Invalid("version must not be blank".into()));
+        }
+        self.ensure_dataset_exists(grant.id()).await?;
+        let mut tx = self.pool.begin().await?;
+        let credits = sqlx::query(
+            "SELECT license, license_url, attribution FROM dataset_metadata
+              WHERE dataset_id = $1 FOR UPDATE",
+        )
+        .bind(grant.id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !credits.is_some_and(|row| {
+            has_listing_credits(
+                row.get("license"),
+                row.get("license_url"),
+                row.get("attribution"),
+            )
+        }) {
+            return Err(StoreError::Invalid(LISTING_NEEDS_CREDITS.into()));
+        }
+        let main_branch: Uuid =
+            sqlx::query_scalar("SELECT id FROM branches WHERE dataset_id = $1 AND name = 'main'")
+                .bind(grant.id())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::Invalid("the dataset has no main branch".into()))?;
+
+        let measured = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{latest},
+             live AS (
+                 SELECT count(*) AS feature_count, ST_Extent(geometry) AS extent
+                   FROM latest WHERE operation <> 'delete'
+             )
+             SELECT (SELECT head FROM branches WHERE id = $1) AS head, feature_count,
+                    ST_XMin(extent) AS west, ST_YMin(extent) AS south,
+                    ST_XMax(extent) AS east, ST_YMax(extent) AS north
+               FROM live",
+            latest = latest_cte("fv.feature_id, fv.operation, fv.geometry"),
+        )))
+        .bind(main_branch)
+        .fetch_one(&mut *tx)
+        .await?;
+        let (Some(west), Some(south), Some(east), Some(north)) = (
+            measured.get::<Option<f64>, _>("west"),
+            measured.get::<Option<f64>, _>("south"),
+            measured.get::<Option<f64>, _>("east"),
+            measured.get::<Option<f64>, _>("north"),
+        ) else {
+            return Err(StoreError::Invalid(
+                "the main branch has no features with a geometry".into(),
+            ));
+        };
+        if west < -180.0 || east > 180.0 || south < -90.0 || north > 90.0 {
+            return Err(StoreError::Invalid(format!(
+                "the features extend to {west},{south},{east},{north}, which is not longitude and latitude"
+            )));
+        }
+
+        sqlx::query(
+            "UPDATE dataset_metadata
+                SET version = $2, version_changeset_id = $3, published_at = now(),
+                    feature_count = $4, coverage = ST_MakeEnvelope($5, $6, $7, $8, 4326)
+              WHERE dataset_id = $1",
+        )
+        .bind(grant.id())
+        .bind(version)
+        .bind(measured.get::<Uuid, _>("head"))
+        .bind(measured.get::<i64, _>("feature_count"))
+        .bind(west)
+        .bind(south)
+        .bind(east)
+        .bind(north)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn unpublish_dataset(&self, grant: &WriteGrant) -> Result<(), StoreError> {
+        self.ensure_dataset_exists(grant.id()).await?;
+        sqlx::query(
+            "UPDATE dataset_metadata
+                SET version = NULL, version_changeset_id = NULL, published_at = NULL,
+                    feature_count = NULL, coverage = NULL
+              WHERE dataset_id = $1",
+        )
+        .bind(grant.id())
         .execute(&self.pool)
         .await?;
         Ok(())

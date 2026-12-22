@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - 2026-12-22: `ptolemy api-key create` and `ptolemy api-key list` print the
   key's user id, `apikey:<row id>`, which is the `user_id` a grant takes.
+- 2026-12-22: **datasets can be published**. `POST /api/v1/datasets/{id}/listing`
+  stores a version, the coverage in EPSG:4326 and the feature count of `main`,
+  and `DELETE` removes them. Metadata takes a `license_url`. Migration 050 adds
+  the columns.
 
 ### Changed
 
@@ -18,6 +22,15 @@ All notable changes to this project will be documented in this file.
   keep their visibility.
 - 2026-12-22: **vector tiles are sent as `private` with `Vary: Authorization`**, so
   a shared cache or a signed-out browser does not serve a private dataset's tile.
+- 2026-12-22: **`/api/v1/catalog/search` returns published datasets only**, with
+  licence, version, coverage and feature count in place of tags. Every word of
+  `q` must match, where the whole phrase had to. It takes a `bbox`, sorts by
+  name and returns 200 rows at most.
+
+### Fixed
+
+- 2026-12-22: the metadata and tag routes answer 404 for an unknown dataset id,
+  as they do for a private one. Reads answered 200.
 
 ## [0.3.0] - 2026-12-22
 

@@ -121,7 +121,7 @@ fn supported_crs_uris(dataset_srid: i32) -> Vec<String> {
 }
 
 /// A CRS a request asked for, resolved against `spatial_ref_sys`.
-struct RequestedCrs {
+pub(crate) struct RequestedCrs {
     uri: String,
     srid: i32,
     /// A geographic EPSG code is served latitude first, so its coordinates are
@@ -130,7 +130,7 @@ struct RequestedCrs {
     swap_axes: bool,
 }
 
-fn default_crs() -> RequestedCrs {
+pub(crate) fn default_crs() -> RequestedCrs {
     RequestedCrs {
         uri: CRS84_URI.to_string(),
         srid: STORAGE_SRID,
@@ -308,15 +308,15 @@ fn default_items_limit() -> i64 {
     100
 }
 
-struct Bbox {
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
+pub(crate) struct Bbox {
+    pub(crate) min_x: f64,
+    pub(crate) min_y: f64,
+    pub(crate) max_x: f64,
+    pub(crate) max_y: f64,
 }
 
 impl Bbox {
-    fn parse(value: &str, crs: &RequestedCrs) -> Result<Bbox, OgcError> {
+    pub(crate) fn parse(value: &str, crs: &RequestedCrs) -> Result<Bbox, OgcError> {
         let invalid = || {
             OgcError::BadRequest(format!(
                 "invalid bbox: {value}, expected minx,miny,maxx,maxy"
@@ -667,7 +667,7 @@ async fn list_audit(
 
 // ─── Error Handling ─────────────────────────────────────────────────
 
-enum OgcError {
+pub(crate) enum OgcError {
     Store(sqlx::Error),
     StoreErr(ptolemy_storage::StoreError),
     NotFound(String),

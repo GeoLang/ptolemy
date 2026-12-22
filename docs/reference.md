@@ -399,6 +399,32 @@ External datasets are covered the same way. Listings leave it out: `/api/v1/data
 `/api/v1/catalog/search`, `/api/v1/ogc/collections`, `/api/v1/stac/collections`,
 `/api/v1/stac/search`, `/arcgis/rest/services` and `/api/v1/qgis/datasets`.
 
+### Published datasets
+
+`/api/v1/catalog/search` returns published datasets only. Publishing needs write
+access, a `license`, `license_url` and `attribution` in the dataset's metadata,
+and at least one feature with a geometry on `main`. It stores the coverage
+rectangle, the feature count and the time, and leaves visibility alone, so a
+published private dataset is found only by callers who can read it.
+
+```bash
+curl -X PUT "$PTOLEMY/api/v1/datasets/$DATASET/metadata" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"description": "Property boundaries with zoning",
+  "license": "Open Government Licence – Toronto",
+  "license_url": "https://open.toronto.ca/open-data-licence/",
+  "attribution": "Contains information licensed under the Open Government Licence – Toronto"}'
+curl -X POST "$PTOLEMY/api/v1/datasets/$DATASET/listing" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"version": "2026-12-22"}'
+curl "$PTOLEMY/api/v1/catalog/search?q=toronto+zoning&bbox=-79.5,43.6,-79.3,43.7"
+```
+
+Every word in `q` must appear in the name, description, keywords or
+attribution. `bbox` is `west,south,east,north` in degrees and keeps datasets
+whose rectangle overlaps it. West greater than east crosses the antimeridian.
+Results are sorted by name, 50 unless `limit` says otherwise, 200 at most.
+`changed_since_version` is true once `main` has a newer commit than the
+published one, and publishing again updates the listing.
+
 ## Workspaces and projects
 
 `/api/v1/workspaces` holds workspaces, `/api/v1/workspaces/{id}/projects` their
@@ -1006,7 +1032,9 @@ are outside this codebase.
 | GET | `/arcgis/rest/services/{service}/FeatureServer/jobs/{jobId}` | ArcGIS extract job status |
 | GET | `/arcgis/rest/services/{service}/FeatureServer/changefiles/{jobId}` | ArcGIS change file |
 | GET | `/api/v1/audit` | Audit log, `limit` and `actor` (admin) |
-| GET | `/api/v1/catalog/search` | Search datasets (text + tags) |
+| GET | `/api/v1/catalog/search` | Search published datasets by `q`, `tag` and `bbox` |
+| POST | `/api/v1/datasets/{id}/listing` | Publish the head of `main` as `{"version": "2026-12-22"}` |
+| DELETE | `/api/v1/datasets/{id}/listing` | Take a dataset out of search |
 | GET | `/api/v1/datasets/{id}/tags` | List dataset tags |
 | POST | `/api/v1/datasets/{id}/tags` | Add tag |
 | DELETE | `/api/v1/datasets/{id}/tags/{tag}` | Remove tag |
