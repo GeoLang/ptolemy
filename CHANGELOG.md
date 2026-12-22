@@ -56,6 +56,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-22: **pages of an external dataset are fast again**. `features/filter`,
+  OGC items and the exports read every row of the table and converted each
+  geometry to JSON for nothing. They now go in the order of the id column and
+  stop when the page is full. An id column of a type Postgres cannot sort, such
+  as `json`, is refused at registration. `serve` turns off Postgres JIT
+  compilation, which added about 200 ms to every OGC items request with a `bbox`.
 - 2026-12-17: **analysis of an external dataset no longer answers zero**.
   Analytics, geoprocessing, the quality report and the QGIS pull read the
   external table. `features/at`, repair and the similarity routes answer 409.

@@ -11,6 +11,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
+use ptolemy_core::external::ExternalSource;
 use ptolemy_storage::AuditEntry;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -509,6 +510,7 @@ async fn items(
         )
         .await?;
     let pool = store.source_pool(external.as_ref()).await?;
+    let order = ExternalSource::page_order(external.as_ref(), "feature_id");
 
     let live_in_time_range = "operation != 'delete'
               AND ($2::timestamptz IS NULL OR valid_to IS NULL OR valid_to > $2)
@@ -546,7 +548,7 @@ async fn items(
             SELECT feature_id, ST_AsGeoJSON({geometry})::jsonb as geojson, properties
             FROM {source}
             WHERE {filter}
-            ORDER BY feature_id
+            ORDER BY {order}
             LIMIT ${limit_parameter} OFFSET ${offset_parameter}",
             limit_parameter = filter_parameters + 1,
             offset_parameter = filter_parameters + 2,

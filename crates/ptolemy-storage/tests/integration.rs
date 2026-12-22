@@ -35,6 +35,25 @@ fn point_wkb(x: f64, y: f64) -> Vec<u8> {
     buf
 }
 
+#[tokio::test]
+async fn serving_connections_do_not_compile_queries() {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let pool = PgPool::connect_with(ptolemy_storage::with_serving_settings(
+        url.parse().unwrap(),
+        30,
+    ))
+    .await
+    .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT count(*) FROM generate_series(1, 1000000) x
+          WHERE ST_Intersects(ST_SetSRID(ST_MakePoint(x, 0), 4326), ST_MakeEnvelope(0, 0, 9, 9, 4326))",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(!plan.iter().any(|line| line.contains("JIT")), "{plan:#?}");
+}
+
 async fn setup() -> PgStore {
     setup_with_analyze_threshold(ptolemy_storage::DEFAULT_ANALYZE_ROW_THRESHOLD).await
 }

@@ -179,6 +179,11 @@ impl ExternalSource {
         } else {
             format!("ST_Transform(t.{geom}, 4326)")
         };
+        // postgis casts a geometry to GeoJSON inside to_jsonb, which costs more than the rest of the row
+        let row_without_geometry = format!(
+            "jsonb_populate_record(t, '{{\"{}\": null}}')",
+            self.table.geometry_column
+        );
         let prefilter = overlaps_4326
             .and_then(|w| self.prefilter(w))
             .map(|p| format!(" AND {p}"))
@@ -191,9 +196,10 @@ impl ExternalSource {
              {branch_expr}::uuid AS branch_id, \
              '{dataset_id}'::uuid AS dataset_id, \
              {geometry} AS geometry, \
-             to_jsonb(t) - {geom_key} AS properties, \
+             to_jsonb({row_without_geometry}) - {geom_key} AS properties, \
              NULL::timestamptz AS valid_from, \
-             NULL::timestamptz AS valid_to \
+             NULL::timestamptz AS valid_to, \
+             t.{id} AS source_key \
              FROM {relation} t WHERE t.{id} IS NOT NULL{prefilter})"
         )
     }
@@ -204,8 +210,16 @@ impl ExternalSource {
         let inner = self.features_subquery(branch_expr, overlaps_4326);
         format!(
             "(SELECT id AS feature_id, branch_id, dataset_id, 'insert' AS operation, \
-             geometry, properties, valid_from, valid_to FROM {inner} ext)"
+             geometry, properties, valid_from, valid_to, source_key FROM {inner} ext)"
         )
+    }
+
+    pub fn page_order(source: Option<&Self>, feature_id_column: &str) -> String {
+        match source {
+            // citext and numeric keys can compare equal and print differently, which gives them different feature ids
+            Some(_) => format!("source_key, {feature_id_column}"),
+            None => feature_id_column.to_string(),
+        }
     }
 
     /// Whether the relation's geometry is already in the SRID reads are served in.
@@ -326,7 +340,9 @@ mod tests {
         assert!(sql.contains("$1::uuid AS branch_id"));
         assert!(sql.contains("'00000000-0000-0000-0000-000000000000'::uuid AS dataset_id"));
         assert!(sql.contains("t.\"geom\" AS geometry"));
-        assert!(sql.contains("to_jsonb(t) - 'geom' AS properties"));
+        assert!(sql.contains(
+            "to_jsonb(jsonb_populate_record(t, '{\"geom\": null}')) - 'geom' AS properties"
+        ));
         assert!(sql.contains("FROM \"public\".\"parcels\" t"));
     }
 

@@ -10,7 +10,7 @@ use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType};
 use ptolemy_core::diff::DiffOp;
 use ptolemy_core::geoconvert::{ensure_geojson_is_wgs84, geojson_to_wkb, wkb_to_geojson};
-use ptolemy_storage::{PgStore, UserQuotas, with_statement_timeout};
+use ptolemy_storage::{PgStore, UserQuotas, with_serving_settings};
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
 use std::sync::Arc;
@@ -268,7 +268,7 @@ async fn main() -> anyhow::Result<()> {
     let connect_options: PgConnectOptions = cli.database_url.parse()?;
     let serving = matches!(cli.command, Commands::Serve { .. });
     let pool_connect_options = match serving {
-        true => with_statement_timeout(connect_options.clone(), cli.statement_timeout_seconds),
+        true => with_serving_settings(connect_options.clone(), cli.statement_timeout_seconds),
         false => connect_options.clone(),
     };
     let pool = sqlx::postgres::PgPoolOptions::new()

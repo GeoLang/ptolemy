@@ -153,7 +153,7 @@ needs its own copy of these parameters.
 | `PTOLEMY_EXTERNAL_DATABASE_URL` | Database external datasets are registered and read on. Use a read-only role | (external datasets off) |
 | `PTOLEMY_DB_MAX_CONNECTIONS` | Max DB pool connections | 10 |
 | `PTOLEMY_DB_MIN_CONNECTIONS` | Min DB pool connections. Idle connections close after 60 seconds | 0 |
-| `PTOLEMY_STATEMENT_TIMEOUT_SECONDS` | Seconds one SQL statement may run under `serve` before Postgres cancels it. `0` turns it off. Startup migrations and the other CLI commands run without it | 30 |
+| `PTOLEMY_STATEMENT_TIMEOUT_SECONDS` | Seconds one SQL statement may run under `serve` before Postgres cancels it. `0` turns it off. `serve` also turns off Postgres JIT compilation on its connections. Startup migrations and the other CLI commands run without it | 30 |
 | `PTOLEMY_ANALYZE_ROW_THRESHOLD` | Rows in one write that trigger an `ANALYZE`. `0` leaves it to autoanalyze | 1000 |
 | `PTOLEMY_EVENTS_RETENTION_DAYS` | Days a settled webhook delivery and its event are kept. `0` keeps them forever | 30 |
 | `PTOLEMY_WEBHOOK_ALLOW_PRIVATE_HOSTS` | `true` lets webhooks subscribe and deliver to loopback, private and link-local addresses, for a receiver on a local network. Any other value refuses them. With `true`, an admin's subscription can make the server post to the cloud metadata endpoint and to any service on its network, so leave it off on a shared or hosted deployment | `false` |
@@ -266,6 +266,9 @@ stores no versions or embeddings of the rows.
 Non-geometry columns become `properties`. Each row's id is hashed into a stable
 UUID and the original key stays in `properties`. Geometry is served in
 EPSG:4326.
+
+`features/filter`, OGC items and the exports return rows in the order of the id
+column. Give that column an index, so a page stops reading once it is full.
 
 Every non-geometry column is published, and a `public` dataset is readable
 anonymously. Register a view that selects only the columns you want public, or
@@ -984,7 +987,7 @@ are outside this codebase.
 | GET | `/api/v1/ogc/conformance` | OGC conformance |
 | GET | `/api/v1/ogc/collections` | OGC collections |
 | GET | `/api/v1/ogc/collections/{id}` | One OGC collection |
-| GET | `/api/v1/ogc/collections/{id}/items` | OGC feature items in id order. Page with `limit` (up to 10000) and the `next` link, filter with `bbox` and with `datetime` on valid time |
+| GET | `/api/v1/ogc/collections/{id}/items` | OGC feature items in id order, an external dataset's in the order of its id column. Page with `limit` (up to 10000) and the `next` link, filter with `bbox` and with `datetime` on valid time |
 | GET | `/api/v1/ogc/collections/{id}/items/{fid}` | OGC single feature |
 | GET | `/arcgis/rest/services` | ArcGIS service catalog |
 | GET | `/arcgis/rest/services/{service}/FeatureServer` | ArcGIS service root |

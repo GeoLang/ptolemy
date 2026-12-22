@@ -30,7 +30,7 @@ pub use postgres::{
     ApiKeyIdentity, Attachment, AttachmentMeta, AuditEntry, BranchPermission, CommitOptions,
     CompactionResult, CompactionRun, ConflictInfo, DatasetPermission, ExpectedHead, MergeChoice,
     MergeResult, PgStore, StoreError, VersionContent, WriteTarget, branch_features_subquery,
-    merge_choice, merge_updates, with_statement_timeout,
+    merge_choice, merge_updates, with_serving_settings,
 };
 pub use postgres::{LATEST_COLUMNS, MVT_TILE_EXTENT, PropertyFilter, mvt_simplify_tolerance};
 pub use quota::UserQuotas;

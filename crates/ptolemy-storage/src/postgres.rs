@@ -186,8 +186,15 @@ const EXTERNAL_HAS_NO_VERSIONS: &str =
 /// database, not only in this process.
 pub const EXTERNAL_DATABASE_URL: &str = "PTOLEMY_EXTERNAL_DATABASE_URL";
 
-pub fn with_statement_timeout(options: PgConnectOptions, seconds: u64) -> PgConnectOptions {
-    options.options([("statement_timeout", format!("{seconds}s"))])
+pub fn with_serving_settings(
+    options: PgConnectOptions,
+    statement_timeout_seconds: u64,
+) -> PgConnectOptions {
+    options.options([
+        ("statement_timeout", format!("{statement_timeout_seconds}s")),
+        // postgres compiles any query with ST_Intersects, about 100 ms each time, because postgis gives it a high cost
+        ("jit", "off".to_string()),
+    ])
 }
 
 // the last migration file v0.1.0 shipped
@@ -513,7 +520,7 @@ impl PgStore {
         .flatten();
 
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT t.{id} FROM {relation} t LIMIT 1"
+            "SELECT t.{id} FROM (SELECT {id} FROM {relation} LIMIT 1) t ORDER BY t.{id}"
         )))
         .fetch_optional(pool)
         .await
@@ -680,7 +687,7 @@ impl PgStore {
     fn external_connect_options(&self, url: &str) -> Result<PgConnectOptions, sqlx::Error> {
         let options: PgConnectOptions = url.parse()?;
         Ok(match self.external_statement_timeout_seconds {
-            Some(seconds) => with_statement_timeout(options, seconds),
+            Some(seconds) => with_serving_settings(options, seconds),
             None => options,
         })
     }
@@ -1945,6 +1952,7 @@ impl PgStore {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let (external, prelude, source) = self.latest_source(branch_id).await?;
+        let order = ExternalSource::page_order(external.as_ref(), "feature_id");
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
@@ -1952,7 +1960,7 @@ impl PgStore {
             FROM {source}
             WHERE operation != 'delete'
               AND properties->>$2 ILIKE '%' || $3 || '%'
-            ORDER BY feature_id
+            ORDER BY {order}
             LIMIT $4"
         )))
         .bind(branch_id)
@@ -1982,6 +1990,7 @@ impl PgStore {
         limit: i64,
     ) -> Result<Vec<Feature>, StoreError> {
         let (external, prelude, source) = self.latest_source(branch_id).await?;
+        let order = ExternalSource::page_order(external.as_ref(), "feature_id");
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{prelude}
             SELECT feature_id, dataset_id, ST_AsBinary(geometry) as geometry_wkb,
@@ -1990,7 +1999,7 @@ impl PgStore {
             WHERE operation != 'delete'
               AND ($2::jsonb IS NULL OR properties @> $2::jsonb)
               AND ($3::text IS NULL OR properties ? $3::text)
-            ORDER BY feature_id
+            ORDER BY {order}
             LIMIT $4"
         )))
         .bind(branch_id)

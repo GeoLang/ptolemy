@@ -15,6 +15,7 @@ use serde::Deserialize;
 use sqlx::Row;
 use uuid::Uuid;
 
+use ptolemy_core::external::ExternalSource;
 use ptolemy_storage::{MVT_TILE_EXTENT, mvt_simplify_tolerance};
 
 use crate::AppState;
@@ -102,12 +103,13 @@ async fn cql2_filter(
     let (external, source) = store
         .features_source_overlapping(branch_id, "$1", overlaps_4326.as_deref())
         .await?;
+    let order = ExternalSource::page_order(external.as_ref(), "id");
 
     let query = format!(
         "SELECT id, dataset_id, properties, ST_AsGeoJSON(geometry)::jsonb as geojson
          FROM {source} f
          WHERE branch_id = $1 AND ({where_clause})
-         ORDER BY id
+         ORDER BY {order}
          LIMIT ${limit_param} OFFSET ${offset_param}"
     );
 

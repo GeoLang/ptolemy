@@ -1931,14 +1931,13 @@ async fn test_ogc_items_bbox_keeps_what_crosses_the_box() {
 }
 
 #[tokio::test]
-async fn test_ogc_items_page_in_feature_id_order() {
+async fn test_ogc_items_page_in_id_column_order() {
     let (app, state) = setup_app().await;
-    // postgres reads this table in row order, and the md5 feature ids are in another order
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS ext_pages CASCADE;
          CREATE TABLE ext_pages (id integer PRIMARY KEY, geom geometry(Point, 4326));
          INSERT INTO ext_pages (id, geom)
-           SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 25) i;",
+           SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(25, 1, -1) i;",
     )
     .execute(state.external_pool().await.unwrap())
     .await
@@ -1959,11 +1958,10 @@ async fn test_ogc_items_page_in_feature_id_order() {
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             for feature in body["features"].as_array().unwrap() {
-                ids.push(feature["id"].as_str().unwrap().to_string());
+                ids.push(feature["properties"]["id"].as_i64().unwrap());
             }
         }
-        assert_eq!(ids.len(), 25, "{bbox}");
-        assert!(ids.is_sorted_by(|a, b| a < b), "{bbox}: {ids:?}");
+        assert_eq!(ids, (1..=25).collect::<Vec<_>>(), "{bbox}");
     }
 }
 
@@ -2232,14 +2230,13 @@ async fn test_ogc_conformance_leaves_out_openapi() {
 }
 
 #[tokio::test]
-async fn test_cql2_filter_pages_in_feature_id_order() {
+async fn test_cql2_filter_pages_in_id_column_order() {
     let (app, state) = setup_app().await;
-    // postgres reads this table in row order, and the md5 feature ids are in another order
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS ext_filter_pages CASCADE;
          CREATE TABLE ext_filter_pages (id integer PRIMARY KEY, geom geometry(Point, 4326));
          INSERT INTO ext_filter_pages (id, geom)
-           SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 25) i;",
+           SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(25, 1, -1) i;",
     )
     .execute(state.external_pool().await.unwrap())
     .await
@@ -2263,12 +2260,11 @@ async fn test_cql2_filter_pages_in_feature_id_order() {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         for feature in body["features"].as_array().unwrap() {
-            ids.push(feature["id"].as_str().unwrap().to_string());
+            ids.push(feature["properties"]["id"].as_i64().unwrap());
         }
     }
 
-    assert_eq!(ids.len(), 25);
-    assert!(ids.is_sorted_by(|a, b| a < b), "{ids:?}");
+    assert_eq!(ids, (1..=25).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -6137,6 +6133,111 @@ async fn test_external_ogc_items_and_single_feature() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+const EXTERNAL_GRID_ROWS: i64 = 5000;
+
+async fn setup_external_grid(app: &axum::Router, state: &AppState) -> (Uuid, Uuid) {
+    // postgres raises division by zero on share only when it reads the last row
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS ext_grid CASCADE;
+         CREATE TABLE ext_grid (gid integer PRIMARY KEY, geom geometry(Point, 4326) NOT NULL);
+         INSERT INTO ext_grid
+           SELECT i, ST_SetSRID(ST_MakePoint(i * 0.001, 1), 4326)
+             FROM generate_series(1, {EXTERNAL_GRID_ROWS}) i;
+         CREATE VIEW ext_grid_shares AS
+           SELECT gid, 'grid' AS kind, 100 / ({EXTERNAL_GRID_ROWS} - gid) AS share, geom
+             FROM ext_grid;
+         ANALYZE ext_grid;"
+    )))
+    .execute(state.external_pool().await.unwrap())
+    .await
+    .unwrap();
+    let (status, body) = register_external(app, "ext_grid_shares", "gid", "geom").await;
+    assert_eq!(status, StatusCode::CREATED, "register external: {body}");
+    let dataset_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let branch_id = state.main_branch(dataset_id).await.unwrap();
+    (dataset_id, branch_id)
+}
+
+fn grid_ids(body: &Value) -> Vec<i64> {
+    body["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| feature["properties"]["gid"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_external_page_does_not_read_the_whole_relation() {
+    let (app, state) = setup_app().await;
+    let (dataset_id, branch_id) = setup_external_grid(&app, &state).await;
+
+    let mut pages = vec![
+        post_json(
+            &app,
+            &format!("/api/v1/branches/{branch_id}/features/filter"),
+            json!({"filter": {"op": "=", "args": [{"property": "kind"}, "grid"]}, "limit": 10}),
+        )
+        .await,
+    ];
+    for uri in [
+        format!("/api/v1/ogc/collections/{dataset_id}/items?limit=10"),
+        format!("/api/v1/branches/{branch_id}/export/geojson?limit=10"),
+    ] {
+        pages.push(get_json(&app, &uri).await);
+    }
+    for (status, body) in pages {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(grid_ids(&body), (1..=10).collect::<Vec<_>>(), "{body}");
+    }
+
+    let (status, _) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/features/filter"),
+        json!({"filter": {"op": "=", "args": [{"property": "kind"}, "none"]}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn test_external_items_next_links_reach_every_match_once() {
+    let (app, state) = setup_app().await;
+    let (dataset_id, _) = setup_external_grid(&app, &state).await;
+
+    let mut next = Some(format!(
+        "/api/v1/ogc/collections/{dataset_id}/items?limit=30&bbox=1.0005,0,1.1005,2"
+    ));
+    let mut seen = Vec::new();
+    while let Some(uri) = next {
+        let (status, body) = get_json(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["numberMatched"], 100, "{body}");
+        seen.extend(grid_ids(&body));
+        next = body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|link| link["rel"] == "next")
+            .map(|link| link["href"].as_str().unwrap().to_string());
+    }
+    assert_eq!(seen, (1001..=1100).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn test_external_id_column_must_have_an_order() {
+    let (app, state) = setup_app().await;
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS ext_json_ids CASCADE;
+         CREATE TABLE ext_json_ids (id json, geom geometry(Point, 4326));",
+    )
+    .execute(state.external_pool().await.unwrap())
+    .await
+    .unwrap();
+    let (status, body) = register_external(&app, "ext_json_ids", "id", "geom").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 #[tokio::test]
