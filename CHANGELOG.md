@@ -41,6 +41,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-22: **serde_with is 3.21.0**, which fixes GHSA-7gcf-g7xr-8hxj.
+- 2026-12-22: **reqwest is 0.13**. Webhooks and OIDC calls use rustls with the
+  system root certificates, where they used OpenSSL.
 - 2026-12-20: **creating a dataset needs a `geometry_type`**. A missing one
   answers 422 and an unknown one answers 400, where both used to make a `point`
   dataset. The CLI's `dataset create --geometry-type` is required too. Datasets

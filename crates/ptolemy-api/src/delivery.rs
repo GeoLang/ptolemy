@@ -326,6 +326,35 @@ pub fn spawn_delivery_worker(store: Arc<PgStore>) -> tokio::task::JoinHandle<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+    #[tokio::test]
+    async fn an_https_webhook_starts_a_tls_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unconnected = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let worker = DeliveryWorker::new(
+            Arc::new(PgStore::new(unconnected)),
+            PrivateHosts::AllowedForTestReceiver,
+        );
+        let delivery = DueDelivery {
+            webhook_id: uuid::Uuid::nil(),
+            event_id: uuid::Uuid::nil(),
+            url: format!("https://{}/hook", listener.local_addr().unwrap()),
+            secret: None,
+            event_type: "feature.created".to_string(),
+            payload: serde_json::Value::Null,
+            attempt: 1,
+        };
+        let first_byte = tokio::select! {
+            byte = async { listener.accept().await.unwrap().0.read_u8().await.unwrap() } => byte,
+            result = worker.post_delivery(&delivery) => {
+                panic!("delivery ended before a handshake: {result:?}")
+            }
+        };
+        assert_eq!(first_byte, TLS_HANDSHAKE_RECORD);
+    }
 
     #[test]
     fn quiet_passes_back_off_and_a_delivery_returns_to_the_short_interval() {
