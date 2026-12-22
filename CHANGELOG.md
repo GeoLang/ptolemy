@@ -44,6 +44,12 @@ All notable changes to this project will be documented in this file.
   private content, so the answer showed that the id exists. Only `dataset_id`,
   `branch_id`, `branch` and `since_changeset` are checked now, and each answers 404
   for an unknown id too.
+- 2026-12-22: an id in a path answers the same 404 when it is unknown and when it is
+  private. An unknown one answered 200 with an empty list on many routes, and other
+  404s had their own message. A delete of an unknown id is a 404, it was a 204.
+  Migration 053 indexes relationship records by feature id.
+- 2026-12-22: `/branches/{id}/analytics/union` of a branch with no features answers a
+  null geometry. The request crashed.
 - 2026-12-22: publishing sorts a bounding box per feature version instead of the
   whole geometry. 2 million polygons took 0.9 s, down from 3 s or more.
 - 2026-12-22: `scripts/re-setup.sh` sends requests the API accepts and takes a token

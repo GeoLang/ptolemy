@@ -48,7 +48,7 @@ pub(crate) async fn open_changeset(
     author: &str,
     operations: &[DiffOp],
 ) -> Result<OpenChangeset, StoreError> {
-    // private_datasets_for_ids looks a feature id up across every dataset
+    // content_named_by looks a feature id up across every dataset
     let claimed_ids: Vec<Uuid> = operations
         .iter()
         .filter(|op| !matches!(op, DiffOp::Update { .. }))

@@ -394,9 +394,9 @@ A `private` dataset's content and everything derived from it (features,
 queries, OGC items, exports, tiles, history, diff, H3, similarity, QGIS,
 geoprocessing, analytics, sync pull and the vertical listings) needs an
 instance admin token, any grant on the dataset or one of its branches, or any
-role on its project. Otherwise it answers `404`, so ids cannot be probed. The
-query parameters `dataset_id`, `branch_id`, `branch` and `since_changeset` answer
-the same `404` for an id that does not exist.
+role on its project. Otherwise it answers `404`, so ids cannot be probed. An id
+that does not exist answers the same `404`, in the path or in the query parameters
+`dataset_id`, `branch_id`, `branch` and `since_changeset`.
 External datasets are covered the same way. Listings leave it out: `/api/v1/datasets`,
 `/api/v1/catalog/search`, `/api/v1/ogc/collections`, `/api/v1/stac/collections`,
 `/api/v1/stac/search`, `/arcgis/rest/services` and `/api/v1/qgis/datasets`.

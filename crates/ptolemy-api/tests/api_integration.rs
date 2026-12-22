@@ -3013,6 +3013,22 @@ async fn test_repair_counts_the_features_it_fixed() {
 /// used to be a 500 for every request. The union is taken on geometry and only
 /// the result cast, which is what makes the area come back in square meters.
 #[tokio::test]
+async fn a_union_of_no_features_has_no_geometry() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+
+    let uri = format!("/api/v1/branches/{branch_id}/analytics/union");
+    let (status, body) = get_json(&app, &uri).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"feature_count": 0, "union_geojson": null, "total_area_sq_meters": 0.0})
+    );
+}
+
+#[tokio::test]
 async fn test_union_and_convex_hull_report_area_in_square_meters() {
     let (app, _) = setup_app().await;
     let ds_id = create_dataset_of(&app, "geometry").await;
@@ -9989,7 +10005,11 @@ async fn test_relationship_class_needs_every_dataset_granted() {
     .await
     .unwrap();
 
-    let resolved = state.private_datasets_for_ids(&[class_id]).await.unwrap();
+    let resolved = state
+        .content_named_by(&[class_id])
+        .await
+        .unwrap()
+        .private_datasets;
     assert_eq!(resolved.len(), 2, "{resolved:?}");
     assert!(
         resolved.contains(&origin) && resolved.contains(&destination),
@@ -16527,14 +16547,15 @@ async fn test_arcgis_does_not_widen_anonymous_reads_of_a_private_dataset() {
         assert_eq!(body["error"]["code"], 400, "{uri}: {body}");
     }
 
-    // named by dataset id instead, the visibility layer sees the uuid and
-    // answers its own 404 before this frontend runs. Refused either way.
-    let (status, body) = get_json(
-        &app,
-        &format!("/arcgis/rest/services/{ds}/FeatureServer/0?f=json"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    for id in [ds, Uuid::now_v7()] {
+        let (status, body) = get_json(
+            &app,
+            &format!("/arcgis/rest/services/{id}/FeatureServer/0?f=json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+        assert_eq!(body["error"]["code"], 400, "{id}: {body}");
+    }
 
     // the admin sees it through the same routes
     let (status, catalog) = request_as(

@@ -21,13 +21,16 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use ptolemy_api::auth::generate_token;
 use ptolemy_api::errors::{UNDEFINED_COLUMN, UNDEFINED_TABLE};
-use ptolemy_api::{AppState, AuthConfig, app_with_auth};
+use ptolemy_api::{AppState, AuthConfig, Role, app_with_auth};
 use ptolemy_storage::postgres::PgStore;
 use serde_json::Value;
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
@@ -715,7 +718,7 @@ impl tracing::field::Visit for Fields {
 // ═══════════════════════════════════════════════════════════════════════
 
 /// Reset the database and return the app, the way api_integration.rs does.
-async fn setup() -> (axum::Router, AppState) {
+async fn setup() -> (axum::Router, AppState, PgPool) {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost/ptolemy_test".to_string());
     let pool = PgPool::connect(&url).await.expect("DB connect failed");
@@ -753,12 +756,14 @@ async fn setup() -> (axum::Router, AppState) {
     .execute(&pool)
     .await
     .unwrap();
-    let store = PgStore::new(pool);
+    let store = PgStore::new(pool.clone());
     store.migrate().await.unwrap();
     let state = Arc::new(store);
     let app = app_with_auth(state.clone(), AuthConfig::disabled());
-    (app, state)
+    (app, state, pool)
 }
+
+static DATABASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Sweep {
     app: axum::Router,
@@ -777,6 +782,21 @@ struct Sweep {
 }
 
 impl Sweep {
+    async fn seeded(app: axum::Router, errors: SchemaErrors, topology: &str) -> Self {
+        let mut sweep = Self {
+            app,
+            ids: BTreeMap::new(),
+            sealed: BTreeSet::new(),
+            errors,
+            outcomes: BTreeMap::new(),
+            rejected: Vec::new(),
+            broken: Vec::new(),
+            other_db_errors: Vec::new(),
+        };
+        seed(&mut sweep, topology).await;
+        sweep
+    }
+
     /// Call a route once per query and body variant it has.
     async fn call(&mut self, method: &str, path: &str) {
         let key = format!("{method} {path}");
@@ -962,26 +982,17 @@ fn describe(status: StatusCode, body: &str) -> String {
 
 #[tokio::test]
 async fn every_mounted_route_runs_against_the_schema() {
+    let _database = DATABASE.lock().await;
     let errors = SchemaErrors::default();
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry().with(Capture(errors.clone())),
     )
     .expect("no other subscriber in this test binary");
 
-    let (app, _state) = setup().await;
+    let (app, _state, _pool) = setup().await;
     let routes = mounted_routes(&app);
 
-    let mut sweep = Sweep {
-        app,
-        ids: BTreeMap::new(),
-        sealed: BTreeSet::new(),
-        errors,
-        outcomes: BTreeMap::new(),
-        rejected: Vec::new(),
-        broken: Vec::new(),
-        other_db_errors: Vec::new(),
-    };
-    seed(&mut sweep).await;
+    let mut sweep = Sweep::seeded(app, errors, TOPOLOGY).await;
 
     // writes first so a read has something to read, deletes last so they do not
     // take it away, and the whole thing twice so a create in the first pass
@@ -1022,9 +1033,132 @@ async fn every_mounted_route_runs_against_the_schema() {
     );
 }
 
+#[tokio::test]
+async fn a_private_id_in_a_path_answers_like_an_unknown_one() {
+    const SECRET: &str = "a signing secret of at least 32 bytes";
+    let _database = DATABASE.lock().await;
+    let (open_app, state, pool) = setup().await;
+    let routes = mounted_routes(&open_app);
+
+    let mut private =
+        Sweep::seeded(open_app.clone(), SchemaErrors::default(), "sweep_private").await;
+    let mut shared = Sweep::seeded(open_app, SchemaErrors::default(), "sweep_shared").await;
+    for sweep in [&mut private, &mut shared] {
+        for _pass in 0..2 {
+            for (method, path) in routes.iter().filter(|(method, path)| {
+                method == "POST" && lookup(SKIPPED, &format!("{method} {path}")).is_none()
+            }) {
+                sweep.call(method, path).await;
+            }
+        }
+    }
+    sqlx::query("UPDATE datasets SET visibility = 'private'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO dataset_permissions (id, dataset_id, user_id, permission, granted_by)
+         VALUES ($1, $2, 'eve', 'admin', 'sweep')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::parse_str(&shared.ids["datasets"]).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = app_with_auth(state, AuthConfig::enabled(SECRET));
+    let eve = generate_token(SECRET, "eve", Role::Editor, 3600);
+    let mut compared = 0;
+    let mut differences = Vec::new();
+    for (method, path) in &routes {
+        let route = format!("{method} {path}");
+        if lookup(SKIPPED, &route).is_some() {
+            continue;
+        }
+        let query = shared.substitute(variants(QUERY, &route, "")[0]);
+        let body = shared.substitute(variants(BODY, &route, "{}")[0]);
+        let shared_path = shared.fill(path);
+        let private_path = private.fill(path);
+        for (position, segment) in path.split('/').enumerate() {
+            if !segment.starts_with('{') {
+                continue;
+            }
+            let own_kind = private_path.split('/').nth(position).unwrap();
+            for private_id in BTreeSet::from([own_kind, private.ids["datasets"].as_str()]) {
+                if Uuid::parse_str(private_id).is_err() || private_id == ABSENT {
+                    continue;
+                }
+                for token in [None, Some(eve.as_str())] {
+                    let answer = async |id: &str| {
+                        let mut segments: Vec<&str> = shared_path.split('/').collect();
+                        segments[position] = id;
+                        let uri = format!("{}?{query}", segments.join("/"));
+                        masked_answer(&app, method, &uri, token, &body, id).await
+                    };
+                    let unknown = answer(&Uuid::now_v7().to_string()).await;
+                    let hidden = answer(private_id).await;
+                    compared += 1;
+                    if hidden != unknown {
+                        differences.push(format!(
+                            "{route} {segment} token={}\n    private {hidden}\n    unknown {unknown}",
+                            token.is_some()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 500, "compared only {compared} answers");
+    assert!(
+        differences.is_empty(),
+        "{} of {compared} answers show that a private id exists:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+}
+
+async fn masked_answer(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: &str,
+    asked_id: &str,
+) -> String {
+    let content_type = if body.starts_with(['{', '[']) {
+        "application/json"
+    } else {
+        "application/x-www-form-urlencoded"
+    };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", content_type);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes).replace(asked_id, "<asked id>");
+    let masked: Vec<&str> = text
+        .split('"')
+        .map(|part| {
+            let is_generated =
+                Uuid::parse_str(part).is_ok() || OffsetDateTime::parse(part, &Rfc3339).is_ok();
+            if is_generated { "<generated>" } else { part }
+        })
+        .collect();
+    format!("{status} {}", masked.join("\""))
+}
+
 /// The objects most routes hang off: everything else the sweep learns as it
 /// goes, from the create routes it calls.
-async fn seed(sweep: &mut Sweep) {
+async fn seed(sweep: &mut Sweep, topology: &str) {
     for (key, value) in [
         ("z", "0"),
         ("x", "0"),
@@ -1036,7 +1170,7 @@ async fn seed(sweep: &mut Sweep) {
         ("oid", "1"),
         ("attachmentId", "1"),
         ("user_id", "sweep-user"),
-        ("name", TOPOLOGY),
+        ("name", topology),
         ("jobId", ABSENT),
     ] {
         sweep.ids.insert(key.to_string(), value.to_string());
@@ -1094,7 +1228,7 @@ async fn seed(sweep: &mut Sweep) {
     post(
         &sweep.app,
         &format!("/api/v1/datasets/{}/topologies", sweep.ids["datasets"]),
-        &serde_json::json!({"name": TOPOLOGY, "srid": 4326}),
+        &serde_json::json!({"name": topology, "srid": 4326}),
     )
     .await;
 

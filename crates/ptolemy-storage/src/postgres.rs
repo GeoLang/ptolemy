@@ -228,6 +228,11 @@ fn external_database_unset() -> StoreError {
     ))
 }
 
+pub struct NamedContent {
+    pub found: Vec<Uuid>,
+    pub private_datasets: Vec<Uuid>,
+}
+
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
         Self::with_analyze_threshold(pool, Analyzer::threshold_from_env())
@@ -873,17 +878,15 @@ impl PgStore {
 
     // ─── Visibility enforcement (read paths) ────────────────────────
 
-    /// The private datasets any of `ids` refers to. Every kind of id a route can
+    /// Which of `ids` exist, and the private datasets they refer to. Every kind of id a route can
     /// name resolves here: a dataset, a branch, a changeset, a merge request, a
     /// feature, a raster catalog or tile, a point cloud catalog or patch, an
     /// attachment, a network, an LRS route, a symbology or label rule, a domain,
     /// a subtype, an attribute rule, a trajectory, a webhook, a relationship
-    /// class or a relationship record. Public datasets are left out, so an empty
-    /// result means nothing to enforce.
+    /// class or a relationship record.
     ///
-    /// An id kind missing from this query is an unguarded read of private
-    /// content, so a new dataset-owned table belongs here at the same time as its
-    /// route.
+    /// An id kind missing from this query answers 404 on every route that names it,
+    /// so a new dataset-owned table belongs here at the same time as its route.
     ///
     /// Shape matters here, because this runs on every request that names a uuid.
     /// Each branch resolves an id to its owning dataset by primary key, and the
@@ -892,78 +895,77 @@ impl PgStore {
     /// other way round (which private datasets own one of these ids) re-runs
     /// every branch for every private dataset in the instance: measured at 5k
     /// private datasets that is 639ms against 0.6ms.
-    pub async fn private_datasets_for_ids(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, StoreError> {
-        let rows = sqlx::query(
-            "WITH owners AS (
-                 SELECT id AS dataset_id FROM datasets WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM branches WHERE id = ANY($1)
-                 UNION ALL SELECT b.dataset_id FROM changesets c
+    pub async fn content_named_by(&self, ids: &[Uuid]) -> Result<NamedContent, StoreError> {
+        let row = sqlx::query(
+            "WITH owners (named_id, dataset_id) AS (
+                 SELECT id, id FROM datasets WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM branches WHERE id = ANY($1)
+                 UNION ALL SELECT c.id, b.dataset_id FROM changesets c
                              JOIN branches b ON b.id = c.branch_id
                             WHERE c.id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM merge_requests WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM feature_versions WHERE feature_id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM raster_catalogs WHERE id = ANY($1)
-                 UNION ALL SELECT rc.dataset_id FROM raster_tiles rt
+                 UNION ALL SELECT id, dataset_id FROM merge_requests WHERE id = ANY($1)
+                 UNION ALL SELECT feature_id, dataset_id FROM feature_versions
+                            WHERE feature_id = ANY($1)
+                 -- features of an external table have no feature_versions row
+                 UNION ALL SELECT rr.origin_feature_id, rc.origin_dataset_id
+                             FROM relationship_records rr
+                             JOIN relationship_classes rc ON rc.id = rr.relationship_class_id
+                            WHERE rr.origin_feature_id = ANY($1)
+                 UNION ALL SELECT rr.destination_feature_id, rc.destination_dataset_id
+                             FROM relationship_records rr
+                             JOIN relationship_classes rc ON rc.id = rr.relationship_class_id
+                            WHERE rr.destination_feature_id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM raster_catalogs WHERE id = ANY($1)
+                 UNION ALL SELECT rt.id, rc.dataset_id FROM raster_tiles rt
                              JOIN raster_catalogs rc ON rc.id = rt.catalog_id
                             WHERE rt.id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM pointcloud_catalogs WHERE id = ANY($1)
-                 UNION ALL SELECT pc.dataset_id FROM pointcloud_patches pp
+                 UNION ALL SELECT id, dataset_id FROM pointcloud_catalogs WHERE id = ANY($1)
+                 UNION ALL SELECT pp.id, pc.dataset_id FROM pointcloud_patches pp
                              JOIN pointcloud_catalogs pc ON pc.id = pp.catalog_id
                             WHERE pp.id = ANY($1)
                  -- an attachment belongs to a dataset directly, to a feature on a
                  -- branch, or to a project, and the CHECK makes it exactly one.
                  -- A project one names no dataset and is read through routes
                  -- that check the project role.
-                 UNION ALL SELECT COALESCE(a.dataset_id, ab.dataset_id) FROM attachments a
+                 UNION ALL SELECT a.id, COALESCE(a.dataset_id, ab.dataset_id) FROM attachments a
                         LEFT JOIN branches ab ON ab.id = a.branch_id
                             WHERE a.id = ANY($1) AND a.project_id IS NULL
-                 UNION ALL SELECT dataset_id FROM networks WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM routes WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM symbology_rules WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM label_rules WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM domains WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM subtypes WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM topology_rules WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM attribute_rules WHERE id = ANY($1)
-                 UNION ALL SELECT b.dataset_id FROM attribute_rule_errors e
+                 UNION ALL SELECT id, dataset_id FROM networks WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM routes WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM symbology_rules WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM label_rules WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM domains WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM subtypes WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM topology_rules WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM attribute_rules WHERE id = ANY($1)
+                 UNION ALL SELECT e.id, b.dataset_id FROM attribute_rule_errors e
                              JOIN branches b ON b.id = e.branch_id
                             WHERE e.id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM trajectories WHERE id = ANY($1)
-                 UNION ALL SELECT dataset_id FROM webhooks WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM trajectories WHERE id = ANY($1)
+                 UNION ALL SELECT id, dataset_id FROM webhooks WHERE id = ANY($1)
                  -- a relationship class spans two datasets, and both of them have
                  -- to be readable, so both go in the result
-                 UNION ALL SELECT unnest(ARRAY[origin_dataset_id, destination_dataset_id])
+                 UNION ALL SELECT id, unnest(ARRAY[origin_dataset_id, destination_dataset_id])
                              FROM relationship_classes WHERE id = ANY($1)
-                 UNION ALL SELECT unnest(ARRAY[rc.origin_dataset_id, rc.destination_dataset_id])
+                 UNION ALL SELECT rr.id, unnest(ARRAY[rc.origin_dataset_id, rc.destination_dataset_id])
                              FROM relationship_records rr
                              JOIN relationship_classes rc ON rc.id = rr.relationship_class_id
                             WHERE rr.id = ANY($1)
              )
              -- ANY(ARRAY(...)) rather than a join to owners: the join makes the
              -- planner seq-scan every dataset and hash-join, 16ms against 1.3ms
-             SELECT id FROM datasets
-              WHERE visibility = 'private'
-                AND id = ANY(ARRAY(SELECT dataset_id FROM owners))",
-        )
-        .bind(ids)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|r| r.get("id")).collect())
-    }
-
-    pub async fn query_ids_exist(&self, ids: &[Uuid]) -> Result<bool, StoreError> {
-        if ids.is_empty() {
-            return Ok(true);
-        }
-        Ok(sqlx::query_scalar(
-            "SELECT bool_and(EXISTS (SELECT 1 FROM datasets d WHERE d.id = named.id)
-                          OR EXISTS (SELECT 1 FROM branches b WHERE b.id = named.id)
-                          OR EXISTS (SELECT 1 FROM changesets c WHERE c.id = named.id))
-               FROM unnest($1::uuid[]) AS named(id)",
+             SELECT ARRAY(SELECT DISTINCT named_id FROM owners) AS found,
+                    ARRAY(SELECT id FROM datasets
+                           WHERE visibility = 'private'
+                             AND id = ANY(ARRAY(SELECT dataset_id FROM owners))) AS private_datasets",
         )
         .bind(ids)
         .fetch_one(&self.pool)
-        .await?)
+        .await?;
+        Ok(NamedContent {
+            found: row.get("found"),
+            private_datasets: row.get("private_datasets"),
+        })
     }
 
     /// Which of `dataset_ids` this user may read: those they hold a permission row
@@ -995,7 +997,7 @@ impl PgStore {
 
     /// What a mutation aimed at `id` writes to, so the write gate can run the
     /// ladder without knowing which route it is guarding. The mirror of
-    /// [`PgStore::private_datasets_for_ids`] for writes: the same set of tables,
+    /// [`PgStore::content_named_by`] for writes: the same set of tables,
     /// resolved to the owner the ladder takes rather than to a visibility flag.
     ///
     /// A branch is returned as a branch, not as its dataset, so
@@ -2776,7 +2778,7 @@ impl PgStore {
     // ArcGIS facade's change files can report what went. Every read here filters
     // `deleted_at IS NULL`, which is what makes a tombstone invisible to
     // everything but that one window query. The two id-resolution queries the
-    // permission layer runs, `private_datasets_for_ids` and
+    // permission layer runs, `content_named_by` and
     // `write_targets_for_id`, deliberately do not filter: a tombstoned
     // attachment still belongs to its dataset, and its visibility and its ladder
     // must not change because the row was deleted.

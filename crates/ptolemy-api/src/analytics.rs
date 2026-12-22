@@ -76,7 +76,7 @@ async fn buffer_analysis(
 #[derive(Serialize)]
 struct UnionResult {
     feature_count: i64,
-    union_geojson: serde_json::Value,
+    union_geojson: Option<serde_json::Value>,
     total_area_sq_meters: f64,
 }
 

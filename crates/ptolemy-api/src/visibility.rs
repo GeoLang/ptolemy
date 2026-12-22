@@ -10,15 +10,16 @@
 //! layer rather than a per-handler check because reads resolve a dataset in
 //! dozens of places: handlers that build their own SQL, that take a branch id in
 //! the path, that take one in a query parameter. What they all share is the id
-//! itself, so the layer resolves every uuid in the path and every uuid in a
-//! parameter listed in [`CHECKED_QUERY_PARAMETERS`].
+//! itself, so the layer resolves every path parameter except the ones named in
+//! `UNCHECKED_ROUTES` and `UNCHECKED_PATH_PARAMETERS`, and every query
+//! parameter listed in `CHECKED_QUERY_PARAMETERS`.
 //!
 //! An id may name a dataset or any of the things that belong to one: a branch, a
 //! changeset, a merge request, a feature, a raster or point cloud catalog and its
 //! tiles or patches, an attachment, a network, an LRS route, a symbology or label
 //! rule, a domain, a subtype, an attribute rule or its error row, a trajectory,
 //! a webhook, a relationship class or record. The store's
-//! `private_datasets_for_ids` resolves all of them to a dataset. A request that
+//! `content_named_by` resolves all of them to a dataset. A request that
 //! names none of them has no dataset in scope and passes, and so does a request
 //! that names only public ones.
 //!
@@ -26,8 +27,8 @@
 //! `allowed` requires every private dataset in scope to be granted rather than
 //! any one of them.
 //!
-//! Unauthorized reads answer 404, not 403, so a private dataset id cannot be
-//! confirmed by probing.
+//! Unauthorized reads answer 404, not 403, and an id that names nothing gets the
+//! same answer from this layer, so a private id cannot be confirmed by probing.
 //!
 //! [`write_middleware`] is the same idea for mutations. It runs the store's write
 //! ladder against whatever the request is aimed at, so a route is guarded by
@@ -60,11 +61,48 @@ use crate::{
 const CHECKED_QUERY_PARAMETERS: [&str; 4] =
     ["branch", "branch_id", "dataset_id", "since_changeset"];
 
-fn path_ids(uri: &axum::http::Uri) -> Vec<Uuid> {
-    uri.path()
+/// Routes whose ids name no dataset content, or whose handler checks access.
+const UNCHECKED_ROUTES: [&str; 7] = [
+    "/arcgis/rest/services/",
+    "/api/v1/checks/",
+    "/api/v1/crs/",
+    "/api/v1/projects/",
+    "/api/v1/tiles/tileMatrixSets/",
+    "/api/v1/topologies/",
+    "/api/v1/workspaces/",
+];
+
+/// Path parameters that are free text or a number, or an id the handler looks up
+/// inside the dataset, branch or catalog named before it.
+const UNCHECKED_PATH_PARAMETERS: [&str; 9] = [
+    "{feature_id}",
+    "{fid}",
+    "{item_id}",
+    "{tag}",
+    "{tms}",
+    "{user_id}",
+    "{x}",
+    "{y}",
+    "{z}",
+];
+
+fn is_unchecked(template: &str) -> bool {
+    UNCHECKED_ROUTES
+        .iter()
+        .any(|route| template.starts_with(route))
+}
+
+fn checked_path_ids(template: &str, path: &str) -> Vec<Uuid> {
+    if is_unchecked(template) {
+        return Vec::new();
+    }
+    template
         .split('/')
-        .filter_map(decoded_segment)
-        .filter_map(|segment| Uuid::parse_str(&segment).ok())
+        .zip(path.split('/'))
+        .filter(|(parameter, _)| {
+            parameter.starts_with('{') && !UNCHECKED_PATH_PARAMETERS.contains(parameter)
+        })
+        .filter_map(|(_, segment)| Uuid::parse_str(&decoded_segment(segment)?).ok())
         .collect()
 }
 
@@ -95,28 +133,21 @@ fn not_found() -> Response {
         .into_response()
 }
 
-/// The rule itself: may this caller read the datasets these ids name?
-async fn allowed(
+/// The rule itself: may this caller read these private datasets?
+async fn may_read(
     store: &AppState,
     claims: Option<&Claims>,
-    ids: &[Uuid],
+    private_datasets: &[Uuid],
 ) -> Result<bool, StoreError> {
-    if ids.is_empty() {
-        return Ok(true);
-    }
-    if claims.is_some_and(Claims::can_admin) {
-        return Ok(true);
-    }
-    let private = store.private_datasets_for_ids(ids).await?;
-    if private.is_empty() {
+    if private_datasets.is_empty() || claims.is_some_and(Claims::can_admin) {
         return Ok(true);
     }
     let Some(user_id) = claims.map(|c| c.sub.as_str()) else {
         return Ok(false);
     };
-    let readable = store.readable_datasets(&private, user_id).await?;
+    let readable = store.readable_datasets(private_datasets, user_id).await?;
     // every private dataset the request touches has to be granted, not just one
-    Ok(private.iter().all(|id| readable.contains(id)))
+    Ok(private_datasets.iter().all(|id| readable.contains(id)))
 }
 
 pub async fn visibility_middleware(
@@ -137,14 +168,21 @@ pub async fn visibility_middleware(
         )
             .into_response();
     };
-    let ids = [path_ids(request.uri()), query_ids.clone()].concat();
+    let path_ids = route_template(request.extensions())
+        .map(|template| checked_path_ids(template, request.uri().path()))
+        .unwrap_or_default();
+    let ids = [path_ids, query_ids].concat();
+    if ids.is_empty() {
+        return next.run(request).await;
+    }
     let claims = request.extensions().get::<Claims>();
     let readable = async {
-        // handlers answer 200 with no rows for unknown ids, and private ids answer 404
-        if !store.query_ids_exist(&query_ids).await? {
+        let content = store.content_named_by(&ids).await?;
+        // handlers word their own answer for unknown ids, which tells them from private ones
+        if !ids.iter().all(|id| content.found.contains(id)) {
             return Ok(false);
         }
-        allowed(&store, claims, &ids).await
+        may_read(&store, claims, &content.private_datasets).await
     };
     match readable.await {
         Ok(true) => next.run(request).await,
@@ -167,7 +205,8 @@ pub async fn ensure_readable(
     if !actor.enforces() {
         return Ok(());
     }
-    if allowed(store, actor.claims(), ids).await? {
+    let content = store.content_named_by(ids).await?;
+    if may_read(store, actor.claims(), &content.private_datasets).await? {
         Ok(())
     } else {
         Err(StoreError::NotFound("not found".into()))
@@ -229,7 +268,7 @@ pub async fn write_middleware(
             }
             return next.run(request).await;
         };
-        if !needs_write_grant(request.method(), template) {
+        if is_unchecked(template) || !needs_write_grant(request.method(), template) {
             return next.run(request).await;
         }
         write_target_id(template, request.uri().path())
@@ -285,40 +324,8 @@ mod tests {
     use super::*;
     use axum::http::Method;
 
-    fn ids_of(uri: &str) -> Vec<Uuid> {
-        let uri = uri.parse().unwrap();
-        [path_ids(&uri), checked_query_ids(&uri).unwrap()].concat()
-    }
-
-    #[test]
-    fn finds_path_and_query_ids() {
-        let a = Uuid::now_v7();
-        let b = Uuid::now_v7();
-        assert_eq!(ids_of(&format!("/api/v1/branches/{a}/features")), vec![a]);
-        assert_eq!(
-            ids_of(&format!("/api/v1/branches/{a}/tiles/1/2/3")),
-            vec![a]
-        );
-        // sync and the vertical listings take the branch as a query parameter
-        assert_eq!(
-            ids_of(&format!(
-                "/api/v1/sync/pull?branch_id={a}&since_changeset={b}"
-            )),
-            vec![a, b]
-        );
-    }
-
-    #[test]
-    fn ignores_paths_without_ids() {
-        assert!(ids_of("/api/v1/datasets").is_empty());
-        assert!(ids_of("/api/v1/health").is_empty());
-        assert!(ids_of("/api/v1/topologies/roads/edges?limit=10").is_empty());
-    }
-
-    #[test]
-    fn ignores_ids_in_unchecked_parameters() {
-        let a = Uuid::now_v7();
-        assert!(ids_of(&format!("/api/v1/datasets?x={a}&cursor={a}&q={a}")).is_empty());
+    fn query_ids(uri: &str) -> Vec<Uuid> {
+        checked_query_ids(&uri.parse().unwrap()).unwrap()
     }
 
     fn percent_encoded(id: Uuid) -> String {
@@ -329,23 +336,56 @@ mod tests {
     }
 
     #[test]
-    fn finds_percent_encoded_path_and_query_ids() {
-        let a = Uuid::now_v7();
-        let b = Uuid::now_v7();
-        let encoded_a = percent_encoded(a);
-        let encoded_b = percent_encoded(b);
+    fn finds_plain_and_percent_encoded_path_ids() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        for segment in [a.to_string(), percent_encoded(a)] {
+            assert_eq!(
+                checked_path_ids(
+                    "/api/v1/branches/{id}/features",
+                    &format!("/api/v1/branches/{segment}/features")
+                ),
+                [a]
+            );
+        }
         assert_eq!(
-            ids_of(&format!("/api/v1/branches/{encoded_a}/features")),
-            vec![a]
+            checked_path_ids(
+                "/api/v1/branches/{target_id}/merge/{source_id}",
+                &format!("/api/v1/branches/{a}/merge/{b}")
+            ),
+            [a, b]
         );
+    }
+
+    #[test]
+    fn ignores_path_values_that_name_no_content() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
         assert_eq!(
-            ids_of(&format!("/api/v1/sync/pull?branch_id={encoded_b}")),
-            vec![b]
+            checked_path_ids(
+                "/api/v1/datasets/{id}/tags/{tag}",
+                &format!("/api/v1/datasets/{a}/tags/{b}")
+            ),
+            [a]
         );
+        assert!(
+            checked_path_ids("/api/v1/projects/{id}", &format!("/api/v1/projects/{a}")).is_empty()
+        );
+    }
+
+    #[test]
+    fn finds_only_checked_query_ids() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
         assert_eq!(
-            ids_of(&format!("/api/v1/sync/pull?branch%5Fid={encoded_b}")),
-            vec![b]
+            query_ids(&format!(
+                "/api/v1/sync/pull?branch_id={a}&since_changeset={b}"
+            )),
+            [a, b]
         );
+        let encoded = percent_encoded(b);
+        assert_eq!(
+            query_ids(&format!("/api/v1/sync/pull?branch%5Fid={encoded}")),
+            [b]
+        );
+        assert!(query_ids(&format!("/api/v1/datasets?x={a}&cursor={a}&q={a}")).is_empty());
     }
 
     #[test]
