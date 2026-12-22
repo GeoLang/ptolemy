@@ -30,6 +30,10 @@ use crate::write_rules::{
     BranchViolation, dataset_write_rules, stored_features_conflict, stored_value_error,
 };
 
+mod batch;
+
+pub use batch::{BatchSelection, CalculationRun, RuleError, RuleErrorFilter, ValidationRun};
+
 // ─── Definitions ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +85,8 @@ pub struct AttributeRuleDefinition {
     pub severity: Option<i32>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub batch: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -99,6 +105,7 @@ pub struct AttributeRulePatch {
     pub error_number: Option<i32>,
     pub severity: Option<i32>,
     pub description: Option<String>,
+    pub batch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,7 +116,7 @@ pub struct StoredAttributeRule {
     pub definition: AttributeRuleDefinition,
 }
 
-const ATTRIBUTE_RULE_COLUMNS: &str = "id, dataset_id, name, rule_type, trigger_event, field_name, expression, error_message, enabled, execution_order, subtype_codes, triggering_fields, is_editable, error_number, severity, description";
+const ATTRIBUTE_RULE_COLUMNS: &str = "id, dataset_id, name, rule_type, trigger_event, field_name, expression, error_message, enabled, execution_order, subtype_codes, triggering_fields, is_editable, error_number, severity, description, batch";
 
 fn stored_rule_from_row(row: &PgRow) -> Result<StoredAttributeRule, StoreError> {
     let id: Uuid = row.get("id");
@@ -133,6 +140,7 @@ fn stored_rule_from_row(row: &PgRow) -> Result<StoredAttributeRule, StoreError> 
             error_number: row.get("error_number"),
             severity: row.get("severity"),
             description: row.get("description"),
+            batch: row.get("batch"),
         },
     })
 }
@@ -170,12 +178,19 @@ fn parse_triggers(trigger_event: &str) -> Result<Triggers, String> {
 
 pub fn check_definition(definition: &AttributeRuleDefinition) -> Result<Program, String> {
     parse_triggers(&definition.trigger_event)?;
-    let validation = definition.rule_type == RuleType::Validation;
-    if validation != definition.trigger_event.is_empty() {
-        return Err(match validation {
-            true => "a validation rule needs an empty trigger_event".into(),
+    // ArcGIS's Add Attribute Rule tool makes validation rules batch and constraint rules not
+    match (definition.rule_type, definition.batch) {
+        (RuleType::Validation, false) => return Err("a validation rule needs batch true".into()),
+        (RuleType::Constraint, true) => {
+            return Err("a constraint rule cannot be a batch rule".into());
+        }
+        _ => {}
+    }
+    if definition.batch != definition.trigger_event.is_empty() {
+        return Err(match definition.batch {
+            true => "a batch rule needs an empty trigger_event".into(),
             false => format!(
-                "a {} rule needs a trigger_event",
+                "a {} rule needs a trigger_event unless it is a batch rule",
                 definition.rule_type.as_str()
             ),
         });
@@ -224,6 +239,7 @@ fn patched(current: AttributeRuleDefinition, patch: AttributeRulePatch) -> Attri
         error_number: patch.error_number.or(current.error_number),
         severity: patch.severity.or(current.severity),
         description: patch.description.or(current.description),
+        batch: patch.batch.unwrap_or(current.batch),
     }
 }
 
@@ -266,7 +282,7 @@ impl PgStore {
         let id = Uuid::now_v7();
         let mut tx = self.pool.begin().await?;
         write_rule_row(&mut tx, id, dataset_id, definition, RowWrite::Insert).await?;
-        check_constraint_if_enabled(&mut tx, self, dataset_id, definition, program).await?;
+        check_constraint_if_enabled(&mut tx, self, id, dataset_id, definition, program).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -299,8 +315,15 @@ impl PgStore {
         )
         .await?;
         if enabling || new_expression {
-            check_constraint_if_enabled(&mut tx, self, current.dataset_id, &definition, program)
-                .await?;
+            check_constraint_if_enabled(
+                &mut tx,
+                self,
+                id,
+                current.dataset_id,
+                &definition,
+                program,
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -339,15 +362,16 @@ async fn write_rule_row(
         RowWrite::Insert => {
             "INSERT INTO attribute_rules (id, dataset_id, name, rule_type, trigger_event, field_name,
                  expression, error_message, enabled, execution_order, subtype_codes,
-                 triggering_fields, is_editable, error_number, severity, description)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                 triggering_fields, is_editable, error_number, severity, description, batch)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
              ON CONFLICT (dataset_id, name) DO NOTHING"
         }
         RowWrite::Update => {
             "UPDATE attribute_rules SET name = $3, rule_type = $4, trigger_event = $5,
                  field_name = $6, expression = $7, error_message = $8, enabled = $9,
                  execution_order = $10, subtype_codes = $11, triggering_fields = $12,
-                 is_editable = $13, error_number = $14, severity = $15, description = $16
+                 is_editable = $13, error_number = $14, severity = $15, description = $16,
+                 batch = $17
              WHERE id = $1 AND dataset_id = $2
                AND NOT EXISTS (SELECT 1 FROM attribute_rules o
                                WHERE o.dataset_id = $2 AND o.name = $3 AND o.id <> $1)"
@@ -370,6 +394,7 @@ async fn write_rule_row(
         .bind(definition.error_number)
         .bind(definition.severity)
         .bind(&definition.description)
+        .bind(definition.batch)
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -385,6 +410,7 @@ async fn write_rule_row(
 async fn check_constraint_if_enabled(
     conn: &mut PgConnection,
     store: &PgStore,
+    rule_id: Uuid,
     dataset_id: Uuid,
     definition: &AttributeRuleDefinition,
     program: Program,
@@ -392,7 +418,7 @@ async fn check_constraint_if_enabled(
     if !definition.enabled || definition.rule_type != RuleType::Constraint {
         return Ok(());
     }
-    let rule = LoadedRule::new(definition, program).map_err(StoreError::Invalid)?;
+    let rule = LoadedRule::new(rule_id, definition, program).map_err(StoreError::Invalid)?;
     let violations = check_stored_features(conn, store, dataset_id, rule).await?;
     if !violations.is_empty() {
         return Err(stored_features_conflict(&violations));
@@ -403,6 +429,7 @@ async fn check_constraint_if_enabled(
 // ─── Running rules on a write ───────────────────────────────────────
 
 pub(crate) struct LoadedRule {
+    id: Uuid,
     name: String,
     rule_type: RuleType,
     triggers: Triggers,
@@ -415,8 +442,13 @@ pub(crate) struct LoadedRule {
 }
 
 impl LoadedRule {
-    fn new(definition: &AttributeRuleDefinition, program: Program) -> Result<LoadedRule, String> {
+    fn new(
+        id: Uuid,
+        definition: &AttributeRuleDefinition,
+        program: Program,
+    ) -> Result<LoadedRule, String> {
         Ok(LoadedRule {
+            id,
             name: definition.name.clone(),
             rule_type: definition.rule_type,
             triggers: parse_triggers(&definition.trigger_event)?,
@@ -524,7 +556,7 @@ pub(crate) async fn load_attribute_rules(
 ) -> Result<DatasetAttributeRules, StoreError> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {ATTRIBUTE_RULE_COLUMNS} FROM attribute_rules
-         WHERE dataset_id = $1 AND enabled AND rule_type IN ('calculation', 'constraint')
+         WHERE dataset_id = $1 AND enabled AND NOT batch
          ORDER BY execution_order, id"
     )))
     .bind(dataset_id)
@@ -536,7 +568,7 @@ pub(crate) async fn load_attribute_rules(
         let unreadable =
             |e: String| stored_value_error(format!("attribute rule {}: {e}", stored.id));
         let program = check_definition(&stored.definition).map_err(unreadable)?;
-        rules.push(LoadedRule::new(&stored.definition, program).map_err(unreadable)?);
+        rules.push(LoadedRule::new(stored.id, &stored.definition, program).map_err(unreadable)?);
     }
     rule_context(conn, dataset_id, write_rules, rules).await
 }
@@ -583,6 +615,14 @@ pub(crate) fn feature_class(
         subtypes: write_rules.subtypes.clone(),
         geometry_type: write_rules.geometry_type,
         spatial_reference: spatial_reference(crs),
+    }
+}
+
+fn edit_type(operation: VersionOperation) -> &'static str {
+    match operation {
+        VersionOperation::Insert => "INSERT",
+        VersionOperation::Update => "UPDATE",
+        VersionOperation::Delete => "DELETE",
     }
 }
 
@@ -650,6 +690,14 @@ impl DatasetAttributeRules {
         property(properties, field)?.as_i64()
     }
 
+    fn in_subtypes(&self, rule: &LoadedRule, properties: &Value) -> bool {
+        let Some(codes) = &rule.subtype_codes else {
+            return true;
+        };
+        self.subtype_code(properties)
+            .is_some_and(|code| codes.iter().any(|c| i64::from(*c) == code))
+    }
+
     fn applies(
         &self,
         rule: &LoadedRule,
@@ -657,14 +705,8 @@ impl DatasetAttributeRules {
         properties: &Value,
         parent: Option<&ParentVersion>,
     ) -> bool {
-        if !rule.triggered_by(operation) {
+        if !rule.triggered_by(operation) || !self.in_subtypes(rule, properties) {
             return false;
-        }
-        if let Some(codes) = &rule.subtype_codes {
-            let code = self.subtype_code(properties);
-            if !code.is_some_and(|code| codes.iter().any(|c| i64::from(*c) == code)) {
-                return false;
-            }
         }
         match (&rule.triggering_fields, operation, parent) {
             (Some(fields), VersionOperation::Update, Some(parent)) => fields
@@ -694,7 +736,7 @@ impl DatasetAttributeRules {
     fn globals(
         &self,
         run: &RuleRun<'_>,
-        operation: VersionOperation,
+        edit_type: &str,
         feature: ArcadeValue,
         original: ArcadeValue,
     ) -> Globals {
@@ -703,11 +745,6 @@ impl DatasetAttributeRules {
             branch_id: run.branch_id,
             hidden_feature: run.hidden_feature,
         }));
-        let edit_type = match operation {
-            VersionOperation::Insert => "INSERT",
-            VersionOperation::Update => "UPDATE",
-            VersionOperation::Delete => "DELETE",
-        };
         Globals::new(run.now)
             .with("$feature", feature)
             .with("$originalfeature", original)
@@ -818,7 +855,7 @@ impl DatasetAttributeRules {
     ) -> Result<ArcadeValue, String> {
         let feature = self.current_feature(version, parent)?;
         let original = self.parent_feature(version.feature_id, parent)?;
-        let globals = self.globals(run, version.operation, feature, original);
+        let globals = self.globals(run, edit_type(version.operation), feature, original);
         self.evaluate_rule(conn, rule, run, &globals).await
     }
 
@@ -1012,11 +1049,7 @@ async fn check_stored_features(
                 geometry_wkb: geometry.as_deref(),
                 native: native.as_ref(),
             };
-            if let Some(codes) = &rule.subtype_codes
-                && !context
-                    .subtype_code(&properties)
-                    .is_some_and(|code| codes.iter().any(|c| i64::from(*c) == code))
-            {
+            if !context.in_subtypes(rule, &properties) {
                 continue;
             }
             // an insert's rules run before its version is stored, so they never read it
@@ -1036,7 +1069,7 @@ async fn check_stored_features(
                         VersionOperation::Update => feature.clone(),
                         _ => ArcadeValue::Null,
                     };
-                    let globals = context.globals(&run, operation, feature, original);
+                    let globals = context.globals(&run, edit_type(operation), feature, original);
                     context
                         .evaluate_rule(conn, rule, &run, &globals)
                         .await

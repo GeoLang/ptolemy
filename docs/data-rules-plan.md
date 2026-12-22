@@ -1160,30 +1160,30 @@ between branches. The two `DELETE` routes clear rows by hand.
 
 ### Parts
 
-- [ ] Migration 049.
-- [ ] The validate run and its upsert.
-- [ ] The `batch` column, and the calculate run and its commit.
-- [ ] The list, exception and delete routes.
-- [ ] `docs/reference.md`: validation and the error routes.
+- [x] Migration 049.
+- [x] The validate run and its upsert.
+- [x] The `batch` column, and the calculate run and its commit.
+- [x] The list, exception and delete routes.
+- [x] `docs/reference.md`: validation and the error routes.
 
 ### Tests
 
 In `api_integration.rs`:
 
-- [ ] A run records rows for failing features and none for passing ones.
-- [ ] A validation rule and a batch calculation rule never run on a commit
+- [x] A run records rows for failing features and none for passing ones.
+- [x] A validation rule and a batch calculation rule never run on a commit
       or a check.
-- [ ] A batch calculation run writes changed values in one commit, commits
+- [x] A batch calculation run writes changed values in one commit, commits
       nothing when no value changed, records an error row for a feature
       whose rule returns `errorMessage`, and is refused whole when a
       computed value breaks a domain.
-- [ ] A batch constraint rule and a non-batch validation rule are refused
+- [x] A batch constraint rule and a non-batch validation rule are refused
       at creation.
-- [ ] A run after a fix deletes the row.
-- [ ] A commit leaves the row with `current: false`.
-- [ ] An exception survives a run where the feature still fails.
-- [ ] Both delete routes, and a rule delete cascading.
-- [ ] A reader lists errors and is refused `validate`.
+- [x] A run after a fix deletes the row.
+- [x] A commit leaves the row with `current: false`.
+- [x] An exception survives a run where the feature still fails.
+- [x] Both delete routes, and a rule delete cascading.
+- [x] A reader lists errors and is refused `validate`.
 
 `route_sweep.rs` reads the new routes off the router with no change.
 

@@ -563,11 +563,12 @@ their far ends.
 `POST /api/v1/datasets/{id}/attribute-rules` takes `{"name", "rule_type",
 "trigger_event", "field_name", "expression", "error_message", "enabled",
 "execution_order", "subtype_codes", "triggering_fields", "is_editable",
-"error_number", "severity", "description"}`, the properties ArcGIS's Add
-Attribute Rule tool sets. `rule_type` is `calculation`, `constraint` or
+"error_number", "severity", "description", "batch"}`, the properties ArcGIS's
+Add Attribute Rule tool sets. `rule_type` is `calculation`, `constraint` or
 `validation`. `trigger_event` is a comma-separated subset of `insert`, `update`
-and `delete`, and empty for a validation rule. Constraint and validation rules
-need `error_message`. Names are unique per dataset.
+and `delete`, and empty for a batch rule. A validation rule needs `"batch":
+true`, a constraint rule cannot have it, and a calculation rule may. Constraint
+and validation rules need `error_message`. Names are unique per dataset.
 
 `expression` is Arcade. Creating a rule, and `PUT /api/v1/attribute-rules/{id}`
 with a new expression or `"enabled": true`, answers 400 for an expression that
@@ -585,7 +586,7 @@ run by `execution_order`, then id. Calculation rules run after subtype defaults
 and before the schema and domain checks, so a calculated value that breaks a
 domain is refused. Constraint rules run after those checks. A calculation rule
 with `"is_editable": false` refuses an update that sends its `field_name` with
-a value other than the stored one. Validation rules never run on a write.
+a value other than the stored one. Batch rules never run on a write or a check.
 
 | Global | Value |
 |---|---|
@@ -704,6 +705,45 @@ Where the subset differs from ArcGIS:
 - `Distinct` reads its rows when it is called. Its answer takes `Count`,
   `First`, `Top` and `for` loops, and the other FeatureSet functions refuse it.
 - `Expects` requests nothing: every attribute is always read.
+
+### Validation and batch calculation
+
+Batch rules run only when asked, over a branch's live features. Both routes
+take `{"rule_ids": [..], "feature_ids": [..]}`, both optional, run the enabled
+batch rules of the branch's dataset by `execution_order`, and need write access
+on the branch. `$editcontext.editType` is `NA`, and `$originalFeature` is the
+stored feature.
+
+`POST /api/v1/branches/{id}/validate` runs the validation rules in one
+transaction and answers `{"rules", "features", "errors"}`. A validation rule
+returns what a constraint rule returns. A feature that fails gets an error row
+for that rule, and one that passes, or is outside the rule's `subtype_codes`,
+has its row deleted.
+
+`POST /api/v1/branches/{id}/calculate` runs the calculation rules and commits
+every feature whose values changed as one update commit, checked like any
+other, so a value that breaks a domain refuses the whole run with a 422. The
+update triggers the dataset's other calculation and constraint rules as an
+edit would. A rule that returns `{"errorMessage": ".."}` or raises records an
+error row, and that feature keeps all its values. It answers `{"changeset_id",
+"rules", "features", "updated", "errors"}`, with a null `changeset_id` when no
+value changed. A commit to the branch after the run started refuses it with a
+409.
+
+An error row holds the rule, the feature, the `feature_version_id` it was found
+on, the message, the rule's `error_number` and `severity`, the feature's
+geometry, and `is_exception`. A run replaces the row's message, version and
+geometry and keeps `is_exception`. Commits leave rows alone, so a row whose
+feature was edited since reads `"current": false` until the next run. Deleting
+a rule or a branch deletes its rows, and a merge does not carry rows between
+branches.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/branches/{id}/rule-errors?rule_id=&feature_id=&exceptions=` | List error rows, each with `current` |
+| PATCH | `/api/v1/rule-errors/{id}` | `{"is_exception": bool}`, as ArcGIS's Mark as Exception |
+| DELETE | `/api/v1/rule-errors/{id}` | Delete one row |
+| DELETE | `/api/v1/branches/{id}/rule-errors?rule_id=` | Delete the branch's rows, or one rule's |
 
 ## Audit log
 
@@ -1210,7 +1250,6 @@ and MobilityDB routes.
 |-----------|-------|
 | Rate limiting | None. Put a proxy in front |
 | Feature locking | None. Use branches and the merge conflict flow |
-| Validation rules | Stored and served, never run |
 | Multi-tenancy | None. One instance is one tenant |
 | Parcel split and merge | `POST /api/v1/parcels/split` and `/parcels/merge` answer the input geometry as hex WKB and a message telling the caller to do it elsewhere. The geoprocessing `split` and `merge` routes do compute a geometry |
 | Pluggable storage backends | `DataStore` in `ptolemy-core` is implemented by `ptolemy-geopackage`, `ptolemy-mongodb` and `ptolemy-elasticsearch`, and no binary uses any of them. The server and CLI use `PgStore`, which does not implement it |

@@ -129,13 +129,13 @@ pub fn branch_features_subquery(branch_expr: &str) -> String {
           ),
           live AS (
               SELECT DISTINCT ON (fv.feature_id)
-                     fv.feature_id AS id, fv.dataset_id, fv.operation,
+                     fv.feature_id AS id, fv.id AS version_id, fv.dataset_id, fv.operation,
                      fv.geometry, fv.properties, fv.created_at,
                      fv.valid_from, fv.valid_to, fv.native_geometry, fv.native_crs_wkt
                 FROM feature_versions fv JOIN chain ch ON fv.changeset_id = ch.id
                ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
           )
-          SELECT id, {branch_expr}::uuid AS branch_id, dataset_id, geometry,
+          SELECT id, version_id, {branch_expr}::uuid AS branch_id, dataset_id, geometry,
                  properties, created_at, valid_from, valid_to, native_geometry, native_crs_wkt
             FROM live WHERE operation <> 'delete')"
     )
@@ -917,6 +917,9 @@ impl PgStore {
                  UNION ALL SELECT dataset_id FROM subtypes WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM topology_rules WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM attribute_rules WHERE id = ANY($1)
+                 UNION ALL SELECT b.dataset_id FROM attribute_rule_errors e
+                             JOIN branches b ON b.id = e.branch_id
+                            WHERE e.id = ANY($1)
                  UNION ALL SELECT dataset_id FROM trajectories WHERE id = ANY($1)
                  UNION ALL SELECT dataset_id FROM webhooks WHERE id = ANY($1)
                  -- a relationship class spans two datasets, and both of them have
@@ -1009,6 +1012,8 @@ impl PgStore {
                  UNION ALL SELECT NULL::uuid, dataset_id FROM subtypes WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM topology_rules WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM attribute_rules WHERE id = $1
+                 UNION ALL SELECT e.branch_id, b.dataset_id FROM attribute_rule_errors e
+                             JOIN branches b ON b.id = e.branch_id WHERE e.id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM trajectories WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM webhooks WHERE id = $1
                  UNION ALL SELECT o.branch_id, b.dataset_id FROM rule_check_operations o

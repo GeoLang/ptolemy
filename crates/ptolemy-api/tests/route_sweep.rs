@@ -329,6 +329,7 @@ const BODY: &[(&str, &str)] = &[
         r#"{"name":"sweep_{{unique}}","created_by":"sweep"}"#,
     ),
     ("PATCH /api/v1/datasets/{id}", r#"{"visibility":"public"}"#),
+    ("PATCH /api/v1/rule-errors/{id}", r#"{"is_exception":true}"#),
     (
         "POST /api/v1/checks/{id}/edits",
         r#"{"branch_id":"{{branches}}","operations":[]}"#,
@@ -722,7 +723,9 @@ async fn setup() -> (axum::Router, AppState) {
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost/ptolemy_test".to_string());
     let pool = PgPool::connect(&url).await.expect("DB connect failed");
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS project_state CASCADE;
+        "DROP TABLE IF EXISTS attribute_rule_errors CASCADE;
+         DROP TABLE IF EXISTS attribute_rules CASCADE;
+         DROP TABLE IF EXISTS project_state CASCADE;
          DROP TABLE IF EXISTS project_invitations CASCADE;
          DROP TABLE IF EXISTS project_members CASCADE;
          DROP TABLE IF EXISTS workspace_members CASCADE;

@@ -67,7 +67,9 @@ async fn fresh_store(rows: usize) -> PgStore {
     // table, not one dataset: a settled row another test left behind would be
     // counted by this one's sweep.
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS rule_check_topology_rules CASCADE;
+        "DROP TABLE IF EXISTS attribute_rule_errors CASCADE;
+         DROP TABLE IF EXISTS attribute_rules CASCADE;
+         DROP TABLE IF EXISTS rule_check_topology_rules CASCADE;
          DROP TABLE IF EXISTS topology_rules CASCADE;
          DROP TABLE IF EXISTS rule_check_operations CASCADE;
          DROP TABLE IF EXISTS rule_checks CASCADE;
@@ -24502,4 +24504,404 @@ async fn test_feature_set_by_relationship_name_reads_related_rows() {
         properties_of(&app, parcels_main, parcel).await["owner_count"],
         2.0
     );
+}
+
+// ─── Validation and batch rules ─────────────────────────────────────
+
+fn validation_rule(name: &str, expression: &str) -> Value {
+    json!({"name": name, "rule_type": "validation", "trigger_event": "", "batch": true,
+           "expression": expression, "error_message": format!("breaks {name}")})
+}
+
+fn batch_calculation_rule(name: &str, field_name: &str, expression: &str) -> Value {
+    json!({"name": name, "rule_type": "calculation", "trigger_event": "", "batch": true,
+           "field_name": field_name, "expression": expression})
+}
+
+const NEEDS_A_NAME: &str = r#"IIf(IsEmpty($feature?.name), {"errorMessage": "no name on " + $editcontext.editType}, true)"#;
+
+async fn named_and_unnamed(app: &axum::Router) -> (Uuid, Uuid, Uuid, Uuid) {
+    let (_, dataset_id, branch_id) = editable_layer(app, "validated", "point").await;
+    let named = Uuid::now_v7();
+    let unnamed = Uuid::now_v7();
+    commit_features(
+        app,
+        branch_id,
+        json!([
+            insert_at(named, point_wkb(1.0, 1.0), json!({"name": "oak"})),
+            insert_at(unnamed, point_wkb(2.0, 2.0), json!({"kind": "tree"})),
+        ]),
+    )
+    .await;
+    (dataset_id, branch_id, named, unnamed)
+}
+
+async fn validate(app: &axum::Router, branch_id: Uuid) -> Value {
+    let (status, body) = post_json(
+        app,
+        &format!("/api/v1/branches/{branch_id}/validate"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn rule_errors(app: &axum::Router, branch_id: Uuid, query: &str) -> Vec<Value> {
+    let (status, body) = get_json(
+        app,
+        &format!("/api/v1/branches/{branch_id}/rule-errors?{query}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn test_validation_records_rows_for_failing_features_only() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, _, unnamed) = named_and_unnamed(&app).await;
+    let rule_id = add_attribute_rule(
+        &app,
+        dataset_id,
+        validation_rule("needs a name", NEEDS_A_NAME),
+    )
+    .await;
+
+    let counts = validate(&app, branch_id).await;
+    assert_eq!(counts, json!({"rules": 1, "features": 2, "errors": 1}));
+
+    let errors = rule_errors(&app, branch_id, "").await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["feature_id"], unnamed.to_string());
+    assert_eq!(errors[0]["rule_id"], rule_id.to_string());
+    assert_eq!(errors[0]["message"], "no name on NA");
+    assert_eq!(errors[0]["current"], true);
+    assert_eq!(errors[0]["is_exception"], false);
+    assert_eq!(errors[0]["geometry"]["type"], "Point");
+}
+
+#[tokio::test]
+async fn test_batch_rules_never_run_on_a_commit_or_a_check() {
+    let (app, _) = setup_app().await;
+    let (_, dataset_id, branch_id) = editable_layer(&app, "batch_only", "point").await;
+    add_attribute_rule(&app, dataset_id, validation_rule("always fails", "false")).await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        batch_calculation_rule("kind from name", "kind", "Upper($feature.name)"),
+    )
+    .await;
+
+    let oak = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(oak, point_wkb(1.0, 1.0), json!({"name": "oak"}))]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, branch_id, oak).await["kind"],
+        Value::Null
+    );
+
+    let (status, check) = post_json(&app, "/api/v1/checks", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{check}");
+    let check_id = check["id"].as_str().unwrap();
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/checks/{check_id}/edits"),
+        json!({"branch_id": branch_id, "operations": [
+            insert_at(Uuid::now_v7(), point_wkb(2.0, 2.0), json!({"name": "elm"})),
+            update_of(oak, json!({"name": "ash"})),
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) =
+        post_json(&app, &format!("/api/v1/checks/{check_id}/run"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["violations"], json!([]));
+    assert!(rule_errors(&app, branch_id, "").await.is_empty());
+}
+
+#[tokio::test]
+async fn test_batch_calculation_commits_changed_values_once() {
+    let (app, _) = setup_app().await;
+    let (_, dataset_id, branch_id) = editable_layer(&app, "batch_calc", "point").await;
+    add_domain(
+        &app,
+        dataset_id,
+        coded_string_domain("kinds", &["OAK", "ELM"]),
+    )
+    .await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([
+            {"name": "OBJECTID", "field_type": "integer", "required": false},
+            {"name": "name", "field_type": "string", "required": false},
+            {"name": "kind", "field_type": "string", "required": false, "domain": "kinds"},
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rule_id = add_attribute_rule(
+        &app,
+        dataset_id,
+        batch_calculation_rule(
+            "kind from name",
+            "kind",
+            r#"IIf($feature.name == "bad", {"errorMessage": "bad name"}, Upper($feature.name))"#,
+        ),
+    )
+    .await;
+    let (oak, elm, bad) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            insert_at(oak, point_wkb(1.0, 1.0), json!({"name": "oak"})),
+            insert_at(elm, point_wkb(2.0, 2.0), json!({"name": "elm"})),
+            insert_at(bad, point_wkb(3.0, 3.0), json!({"name": "bad"})),
+        ]),
+    )
+    .await;
+    let calculate = format!("/api/v1/branches/{branch_id}/calculate");
+
+    let before = history_len(&app, branch_id).await;
+    let (status, run) = post_json(&app, &calculate, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert!(run["changeset_id"].is_string(), "{run}");
+    assert_eq!(run["updated"], 2, "{run}");
+    assert_eq!(run["errors"], 1, "{run}");
+    assert_eq!(history_len(&app, branch_id).await, before + 1);
+    assert_eq!(properties_of(&app, branch_id, oak).await["kind"], "OAK");
+    assert_eq!(properties_of(&app, branch_id, elm).await["kind"], "ELM");
+    assert_eq!(
+        properties_of(&app, branch_id, bad).await["kind"],
+        Value::Null
+    );
+    let errors = rule_errors(&app, branch_id, &format!("rule_id={rule_id}")).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["feature_id"], bad.to_string());
+    assert_eq!(errors[0]["message"], "bad name");
+
+    let (status, run) = post_json(&app, &calculate, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["changeset_id"], Value::Null, "{run}");
+    assert_eq!(run["updated"], 0, "{run}");
+    assert_eq!(history_len(&app, branch_id).await, before + 1);
+
+    let pine = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(
+            pine,
+            point_wkb(4.0, 4.0),
+            json!({"name": "pine"})
+        )]),
+    )
+    .await;
+    let before = history_len(&app, branch_id).await;
+    let (status, refusal) = post_json(&app, &calculate, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert!(
+        error_text(&refusal).contains(&pine.to_string()),
+        "{refusal}"
+    );
+    assert_eq!(history_len(&app, branch_id).await, before);
+    assert_eq!(
+        properties_of(&app, branch_id, pine).await["kind"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn test_batch_constraint_and_immediate_validation_rules_are_refused() {
+    let (app, _) = setup_app().await;
+    let (_, dataset_id, _) = editable_layer(&app, "batch_refused", "point").await;
+    let rules = format!("/api/v1/datasets/{dataset_id}/attribute-rules");
+
+    let mut batch_constraint = constraint_rule("batch constraint", "", "true", "never");
+    batch_constraint["batch"] = json!(true);
+    let (status, body) = post_json(&app, &rules, batch_constraint).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        error_text(&body).contains("cannot be a batch rule"),
+        "{body}"
+    );
+
+    let mut immediate_validation = validation_rule("immediate validation", "true");
+    immediate_validation["batch"] = json!(false);
+    immediate_validation["trigger_event"] = json!("insert");
+    let (status, body) = post_json(&app, &rules, immediate_validation).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(error_text(&body).contains("needs batch true"), "{body}");
+
+    let (_, listed) = get_json(&app, &rules).await;
+    assert_eq!(listed, json!([]));
+}
+
+#[tokio::test]
+async fn test_validation_after_a_fix_deletes_the_row() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, _, unnamed) = named_and_unnamed(&app).await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        validation_rule("needs a name", NEEDS_A_NAME),
+    )
+    .await;
+    validate(&app, branch_id).await;
+    assert_eq!(rule_errors(&app, branch_id, "").await.len(), 1);
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([update_of(unnamed, json!({"name": "elm"}))]),
+    )
+    .await;
+    let counts = validate(&app, branch_id).await;
+    assert_eq!(counts["errors"], 0, "{counts}");
+    assert!(rule_errors(&app, branch_id, "").await.is_empty());
+}
+
+#[tokio::test]
+async fn test_a_commit_leaves_the_row_and_marks_it_not_current() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, _, unnamed) = named_and_unnamed(&app).await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        validation_rule("needs a name", NEEDS_A_NAME),
+    )
+    .await;
+    validate(&app, branch_id).await;
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([update_of(unnamed, json!({"kind": "shrub"}))]),
+    )
+    .await;
+    let errors = rule_errors(&app, branch_id, "").await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["feature_id"], unnamed.to_string());
+    assert_eq!(errors[0]["current"], false);
+}
+
+#[tokio::test]
+async fn test_an_exception_survives_a_run_where_the_feature_still_fails() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, _, _) = named_and_unnamed(&app).await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        validation_rule("needs a name", NEEDS_A_NAME),
+    )
+    .await;
+    validate(&app, branch_id).await;
+    let error_id = rule_errors(&app, branch_id, "").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, body) = request_as(
+        &app,
+        "PATCH",
+        &format!("/api/v1/rule-errors/{error_id}"),
+        None,
+        Some(json!({"is_exception": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    validate(&app, branch_id).await;
+
+    let exceptions = rule_errors(&app, branch_id, "exceptions=true").await;
+    assert_eq!(exceptions.len(), 1, "{exceptions:?}");
+    assert_eq!(exceptions[0]["id"], error_id);
+    assert!(
+        rule_errors(&app, branch_id, "exceptions=false")
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn test_rule_error_deletes_and_rule_delete_cascade() {
+    let (app, _) = setup_app().await;
+    let (dataset_id, branch_id, _, unnamed) = named_and_unnamed(&app).await;
+    let needs_name = add_attribute_rule(
+        &app,
+        dataset_id,
+        validation_rule("needs a name", NEEDS_A_NAME),
+    )
+    .await;
+    let needs_kind = add_attribute_rule(
+        &app,
+        dataset_id,
+        validation_rule("needs no kind", "IsEmpty($feature?.kind)"),
+    )
+    .await;
+    validate(&app, branch_id).await;
+    let errors = rule_errors(&app, branch_id, &format!("feature_id={unnamed}")).await;
+    assert_eq!(errors.len(), 2, "{errors:?}");
+
+    let delete = |uri: String| {
+        let app = app.clone();
+        async move {
+            let (status, body) = request_as(&app, "DELETE", &uri, None, None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    };
+    let first = errors[0]["id"].as_str().unwrap();
+    delete(format!("/api/v1/rule-errors/{first}")).await;
+    assert_eq!(rule_errors(&app, branch_id, "").await.len(), 1);
+
+    validate(&app, branch_id).await;
+    delete(format!(
+        "/api/v1/branches/{branch_id}/rule-errors?rule_id={needs_name}"
+    ))
+    .await;
+    let left = rule_errors(&app, branch_id, "").await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0]["rule_id"], needs_kind.to_string());
+
+    delete(format!("/api/v1/attribute-rules/{needs_kind}")).await;
+    assert!(rule_errors(&app, branch_id, "").await.is_empty());
+}
+
+#[tokio::test]
+async fn test_a_reader_lists_rule_errors_and_is_refused_validate() {
+    let app = setup_app_authed().await;
+    let (dataset_id, branch_id, carol) = seed_private_dataset(&app).await;
+    let (status, body) = request_as(
+        &app,
+        "POST",
+        &format!("/api/v1/datasets/{dataset_id}/attribute-rules"),
+        Some(&carol),
+        Some(validation_rule("always fails", "false")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let validate = format!("/api/v1/branches/{branch_id}/validate");
+    let (status, body) = request_as(&app, "POST", &validate, Some(&carol), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    grant(&app, "datasets", dataset_id, "vic", "read").await;
+    let vic = token_for_user("vic", Role::Viewer);
+    let (status, body) = request_as(
+        &app,
+        "GET",
+        &format!("/api/v1/branches/{branch_id}/rule-errors"),
+        Some(&vic),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+    let (status, body) = request_as(&app, "POST", &validate, Some(&vic), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

@@ -6,17 +6,18 @@
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::get,
+    routing::{get, patch, post},
 };
 use ptolemy_core::schema::{
     CodedValue, Domain as DomainRule, DomainConstraint, DomainFieldType, Subtype as SubtypeRule,
 };
 use ptolemy_storage::{
-    AttributeRuleDefinition, AttributeRulePatch, StoredAttributeRule, WriteGrant,
-    write_rules::DOMAIN_COLUMNS, writes::SubtypeInput,
+    AttributeRuleDefinition, AttributeRulePatch, BatchSelection, CalculationRun, RuleError,
+    RuleErrorFilter, StoredAttributeRule, ValidationRun, WriteGrant, write_rules::DOMAIN_COLUMNS,
+    writes::SubtypeInput,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -24,7 +25,7 @@ use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::AppState;
+use crate::{Actor, AppState};
 
 pub fn domain_routes() -> Router<AppState> {
     Router::new()
@@ -45,6 +46,16 @@ pub fn domain_routes() -> Router<AppState> {
         .route(
             "/attribute-rules/{id}",
             get(get_rule).put(update_rule).delete(delete_rule),
+        )
+        .route("/branches/{id}/validate", post(validate_branch))
+        .route("/branches/{id}/calculate", post(calculate_branch))
+        .route(
+            "/branches/{id}/rule-errors",
+            get(list_rule_errors).delete(delete_branch_rule_errors),
+        )
+        .route(
+            "/rule-errors/{id}",
+            patch(set_rule_error_exception).delete(delete_rule_error),
         )
 }
 
@@ -311,6 +322,78 @@ async fn delete_rule(
     Extension(grant): Extension<WriteGrant>,
 ) -> Result<StatusCode, DomainError> {
     store.delete_attribute_rule(&grant).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ─── Batch rules and their errors ───────────────────────────────────
+
+async fn validate_branch(
+    State(store): State<AppState>,
+    Extension(grant): Extension<WriteGrant>,
+    Json(selection): Json<BatchSelection>,
+) -> Result<Json<ValidationRun>, DomainError> {
+    Ok(Json(store.validate_branch(&grant, &selection).await?))
+}
+
+async fn calculate_branch(
+    State(store): State<AppState>,
+    Extension(grant): Extension<WriteGrant>,
+    actor: Actor,
+    Json(selection): Json<BatchSelection>,
+) -> Result<Json<CalculationRun>, DomainError> {
+    let run = store
+        .calculate_branch(&grant, &selection, actor.or_body("api"), &actor.writer())
+        .await?;
+    Ok(Json(run))
+}
+
+async fn list_rule_errors(
+    State(store): State<AppState>,
+    Path(branch_id): Path<Uuid>,
+    Query(filter): Query<RuleErrorFilter>,
+) -> Result<Json<Vec<RuleError>>, DomainError> {
+    Ok(Json(store.rule_errors(branch_id, &filter).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchRuleErrorsQuery {
+    rule_id: Option<Uuid>,
+}
+
+async fn delete_branch_rule_errors(
+    State(store): State<AppState>,
+    Extension(grant): Extension<WriteGrant>,
+    Query(query): Query<BranchRuleErrorsQuery>,
+) -> Result<StatusCode, DomainError> {
+    store
+        .delete_branch_rule_errors(&grant, query.rule_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleErrorPatch {
+    is_exception: bool,
+}
+
+async fn set_rule_error_exception(
+    State(store): State<AppState>,
+    Extension(grant): Extension<WriteGrant>,
+    Json(patch): Json<RuleErrorPatch>,
+) -> Result<StatusCode, DomainError> {
+    store
+        .set_rule_error_exception(&grant, patch.is_exception)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_rule_error(
+    State(store): State<AppState>,
+    Extension(grant): Extension<WriteGrant>,
+) -> Result<StatusCode, DomainError> {
+    store.delete_rule_error(&grant).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

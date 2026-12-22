@@ -302,7 +302,7 @@ const COMPUTE_ONLY_SUFFIXES: [&str; 17] = [
     "/query",
     "/profile",
     // rule and topology checks
-    "/validate",
+    "/topologies/{name}/validate",
     // similarity
     "/similarity/search",
     "/similarity/cluster",

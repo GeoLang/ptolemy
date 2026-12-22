@@ -18,7 +18,8 @@ pub mod writes;
 
 pub use analyze::{ANALYZE_ROW_THRESHOLD, Analyzer, DEFAULT_ANALYZE_ROW_THRESHOLD};
 pub use attribute_rules::{
-    AttributeRuleDefinition, AttributeRulePatch, CalculationRules, RuleType, StoredAttributeRule,
+    AttributeRuleDefinition, AttributeRulePatch, BatchSelection, CalculationRules, CalculationRun,
+    RuleError, RuleErrorFilter, RuleType, StoredAttributeRule, ValidationRun,
 };
 pub use grant::WriteGrant;
 pub use permission::{
