@@ -408,6 +408,35 @@ fn limited_geometry(row: &PgRow) -> Result<Option<Vec<u8>>, String> {
     row.try_get(0).map_err(unreadable)
 }
 
+pub(crate) async fn datasets_titled(
+    conn: &mut PgConnection,
+    title: &str,
+    rule_dataset_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    // arcgis writes the class's GDB_Items UUID in braces
+    let catalog_id = title
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .and_then(|inner| Uuid::parse_str(inner).ok());
+    let datastore = "AND (id = $2 OR project_id = $3)";
+    let lookup = match catalog_id {
+        Some(id) => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM datasets WHERE source_catalog_id = $1 {datastore}"
+        )))
+        .bind(id),
+        None => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM datasets WHERE name = $1 {datastore}"
+        )))
+        .bind(title),
+    };
+    lookup
+        .bind(rule_dataset_id)
+        .bind(project_id)
+        .fetch_all(conn)
+        .await
+}
+
 impl Host for ArcadeHost<'_> {
     fn spatial_reference(&self) -> Option<SpatialReference> {
         Some(self.rules.class.spatial_reference.clone())
@@ -467,28 +496,14 @@ impl Host for ArcadeHost<'_> {
     }
 
     async fn feature_set_by_name(&mut self, title: &str) -> Result<Arc<FeatureSetSource>, String> {
-        // arcgis writes the class's GDB_Items UUID in braces
-        let catalog_id = title
-            .strip_prefix('{')
-            .and_then(|inner| inner.strip_suffix('}'))
-            .and_then(|inner| Uuid::parse_str(inner).ok());
-        let datastore = "AND (id = $2 OR project_id = $3)";
-        let lookup = match catalog_id {
-            Some(id) => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT id FROM datasets WHERE source_catalog_id = $1 {datastore}"
-            )))
-            .bind(id),
-            None => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT id FROM datasets WHERE name = $1 {datastore}"
-            )))
-            .bind(title),
-        };
-        let found: Vec<Uuid> = lookup
-            .bind(self.rules.class.dataset_id)
-            .bind(self.rules.project_id)
-            .fetch_all(&mut *self.conn)
-            .await
-            .map_err(|e| e.to_string())?;
+        let found = datasets_titled(
+            self.conn,
+            title,
+            self.rules.class.dataset_id,
+            self.rules.project_id,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         match found.as_slice() {
             [dataset_id] => self.source_of(*dataset_id, title).await,
             [] => Err(format!(

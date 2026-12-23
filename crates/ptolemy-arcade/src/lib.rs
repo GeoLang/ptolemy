@@ -146,16 +146,27 @@ impl Program {
     }
 
     pub fn feature_set_names(&self) -> Vec<FeatureSetName> {
+        self.second_arguments_of("featuresetbyname")
+    }
+
+    pub fn relationship_names(&self) -> Vec<FeatureSetName> {
+        self.second_arguments_of("featuresetbyrelationshipname")
+    }
+
+    fn second_arguments_of(&self, function: &str) -> Vec<FeatureSetName> {
         let mut names = Vec::new();
-        walk_statements(&self.statements, &mut |node| {
-            if let Node::Call(name, arguments) = node
-                && name.folded == "featuresetbyname"
-            {
+        walk_statements(&self.statements, &mut |node| match node {
+            Node::Call(name, arguments) if name.folded == function => {
                 names.push(match arguments.get(1) {
-                    Some(Expression::Text(title)) => FeatureSetName::Literal(title.to_string()),
+                    Some(Expression::Text(text)) => FeatureSetName::Literal(text.to_string()),
                     _ => FeatureSetName::NotLiteral,
-                });
+                })
             }
+            // arcade calls a function passed as a callback too
+            Node::Identifier(name) if name.folded == function => {
+                names.push(FeatureSetName::NotLiteral)
+            }
+            _ => {}
         });
         names
     }

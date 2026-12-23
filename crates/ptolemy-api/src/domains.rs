@@ -16,8 +16,8 @@ use ptolemy_core::schema::{
 };
 use ptolemy_storage::{
     AttributeRuleDefinition, AttributeRulePatch, BatchSelection, CalculationRun, RuleError,
-    RuleErrorFilter, StoredAttributeRule, ValidationRun, WriteGrant, write_rules::DOMAIN_COLUMNS,
-    writes::SubtypeInput,
+    RuleErrorFilter, StoreError, StoredAttributeRule, ValidationRun, WriteGrant,
+    write_rules::DOMAIN_COLUMNS, writes::SubtypeInput,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Actor, AppState};
+use crate::{Actor, AppState, visibility};
 
 pub fn domain_routes() -> Router<AppState> {
     Router::new()
@@ -292,11 +292,30 @@ async fn list_rules(
     Ok(Json(store.attribute_rules(dataset_id).await?))
 }
 
+async fn ensure_expression_readable(
+    store: &AppState,
+    actor: &Actor,
+    dataset_id: Uuid,
+    expression: &str,
+) -> Result<(), StoreError> {
+    let datasets = store
+        .datasets_expression_can_read(dataset_id, expression)
+        .await?;
+    match visibility::is_readable(store, actor, &datasets).await? {
+        true => Ok(()),
+        false => Err(StoreError::Forbidden(
+            "the expression can read a dataset you have no read access to".into(),
+        )),
+    }
+}
+
 async fn create_rule(
     State(store): State<AppState>,
     Extension(grant): Extension<WriteGrant>,
+    actor: Actor,
     Json(definition): Json<AttributeRuleDefinition>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), DomainError> {
+    ensure_expression_readable(&store, &actor, grant.id(), &definition.expression).await?;
     let id = store.create_attribute_rule(&grant, &definition).await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
 }
@@ -311,8 +330,15 @@ async fn get_rule(
 async fn update_rule(
     State(store): State<AppState>,
     Extension(grant): Extension<WriteGrant>,
+    actor: Actor,
     Json(patch): Json<AttributeRulePatch>,
 ) -> Result<StatusCode, DomainError> {
+    let rule = store.attribute_rule(grant.id()).await?;
+    let expression = patch
+        .expression
+        .as_ref()
+        .unwrap_or(&rule.definition.expression);
+    ensure_expression_readable(&store, &actor, rule.dataset_id, expression).await?;
     store.update_attribute_rule(&grant, patch).await?;
     Ok(StatusCode::NO_CONTENT)
 }

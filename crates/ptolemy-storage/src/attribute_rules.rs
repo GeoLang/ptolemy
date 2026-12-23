@@ -2,6 +2,7 @@
 // License, v. 3.0. If a copy of the AGPL was not distributed with this
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ptolemy_arcade::rule_result::{self, Calculation, Constraint};
@@ -9,7 +10,7 @@ use ptolemy_arcade::value::{
     Feature, FeatureClass, FeatureSet, FeatureSetQuery, FeatureSetSource, Geometry,
     SpatialReference, field_value, keys_match,
 };
-use ptolemy_arcade::{Globals, Program, Value as ArcadeValue, evaluate};
+use ptolemy_arcade::{FeatureSetName, Globals, Program, Value as ArcadeValue, evaluate};
 use ptolemy_core::Crs;
 use ptolemy_core::diff::NativeGeometry;
 use ptolemy_core::schema::{
@@ -22,10 +23,11 @@ use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::arcade_host::ArcadeHost;
+use crate::arcade_host::{ArcadeHost, datasets_titled};
 use crate::crs::Projection;
 use crate::grant::WriteGrant;
 use crate::postgres::{PgStore, StoreError, branch_features_subquery};
+use crate::relationships::relationship_classes_of;
 use crate::write_rules::{
     BranchViolation, dataset_write_rules, lock_dataset_branches, stored_features_conflict,
     stored_value_error,
@@ -177,6 +179,10 @@ fn parse_triggers(trigger_event: &str) -> Result<Triggers, String> {
     Ok(triggers)
 }
 
+fn parse_expression(expression: &str) -> Result<Program, String> {
+    ptolemy_arcade::parse(expression).map_err(|e| format!("the expression does not parse: {e}"))
+}
+
 pub fn check_definition(definition: &AttributeRuleDefinition) -> Result<Program, String> {
     parse_triggers(&definition.trigger_event)?;
     // ArcGIS's Add Attribute Rule tool makes validation rules batch and constraint rules not
@@ -212,8 +218,7 @@ pub fn check_definition(definition: &AttributeRuleDefinition) -> Result<Program,
     {
         return Err(format!("severity {severity} is not between 1 and 5"));
     }
-    let program = ptolemy_arcade::parse(&definition.expression)
-        .map_err(|e| format!("the expression does not parse: {e}"))?;
+    let program = parse_expression(&definition.expression)?;
     let unsupported = program.unsupported_functions();
     if !unsupported.is_empty() {
         return Err(format!(
@@ -271,6 +276,60 @@ impl PgStore {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("attribute rule {id}")))?;
         stored_rule_from_row(&row)
+    }
+
+    pub async fn datasets_expression_can_read(
+        &self,
+        dataset_id: Uuid,
+        expression: &str,
+    ) -> Result<Vec<Uuid>, StoreError> {
+        let program = parse_expression(expression).map_err(StoreError::Invalid)?;
+        let mut conn = self.read_pool().acquire().await?;
+        let mut readable = BTreeSet::from([dataset_id]);
+
+        let titles = program.feature_set_names();
+        if !titles.is_empty() {
+            let project_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT project_id FROM datasets WHERE id = $1")
+                    .bind(dataset_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            for title in titles {
+                readable.extend(match title {
+                    FeatureSetName::Literal(title) => {
+                        datasets_titled(&mut conn, &title, dataset_id, project_id).await?
+                    }
+                    FeatureSetName::NotLiteral => {
+                        sqlx::query_scalar("SELECT id FROM datasets WHERE project_id = $1")
+                            .bind(project_id)
+                            .fetch_all(&mut *conn)
+                            .await?
+                    }
+                });
+            }
+        }
+
+        let relationships = program.relationship_names();
+        let any_relationship = relationships.contains(&FeatureSetName::NotLiteral);
+        if relationships.is_empty() {
+            return Ok(readable.into_iter().collect());
+        }
+        let mut unvisited: Vec<Uuid> = readable.iter().copied().collect();
+        while let Some(dataset_id) = unvisited.pop() {
+            for class in relationship_classes_of(&mut conn, dataset_id).await? {
+                let named = any_relationship
+                    || relationships.contains(&FeatureSetName::Literal(class.name.clone()));
+                if named {
+                    unvisited.extend(
+                        class
+                            .dataset_ids()
+                            .into_iter()
+                            .filter(|id| readable.insert(*id)),
+                    );
+                }
+            }
+        }
+        Ok(readable.into_iter().collect())
     }
 
     pub async fn create_attribute_rule(

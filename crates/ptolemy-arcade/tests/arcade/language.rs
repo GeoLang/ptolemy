@@ -229,6 +229,25 @@ fn feature_set_names_reads_each_title_argument() {
     );
 }
 
+#[test]
+fn relationship_names_reads_each_name_and_marks_a_function_passed_as_a_callback() {
+    let program = parse(
+        "var a = FeatureSetByRelationshipName($feature, 'inspections');
+         var b = featuresetbyrelationshipname($feature, 'to' + 'owner');
+         Reduce(['hidden'], FeatureSetByRelationshipName, $feature);
+         FeatureSetByName($datastore, 'pipes');",
+    )
+    .unwrap();
+    assert_eq!(
+        program.relationship_names(),
+        vec![
+            FeatureSetName::Literal("inspections".into()),
+            FeatureSetName::NotLiteral,
+            FeatureSetName::NotLiteral,
+        ]
+    );
+}
+
 #[tokio::test]
 async fn iif_when_and_decode_evaluate_only_the_picked_branch() {
     assert_eq!(

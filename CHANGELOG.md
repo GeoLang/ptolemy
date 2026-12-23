@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-23: creating or changing an attribute rule needs read access to every
+  dataset its expression can read with `FeatureSetByName` or
+  `FeatureSetByRelationshipName`, else it answers 403.
 - 2026-12-23: `/features/{id}/related` finds related features by comparing key
   fields, on the branch in `branch_id`, which is now required. Arcade uses the
   same code.

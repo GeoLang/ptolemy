@@ -712,8 +712,15 @@ writes it, and by name otherwise. Two matches in the project refuse the write.
 `FeatureSetByRelationshipName($feature,
 name, fields, includeGeometry)` finds the relationship class by name with the
 feature's dataset on either side, and reads the rows the class relates to the
-feature, see [Relationship classes](#relationship-classes). It does not check
-that the caller can read the other dataset or the mapping dataset.
+feature, see [Relationship classes](#relationship-classes).
+
+Creating or changing a rule needs read access to every dataset its expression
+can read through these two functions, mapping datasets included, else it
+answers 403. A name that is not a string literal, and a function passed as a
+callback, count as every dataset of the project or every relationship class. An
+edit that runs the rule needs no such access. A dataset or a class that gets a
+name in the expression after the rule is saved is not checked until the rule is
+changed.
 
 `Filter` takes an SQL-92 condition in the grammar of the ArcGIS `where`
 parameter, and `@name` in it binds the Arcade variable of that name as one

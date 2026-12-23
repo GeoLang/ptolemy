@@ -26465,6 +26465,111 @@ async fn test_datastore_does_not_reach_a_dataset_outside_the_project() {
 }
 
 #[tokio::test]
+async fn test_a_rule_needs_read_access_to_every_dataset_its_expression_reads() {
+    let (open_app, state) = setup_app().await;
+    let seeded = seed_many_to_many(&open_app).await;
+    let rooms = create_dataset(&open_app).await;
+    create_relationship(
+        &open_app,
+        json!({"name": "held in", "origin_dataset_id": seeded.courses,
+               "destination_dataset_id": rooms, "origin_foreign_key": "course"}),
+    )
+    .await;
+    let teachers_name = unique_name("teachers");
+    let teachers = create_named_dataset(&open_app, &teachers_name, "point").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[seeded.students, teachers]).await;
+    let app = app_with_auth(state.clone(), AuthConfig::enabled(TEST_SECRET));
+    let uri = format!("/api/v1/datasets/{}/attribute-rules", seeded.students);
+    let direct = r#"Count(FeatureSetByRelationshipName($feature, "enrolled"))"#.to_string();
+    let as_callback =
+        r#"Count(Reduce(["enrolled"], FeatureSetByRelationshipName, $feature))"#.to_string();
+    let chained = r#"var course = First(FeatureSetByRelationshipName($feature, "enrolled"));
+                     Count(FeatureSetByRelationshipName(course, "held in"))"#
+        .to_string();
+    let titled = format!(r#"Count(FeatureSetByName($datastore, "{teachers_name}"))"#);
+    let title_built = r#"Count(FeatureSetByName($datastore, "teach" + "ers"))"#.to_string();
+    let cases = [
+        ("direct", direct, vec![seeded.courses, seeded.enrolments]),
+        (
+            "as callback",
+            as_callback,
+            vec![seeded.courses, seeded.enrolments, rooms],
+        ),
+        (
+            "chained",
+            chained,
+            vec![seeded.courses, seeded.enrolments, rooms],
+        ),
+        ("titled", titled, vec![teachers]),
+        ("title built", title_built, vec![teachers]),
+    ];
+    for (name, expression, needed) in cases {
+        for unreadable in &needed {
+            let user = format!("{name} without {unreadable}");
+            grant(&app, "datasets", seeded.students, &user, "write").await;
+            for dataset in needed.iter().filter(|dataset| *dataset != unreadable) {
+                grant(&app, "datasets", *dataset, &user, "read").await;
+            }
+            let token = token_for_user(&user, Role::Editor);
+            let rule = calculation_rule(&user, "count", &expression);
+            let (status, body) =
+                request_as(&app, "POST", &uri, Some(&token), Some(rule.clone())).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{user}: {body}");
+
+            grant(&app, "datasets", *unreadable, &user, "read").await;
+            let (status, body) = request_as(&app, "POST", &uri, Some(&token), Some(rule)).await;
+            assert_eq!(status, StatusCode::CREATED, "{user}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_changing_a_rule_needs_read_access_to_the_datasets_it_reads() {
+    let (open_app, state) = setup_app().await;
+    let seeded = seed_many_to_many(&open_app).await;
+    let reads_courses = add_attribute_rule(
+        &open_app,
+        seeded.students,
+        calculation_rule(
+            "courses",
+            "count",
+            r#"Count(FeatureSetByRelationshipName($feature, "enrolled"))"#,
+        ),
+    )
+    .await;
+    let reads_nothing = add_attribute_rule(
+        &open_app,
+        seeded.students,
+        calculation_rule("one", "one", "1"),
+    )
+    .await;
+    let app = app_with_auth(state, AuthConfig::enabled(TEST_SECRET));
+    grant(&app, "datasets", seeded.students, "eve", "write").await;
+    grant(&app, "datasets", seeded.enrolments, "eve", "read").await;
+    let eve = token_for_user("eve", Role::Editor);
+    let change = async |rule: Uuid, patch: Value| {
+        let uri = format!("/api/v1/attribute-rules/{rule}");
+        request_as(&app, "PUT", &uri, Some(&eve), Some(patch)).await
+    };
+    let read_courses =
+        json!({"expression": r#"Count(FeatureSetByRelationshipName($feature, "enrolled"))"#});
+    let retarget = json!({"field_name": "copied"});
+    for (rule, patch) in [
+        (reads_courses, retarget.clone()),
+        (reads_nothing, read_courses),
+    ] {
+        let (status, body) = change(rule, patch).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = change(reads_nothing, retarget.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    grant(&app, "datasets", seeded.courses, "eve", "read").await;
+    let (status, body) = change(reads_courses, retarget).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
 async fn test_rule_reads_an_external_dataset() {
     let (app, state) = setup_app().await;
     let (parcels, _) = setup_external(&app, &state).await;
