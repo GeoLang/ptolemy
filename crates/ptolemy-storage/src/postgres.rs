@@ -12,7 +12,7 @@ use crate::permission::{
     write_allowed,
 };
 use crate::quota::{UserQuotas, lock_user_quota, quota_refusal};
-use crate::topology::{CommittedBranch, lock_commit_branches};
+use crate::topology::lock_commit_branches;
 use crate::workspace::{effective_project_role_sql, parse_effective_role};
 use crate::write_rules::{
     DOMAIN_COLUMNS, LockedBranch, OpenChangeset, apply_operations, check_branch_features,
@@ -1201,30 +1201,77 @@ impl PgStore {
         message: &str,
         author: &str,
         operations: &[DiffOp],
-        CommitOptions {
-            expected_head,
-            merge_parent,
-            calculation_rules,
-        }: CommitOptions,
+        options: CommitOptions,
         writer: &Writer,
     ) -> Result<Changeset, StoreError> {
         let mut tx = self.pool.begin().await?;
+        lock_commit_branches(&mut tx, &[branch_id]).await?;
+        let changeset = self
+            .commit_locked(
+                &mut tx,
+                LockedCommit {
+                    branch_id,
+                    message,
+                    author,
+                    operations,
+                    options,
+                },
+                writer,
+            )
+            .await?;
+        tx.commit().await?;
+        self.analyzer.after_write(operations.len());
+        Ok(changeset)
+    }
 
-        let unlocked_dataset_id: Uuid =
-            sqlx::query_scalar("SELECT dataset_id FROM branches WHERE id = $1")
-                .bind(branch_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| StoreError::NotFound(format!("branch {branch_id}")))?;
-        lock_commit_branches(
-            &mut tx,
-            CommittedBranch {
-                branch_id,
-                dataset_id: unlocked_dataset_id,
-            },
-        )
-        .await?;
+    pub async fn commit_branches(
+        &self,
+        message: &str,
+        author: &str,
+        commits: &[BranchCommit],
+        writer: &Writer,
+    ) -> Result<Vec<Changeset>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let branch_ids: Vec<Uuid> = commits.iter().map(|commit| commit.branch_id).collect();
+        lock_commit_branches(&mut tx, &branch_ids).await?;
+        let mut changesets = Vec::with_capacity(commits.len());
+        for commit in commits {
+            let locked = LockedCommit {
+                branch_id: commit.branch_id,
+                message,
+                author,
+                operations: &commit.operations,
+                options: CommitOptions {
+                    expected_head: ExpectedHead::At(commit.expected_head),
+                    merge_parent: None,
+                    calculation_rules: CalculationRules::Run,
+                },
+            };
+            changesets.push(self.commit_locked(&mut tx, locked, writer).await?);
+        }
+        tx.commit().await?;
+        self.analyzer
+            .after_write(commits.iter().map(|commit| commit.operations.len()).sum());
+        Ok(changesets)
+    }
 
+    async fn commit_locked(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        LockedCommit {
+            branch_id,
+            message,
+            author,
+            operations,
+            options:
+                CommitOptions {
+                    expected_head,
+                    merge_parent,
+                    calculation_rules,
+                },
+        }: LockedCommit<'_>,
+        writer: &Writer,
+    ) -> Result<Changeset, StoreError> {
         // Get current branch head. The external and permission checks ride along
         // on the row lock, so no commit can slip past them.
         let branch_row = sqlx::query(
@@ -1233,7 +1280,7 @@ impl PgStore {
              WHERE b.id = $1 FOR UPDATE OF b",
         )
         .bind(branch_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("branch {branch_id}")))?;
         if branch_row
@@ -1250,7 +1297,7 @@ impl PgStore {
             Check::Deny => return Err(denied_branch(branch_id)),
             Check::Ladder(user_id) => {
                 let (branch, dataset) =
-                    write_scopes(&mut *tx, branch_id, dataset_id, user_id).await?;
+                    write_scopes(&mut **tx, branch_id, dataset_id, user_id).await?;
                 if !write_allowed(&branch, &dataset) {
                     return Err(denied_branch(branch_id));
                 }
@@ -1266,7 +1313,7 @@ impl PgStore {
         }
 
         let changeset = open_changeset(
-            &mut tx,
+            tx,
             LockedBranch {
                 branch_id,
                 dataset_id,
@@ -1279,7 +1326,7 @@ impl PgStore {
         )
         .await?;
         let violations =
-            apply_operations(&mut tx, self, &changeset, operations, calculation_rules).await?;
+            apply_operations(tx, self, &changeset, operations, calculation_rules).await?;
         if !violations.is_empty() {
             return Err(StoreError::RuleViolations(violations));
         }
@@ -1296,7 +1343,7 @@ impl PgStore {
             None => EventType::Commit,
         };
         queue_event(
-            &mut tx,
+            tx,
             dataset_id,
             event_type,
             &serde_json::json!({
@@ -1311,9 +1358,6 @@ impl PgStore {
             }),
         )
         .await?;
-
-        tx.commit().await?;
-        self.analyzer.after_write(operations.len());
 
         Ok(Changeset {
             id: changeset_id,
@@ -3391,6 +3435,21 @@ pub struct CommitOptions {
     pub expected_head: ExpectedHead,
     pub merge_parent: Option<Uuid>,
     pub calculation_rules: CalculationRules,
+}
+
+struct LockedCommit<'a> {
+    branch_id: Uuid,
+    message: &'a str,
+    author: &'a str,
+    operations: &'a [DiffOp],
+    options: CommitOptions,
+}
+
+#[derive(Debug)]
+pub struct BranchCommit {
+    pub branch_id: Uuid,
+    pub expected_head: Option<Uuid>,
+    pub operations: Vec<DiffOp>,
 }
 
 #[derive(Debug)]

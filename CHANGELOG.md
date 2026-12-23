@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-23: `POST /api/v1/commits` commits to several branches in one
+  transaction, all or none. Each branch has an `expected_head`, and a branch with
+  a newer commit answers 409.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

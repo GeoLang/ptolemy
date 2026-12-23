@@ -23380,6 +23380,141 @@ async fn test_check_over_two_datasets_answers_every_violation_and_writes_nothing
 }
 
 #[tokio::test]
+async fn test_commit_to_two_branches_writes_both_or_neither() {
+    let (app, _) = setup_app().await;
+    let parcels = create_dataset_of(&app, "polygon").await;
+    let parcels_main = create_branch(&app, parcels, "main").await;
+    let lines = create_dataset_of(&app, "point").await;
+    let lines_main = create_branch(&app, lines, "main").await;
+    let (parcel, corner) = (Uuid::now_v7(), Uuid::now_v7());
+    let square = polygon_wkb(&[square_ring(0.0, 1.0)]);
+    let commit = |parcels_head: Value, lines_head: Value, operations: [Value; 2]| {
+        let [on_parcels, on_lines] = operations;
+        let body = json!({"message": "survey", "author": "test", "branches": [
+            {"branch_id": parcels_main, "expected_head": parcels_head, "operations": on_parcels},
+            {"branch_id": lines_main, "expected_head": lines_head, "operations": on_lines},
+        ]});
+        let app = app.clone();
+        async move { post_json(&app, "/api/v1/commits", body).await }
+    };
+
+    let (status, body) = commit(
+        Value::Null,
+        Value::Null,
+        [
+            json!([insert_at(parcel, square.clone(), json!({"name": "first"}))]),
+            json!([insert_at(corner, point_wkb(1.0, 1.0), json!({}))]),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let heads = [
+        branch_head(&app, parcels_main).await,
+        branch_head(&app, lines_main).await,
+    ];
+    assert_eq!([&body[0]["id"], &body[1]["id"]], [&heads[0], &heads[1]]);
+
+    let rename = |name: &str| {
+        json!([{"type": "update", "feature_id": parcel, "properties": {"name": name},
+                "native_geometry_wkb_hex": square, "native_srid": 26850}])
+    };
+    let removal = json!([{"type": "delete", "feature_id": corner}]);
+    let newer_lines_head = commit_features(
+        &app,
+        lines_main,
+        json!([insert_at(Uuid::now_v7(), point_wkb(2.0, 2.0), json!({}))]),
+    )
+    .await;
+    let (status, body) = commit(
+        heads[0].clone(),
+        heads[1].clone(),
+        [rename("stale"), removal.clone()],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = commit(
+        heads[0].clone(),
+        json!(newer_lines_head),
+        [
+            rename("refused"),
+            json!([insert_at(Uuid::now_v7(), square.clone(), json!({}))]),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(branch_head(&app, parcels_main).await, heads[0]);
+    assert_eq!(
+        properties_of(&app, parcels_main, parcel).await,
+        json!({"name": "first"})
+    );
+
+    let (status, body) = commit(
+        heads[0].clone(),
+        json!(newer_lines_head),
+        [rename("second"), removal],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        properties_of(&app, parcels_main, parcel).await,
+        json!({"name": "second"})
+    );
+    let native = format!("/api/v1/branches/{parcels_main}/features/{parcel}/native");
+    let (_, body) = get_json(&app, &native).await;
+    assert_eq!(
+        body["native_geometry_wkb_hex"],
+        square.to_lowercase(),
+        "{body}"
+    );
+    let gone = format!("/api/v1/branches/{lines_main}/features/{corner}");
+    let (status, body) = get_json(&app, &gone).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn test_commit_to_several_branches_needs_a_write_grant_on_each() {
+    let app = setup_app_authed().await;
+    let owner = token_for_user("two-branch-owner", Role::Editor);
+    let caller = token_for_user("two-branch-caller", Role::Editor);
+    let main_of = async |token: &str, visibility: &str| -> Value {
+        let mut dataset = new_dataset_body();
+        dataset["visibility"] = json!(visibility);
+        let (status, dataset) =
+            request_as(&app, "POST", "/api/v1/datasets", Some(token), Some(dataset)).await;
+        assert_eq!(status, StatusCode::CREATED, "{dataset}");
+        let branches = format!(
+            "/api/v1/datasets/{}/branches",
+            dataset["id"].as_str().unwrap()
+        );
+        let main = json!({"name": "main", "created_by": "ignored"});
+        let (status, branch) = request_as(&app, "POST", &branches, Some(token), Some(main)).await;
+        assert_eq!(status, StatusCode::CREATED, "{branch}");
+        branch["id"].clone()
+    };
+    let own = main_of(&caller, "private").await;
+    for (visibility, refusal) in [
+        ("public", StatusCode::FORBIDDEN),
+        ("private", StatusCode::NOT_FOUND),
+    ] {
+        let theirs = main_of(&owner, visibility).await;
+        let branches: Vec<Value> = [&own, &theirs]
+            .iter()
+            .map(|branch_id| {
+                let operation = insert_at(Uuid::now_v7(), point_wkb(1.0, 1.0), json!({}));
+                json!({"branch_id": branch_id, "operations": [operation]})
+            })
+            .collect();
+        let body = json!({"message": "m", "author": "ignored", "branches": branches});
+        let (status, body) =
+            request_as(&app, "POST", "/api/v1/commits", Some(&caller), Some(body)).await;
+        assert_eq!(status, refusal, "{visibility}: {body}");
+        let uri = format!("/api/v1/branches/{}", own.as_str().unwrap());
+        let (_, branch) = request_as(&app, "GET", &uri, Some(&caller), None).await;
+        assert_eq!(branch["head"], Value::Null, "{visibility}: {branch}");
+    }
+}
+
+#[tokio::test]
 async fn test_deleted_check_cannot_run() {
     let (app, _) = setup_app().await;
     let (_, branch_id, _) = branch_with_one_point(&app).await;

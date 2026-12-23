@@ -794,7 +794,7 @@ pub(crate) async fn check_commit(
 
 pub(crate) async fn lock_commit_branches(
     conn: &mut PgConnection,
-    committed: CommittedBranch,
+    committed: &[Uuid],
 ) -> Result<(), StoreError> {
     let mut locked: Vec<Uuid> = Vec::new();
     loop {
@@ -816,23 +816,23 @@ pub(crate) async fn lock_commit_branches(
 
 async fn branches_to_lock(
     conn: &mut PgConnection,
-    committed: CommittedBranch,
+    committed: &[Uuid],
 ) -> Result<Vec<Uuid>, StoreError> {
     let mut branches: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT b.id FROM topology_rules r
+        "SELECT b.id FROM branches c
+         JOIN topology_rules r ON r.dataset_id = c.dataset_id
          JOIN branches b ON b.dataset_id = r.covering_dataset_id AND b.name = 'main'
-         WHERE r.dataset_id = $1
+         WHERE c.id = ANY($1)
          UNION
-         SELECT b.id FROM topology_rules r
+         SELECT b.id FROM branches c
+         JOIN topology_rules r ON r.covering_dataset_id = c.dataset_id
          JOIN branches b ON b.dataset_id = r.dataset_id
-         WHERE r.covering_dataset_id = $1
-           AND (SELECT name = 'main' FROM branches WHERE id = $2)",
+         WHERE c.id = ANY($1) AND c.name = 'main'",
     )
-    .bind(committed.dataset_id)
-    .bind(committed.branch_id)
+    .bind(committed)
     .fetch_all(&mut *conn)
     .await?;
-    branches.push(committed.branch_id);
+    branches.extend(committed);
     branches.sort_unstable();
     branches.dedup();
     Ok(branches)

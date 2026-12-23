@@ -13,7 +13,7 @@ use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
 use ptolemy_core::external::ExternalTable;
-use ptolemy_storage::{CalculationRules, CommitOptions, ExpectedHead, StoreError};
+use ptolemy_storage::{BranchCommit, CalculationRules, CommitOptions, ExpectedHead, StoreError};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -60,6 +60,7 @@ pub fn v1_routes() -> Router<AppState> {
         // Commits
         .route("/branches/{id}/commit", post(commit))
         .route("/branches/{id}/batch", post(batch_commit))
+        .route("/commits", post(commit_branches))
         .route("/checks", post(create_check))
         .route("/checks/{id}", delete(delete_check))
         .route("/checks/{id}/edits", post(add_check_edits))
@@ -776,6 +777,51 @@ async fn commit(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(changeset)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitBranchesRequest {
+    message: String,
+    author: String,
+    branches: Vec<BranchCommitRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchCommitRequest {
+    branch_id: Uuid,
+    expected_head: Option<Uuid>,
+    operations: Vec<DiffOpRequest>,
+}
+
+async fn commit_branches(
+    State(store): State<AppState>,
+    actor: Actor,
+    Json(req): Json<CommitBranchesRequest>,
+) -> Result<(StatusCode, Json<Vec<ptolemy_core::changeset::Changeset>>), AppError> {
+    let branch_ids: Vec<Uuid> = req.branches.iter().map(|branch| branch.branch_id).collect();
+    crate::visibility::ensure_readable(&store, &actor, &branch_ids).await?;
+    let commits = req
+        .branches
+        .into_iter()
+        .map(|branch| {
+            Ok(BranchCommit {
+                branch_id: branch.branch_id,
+                expected_head: branch.expected_head,
+                operations: diff_ops(branch.operations)?,
+            })
+        })
+        .collect::<Result<Vec<_>, AppError>>()?;
+    let changesets = store
+        .commit_branches(
+            &req.message,
+            actor.or_body(&req.author),
+            &commits,
+            &actor.writer(),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(changesets)))
 }
 
 // ─── Check-only commits ─────────────────────────────────────────────

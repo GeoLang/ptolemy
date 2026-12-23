@@ -210,6 +210,24 @@ Three-way merge from the common ancestor:
 4. Geometries are compared as raw WKB bytes, so a change in vertex order or
    precision counts. There is no tolerance.
 
+`POST /api/v1/commits` writes to several branches, of any datasets, in one transaction:
+
+```json
+{
+  "message": "correct lot 4",
+  "author": "surveyor",
+  "branches": [
+    {"branch_id": "<uuid>", "expected_head": "<changeset uuid>", "operations": [..]},
+    {"branch_id": "<uuid>", "expected_head": null, "operations": [..]}
+  ]
+}
+```
+
+`operations` has the branch commit's shape. `expected_head` is the branch's `head` when the
+caller read it, or null for a branch without a commit. If any branch has another head by then
+the answer is `409`, and a refusal of one branch writes nothing to the others. Each branch gets
+its own changeset, and is checked against its dataset's rules in the order sent.
+
 Conflicts can be resolved through `/api/v1/branches/{target}/merge/{source}/resolve`,
 per feature `ours`, `theirs`, `custom`, `delete` or `auto_merge`. `ours` is the target.
 `auto_merge` takes each property and the geometry from the side that changed it, and the
@@ -367,7 +385,7 @@ rules the write and read checks use.
 
 ### Writes
 
-Commit, batch commit, every merge, imports, QGIS push, WFS transaction, sync
+Commit, batch commit, commit to several branches, every merge, imports, QGIS push, WFS transaction, sync
 push, branch creation, repair and compaction check:
 
 1. An `admin` role token passes.
@@ -978,6 +996,7 @@ are outside this codebase.
 | GET | `/api/v1/branches/{id}/tiles/{z}/{x}/{y}` | MVT vector tiles |
 | POST | `/api/v1/branches/{id}/commit` | Commit changes, checked against the dataset's rules |
 | POST | `/api/v1/branches/{id}/batch` | Batch commit, checked the same way |
+| POST | `/api/v1/commits` | Commit to several branches, all or none |
 | POST | `/api/v1/checks` | Create a check of edits that is never written |
 | POST | `/api/v1/checks/{id}/edits` | Append edits for one branch to a check |
 | POST | `/api/v1/checks/{id}/topology-rules` | Add unstored topology rules to a check |

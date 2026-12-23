@@ -335,6 +335,10 @@ const BODY: &[(&str, &str)] = &[
     ("PATCH /api/v1/datasets/{id}", r#"{"visibility":"public"}"#),
     ("PATCH /api/v1/rule-errors/{id}", r#"{"is_exception":true}"#),
     (
+        "POST /api/v1/commits",
+        r#"{"message":"sweep","author":"sweep","branches":[]}"#,
+    ),
+    (
         "POST /api/v1/checks/{id}/edits",
         r#"{"branch_id":"{{branches}}","operations":[]}"#,
     ),

@@ -23,8 +23,9 @@ Five stages, each shippable alone, in this order:
 
 ## One write path
 
-Every write reaches `feature_versions` through `PgStore::commit_onto` in
-`crates/ptolemy-storage/src/postgres.rs`. `PgStore::commit` calls it with
+Every write reaches `feature_versions` through `PgStore::commit_onto`, or
+`PgStore::commit_branches` for several branches, in
+`crates/ptolemy-storage/src/postgres.rs`. `PgStore::commit` calls `commit_onto` with
 `CommitParents { expected_head: ExpectedHead::Any, merge_parent: None }`.
 `sync_push`, `qgis_push`, `apply_edits`, `resolve_and_merge`, `PgStore::merge`
 and `repair_geometries` call it with an `ExpectedHead::At` head. No other
@@ -37,6 +38,7 @@ old versions. The callers:
 |---|---|---|
 | `POST /api/v1/branches/{id}/commit` | `commit` | `routes.rs` |
 | `POST /api/v1/branches/{id}/batch` | `batch_commit` | `routes.rs` |
+| `POST /api/v1/commits` | `commit_branches`, through `PgStore::commit_branches` | `routes.rs` |
 | `POST /api/v1/branches/{target_id}/merge/{source_id}` | `merge_branches`, through `PgStore::merge` | `routes.rs` |
 | `POST /api/v1/reviews/{id}/merge` | `merge_review`, through `PgStore::merge` | `review.rs` |
 | `POST /api/v1/branches/{target_id}/merge/{source_id}/resolve` | `resolve_and_merge` | `conflicts.rs` |
