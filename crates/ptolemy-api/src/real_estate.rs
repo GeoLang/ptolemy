@@ -2,23 +2,26 @@
 // License, v. 3.0. If a copy of the AGPL was not distributed with this
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
-//! Real-estate domain endpoints: parcel search and comparable sales.
+//! Real-estate domain endpoints: parcel search, split and merge, and comparable sales.
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
+use ptolemy_storage::ParcelEdit;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::AppState;
+use crate::{Actor, AppState};
 
 pub fn real_estate_routes() -> Router<AppState> {
     Router::new()
         .route("/parcels/search", get(parcel_search))
+        .route("/branches/{id}/parcels/split", post(split_parcel))
+        .route("/branches/{id}/parcels/merge", post(merge_parcels))
         .route("/comps/search", get(comps_search))
 }
 
@@ -126,6 +129,67 @@ async fn parcel_search(
         .collect();
 
     Ok(Json(results))
+}
+
+// ─── Parcel Split and Merge ─────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum CutLine {
+    LineString { coordinates: Vec<[f64; 2]> },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitParcelRequest {
+    parcel_id: Uuid,
+    cut_line: CutLine,
+    author: String,
+}
+
+async fn split_parcel(
+    State(store): State<AppState>,
+    Path(branch_id): Path<Uuid>,
+    actor: Actor,
+    Json(req): Json<SplitParcelRequest>,
+) -> Result<(StatusCode, Json<ParcelEdit>), RealEstateError> {
+    let CutLine::LineString { coordinates } = req.cut_line;
+    let edit = store
+        .split_parcel(
+            branch_id,
+            req.parcel_id,
+            &coordinates,
+            actor.or_body(&req.author),
+            &actor.writer(),
+        )
+        .await
+        .map_err(RealEstateError::Store)?;
+    Ok((StatusCode::CREATED, Json(edit)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeParcelsRequest {
+    parcel_ids: Vec<Uuid>,
+    author: String,
+}
+
+async fn merge_parcels(
+    State(store): State<AppState>,
+    Path(branch_id): Path<Uuid>,
+    actor: Actor,
+    Json(req): Json<MergeParcelsRequest>,
+) -> Result<(StatusCode, Json<ParcelEdit>), RealEstateError> {
+    let edit = store
+        .merge_parcels(
+            branch_id,
+            &req.parcel_ids,
+            actor.or_body(&req.author),
+            &actor.writer(),
+        )
+        .await
+        .map_err(RealEstateError::Store)?;
+    Ok((StatusCode::CREATED, Json(edit)))
 }
 
 // ─── Comparable Sales Search ────────────────────────────────────────

@@ -47,7 +47,7 @@ fn dictionary_entries(value: &Value) -> Option<Vec<(String, Value)>> {
 
 fn error_message(entries: &[(String, Value)]) -> Result<Option<String>, ArcadeError> {
     match entries.iter().find(|(k, _)| keys_match(k, "errorMessage")) {
-        Some((_, Value::Text(message))) => Ok(Some(message.clone())),
+        Some((_, Value::Text(message))) => Ok(Some(message.to_string())),
         Some((_, other)) => Err(ArcadeError::new(format!(
             "errorMessage must be text, not a {}",
             other.type_name()

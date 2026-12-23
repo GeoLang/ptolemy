@@ -9,9 +9,10 @@ use uuid::Builder;
 
 use super::{Context, Outcome, wrong_arguments};
 use crate::ArcadeError;
+use crate::memory::{LimitedText, TEXT_BYTES};
 use crate::value::{Value, lock, number_text, to_boolean, to_number, to_text};
 
-pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
+pub fn call(name: &str, arguments: &[Value], context: &mut Context) -> Outcome {
     let result = match (name, arguments) {
         ("concatenate", [Value::Array(items), rest @ ..]) if rest.len() <= 2 => {
             let items = lock(items).clone();
@@ -35,7 +36,7 @@ pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
         ("guid", _) => return wrong_arguments("Guid", "at most a format"),
         ("left", [text, count]) => left(text, count),
         ("left", _) => return wrong_arguments("Left", "a text and a count"),
-        ("lower", [text]) => to_text(text).map(|text| Value::Text(text.to_lowercase())),
+        ("lower", [text]) => to_text(text).map(|text| Value::text(text.to_lowercase())),
         ("lower", _) => return wrong_arguments("Lower", "one text"),
         ("mid", [text, start]) => mid(text, start, None),
         ("mid", [text, start, count]) => mid(text, start, Some(count)),
@@ -56,7 +57,7 @@ pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
         ("right", [text, count]) => right(text, count),
         ("right", _) => return wrong_arguments("Right", "a text and a count"),
         ("split", [text, separator, rest @ ..]) if rest.len() <= 2 => {
-            split(text, separator, rest.first(), rest.get(1))
+            split(text, separator, rest.first(), rest.get(1), context)
         }
         ("split", _) => {
             return wrong_arguments(
@@ -66,8 +67,8 @@ pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
         }
         ("standardizeguid", [text, format]) => standardize_guid(text, format),
         ("standardizeguid", _) => return wrong_arguments("StandardizeGuid", "a GUID and a format"),
-        ("text", [value]) => formatted_text(value, None).map(Value::Text),
-        ("text", [value, format]) => formatted_text(value, Some(format)).map(Value::Text),
+        ("text", [value]) => formatted_text(value, None).map(Value::text),
+        ("text", [value, format]) => formatted_text(value, Some(format)).map(Value::text),
         ("text", _) => return wrong_arguments("Text", "a value and a format"),
         ("tocharcode", [text]) => to_char_code(text, None),
         ("tocharcode", [text, index]) => to_char_code(text, Some(index)),
@@ -79,9 +80,9 @@ pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
         ("tohex", _) => return wrong_arguments("ToHex", "one number"),
         ("trim", [text]) => to_text(text).map(|text| Value::text(text.trim())),
         ("trim", _) => return wrong_arguments("Trim", "one text"),
-        ("upper", [text]) => to_text(text).map(|text| Value::Text(text.to_uppercase())),
+        ("upper", [text]) => to_text(text).map(|text| Value::text(text.to_uppercase())),
         ("upper", _) => return wrong_arguments("Upper", "one text"),
-        ("urlencode", [value]) => url_encode(value).map(Value::Text),
+        ("urlencode", [value]) => url_encode(value).map(Value::text),
         ("urlencode", _) => return wrong_arguments("UrlEncode", "one text or dictionary"),
         _ => return None,
     };
@@ -108,16 +109,23 @@ fn concatenate_array(
     separator: Option<&Value>,
     format: Option<&Value>,
 ) -> Result<Value, ArcadeError> {
-    let texts = items
-        .iter()
-        .map(|item| formatted_text(item, format))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Value::Text(texts.join(&optional_text(separator)?)))
+    let separator = optional_text(separator)?;
+    let mut joined = LimitedText::default();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            joined.push(&separator)?;
+        }
+        joined.push(&formatted_text(item, format)?)?;
+    }
+    Ok(Value::text(joined.into_text()))
 }
 
 fn concatenate_values(values: &[Value]) -> Result<Value, ArcadeError> {
-    let texts = values.iter().map(to_text).collect::<Result<Vec<_>, _>>()?;
-    Ok(Value::Text(texts.concat()))
+    let mut joined = LimitedText::default();
+    for value in values {
+        joined.push(&to_text(value)?)?;
+    }
+    Ok(Value::text(joined.into_text()))
 }
 
 fn find(search: &Value, target: &Value, start: Option<&Value>) -> Result<Value, ArcadeError> {
@@ -153,7 +161,7 @@ fn from_char_code(codes: &[Value]) -> Result<Value, ArcadeError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     String::from_utf16(&units)
-        .map(Value::Text)
+        .map(Value::text)
         .map_err(|_| ArcadeError::new("FromCharCode got half of a surrogate pair"))
 }
 
@@ -174,7 +182,7 @@ fn from_code_point(codes: &[Value]) -> Result<Value, ArcadeError> {
                 })
         })
         .collect::<Result<String, _>>()
-        .map(Value::Text)
+        .map(Value::text)
 }
 
 fn normalized_option(text: &str) -> String {
@@ -211,7 +219,7 @@ fn guid(format: Option<&Value>) -> Result<Value, ArcadeError> {
         Some(format) => guid_in_format("Guid", &hyphenated, format)?,
         None => format!("{{{hyphenated}}}"),
     };
-    Ok(Value::Text(text))
+    Ok(Value::text(text))
 }
 
 fn hyphenated_guid(text: &str) -> Option<String> {
@@ -236,19 +244,21 @@ fn standardize_guid(text: &Value, format: &Value) -> Result<Value, ArcadeError> 
     let Some(hyphenated) = hyphenated_guid(&to_text(text)?) else {
         return Ok(Value::text(""));
     };
-    guid_in_format("StandardizeGuid", &hyphenated, format).map(Value::Text)
+    guid_in_format("StandardizeGuid", &hyphenated, format).map(Value::text)
 }
 
 fn left(text: &Value, count: &Value) -> Result<Value, ArcadeError> {
     let count = number_argument("Left", count)?.max(0.0) as usize;
-    Ok(Value::Text(to_text(text)?.chars().take(count).collect()))
+    Ok(Value::text(
+        to_text(text)?.chars().take(count).collect::<String>(),
+    ))
 }
 
 fn right(text: &Value, count: &Value) -> Result<Value, ArcadeError> {
     let count = number_argument("Right", count)?.max(0.0) as usize;
     let text = to_text(text)?;
     let skipped = text.chars().count().saturating_sub(count);
-    Ok(Value::Text(text.chars().skip(skipped).collect()))
+    Ok(Value::text(text.chars().skip(skipped).collect::<String>()))
 }
 
 fn mid(text: &Value, start: &Value, count: Option<&Value>) -> Result<Value, ArcadeError> {
@@ -257,8 +267,13 @@ fn mid(text: &Value, start: &Value, count: Option<&Value>) -> Result<Value, Arca
         Some(count) => number_argument("Mid", count)?.max(0.0) as usize,
         None => usize::MAX,
     };
-    Ok(Value::Text(
-        to_text(text)?.chars().skip(start).take(count).collect(),
+    let characters = to_text(text)?;
+    Ok(Value::text(
+        characters
+            .chars()
+            .skip(start)
+            .take(count)
+            .collect::<String>(),
     ))
 }
 
@@ -294,7 +309,7 @@ fn proper(text: &Value, apply_to: Option<&Value>) -> Result<Value, ArcadeError> 
             output.extend(c.to_lowercase());
         }
     }
-    Ok(Value::Text(output))
+    Ok(Value::text(output))
 }
 
 fn replace(
@@ -312,9 +327,16 @@ fn replace(
     } else if search.is_empty() {
         text
     } else {
-        text.replace(&search, &replacement)
+        let mut replaced = LimitedText::default();
+        for (index, piece) in text.split(&search).enumerate() {
+            if index > 0 {
+                replaced.push(&replacement)?;
+            }
+            replaced.push(piece)?;
+        }
+        replaced.into_text()
     };
-    Ok(Value::Text(replaced))
+    Ok(Value::text(replaced))
 }
 
 fn split(
@@ -322,6 +344,7 @@ fn split(
     separator: &Value,
     limit: Option<&Value>,
     remove_empty: Option<&Value>,
+    context: &mut Context,
 ) -> Result<Value, ArcadeError> {
     let text = to_text(text)?;
     let separator = to_text(separator)?;
@@ -335,17 +358,27 @@ fn split(
         limit as usize
     };
     let remove_empty = remove_empty.is_some_and(to_boolean);
-    let pieces: Vec<String> = if separator.is_empty() {
-        text.chars().map(String::from).collect()
+    let pieces = if separator.is_empty() {
+        text.chars().count()
     } else {
-        text.split(&separator).map(String::from).collect()
+        text.matches(&separator).count() + 1
     };
+    context
+        .memory
+        .charge(pieces.min(limit).saturating_mul(TEXT_BYTES))?;
+    if separator.is_empty() {
+        return Ok(Value::array(
+            text.chars()
+                .take(limit)
+                .map(|character| Value::text(character.to_string()))
+                .collect(),
+        ));
+    }
     Ok(Value::array(
-        pieces
-            .into_iter()
+        text.split(&separator)
             .filter(|piece| !(remove_empty && piece.is_empty()))
             .take(limit)
-            .map(Value::Text)
+            .map(Value::text)
             .collect(),
     ))
 }
@@ -399,7 +432,7 @@ fn to_hex(value: &Value) -> Result<Value, ArcadeError> {
         )));
     }
     let sign = if number < 0.0 { "-" } else { "" };
-    Ok(Value::Text(format!("{sign}{:x}", number.abs() as u64)))
+    Ok(Value::text(format!("{sign}{:x}", number.abs() as u64)))
 }
 
 fn encode_uri_component(text: &str) -> String {
@@ -420,17 +453,16 @@ fn url_encode(value: &Value) -> Result<String, ArcadeError> {
     };
     let mut entries = lock(dictionary).entries().to_vec();
     entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let pairs = entries
-        .iter()
-        .map(|(key, value)| {
-            Ok(format!(
-                "{}={}",
-                encode_uri_component(key),
-                encode_uri_component(&to_text(value)?)
-            ))
-        })
-        .collect::<Result<Vec<_>, ArcadeError>>()?;
-    Ok(pairs.join("&"))
+    let mut encoded = LimitedText::default();
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if index > 0 {
+            encoded.push("&")?;
+        }
+        encoded.push(&encode_uri_component(key))?;
+        encoded.push("=")?;
+        encoded.push(&encode_uri_component(&to_text(value)?))?;
+    }
+    Ok(encoded.into_text())
 }
 
 fn formatted_text(value: &Value, format: Option<&Value>) -> Result<String, ArcadeError> {
@@ -440,12 +472,9 @@ fn formatted_text(value: &Value, format: Option<&Value>) -> Result<String, Arcad
     }
     match value {
         Value::Number(number) => format_number(*number, &pattern),
-        Value::Date(date) => Ok(format_date(date.to_offset(UtcOffset::UTC), &pattern)),
-        Value::DateOnly(date) => Ok(format_date(date.midnight().assume_utc(), &pattern)),
-        Value::Time(time) => Ok(format_date(
-            OffsetDateTime::UNIX_EPOCH.replace_time(*time),
-            &pattern,
-        )),
+        Value::Date(date) => format_date(date.to_offset(UtcOffset::UTC), &pattern),
+        Value::DateOnly(date) => format_date(date.midnight().assume_utc(), &pattern),
+        Value::Time(time) => format_date(OffsetDateTime::UNIX_EPOCH.replace_time(*time), &pattern),
         other => to_text(other),
     }
 }
@@ -704,16 +733,19 @@ fn date_field(moment: OffsetDateTime, field: DateField) -> String {
     }
 }
 
-fn format_date(moment: OffsetDateTime, pattern: &str) -> String {
-    let mut output = String::new();
+fn format_date(moment: OffsetDateTime, pattern: &str) -> Result<String, ArcadeError> {
+    let mut output = LimitedText::default();
     let mut rest = pattern;
     while let Some(first) = rest.chars().next() {
         let after_first = &rest[first.len_utf8()..];
-        let bracketed_end = after_first
-            .find(['[', ']'])
-            .filter(|end| first == '[' && after_first.as_bytes()[*end] == b']');
+        let bracketed_end = match first {
+            '[' => after_first
+                .find(['[', ']'])
+                .filter(|end| after_first.as_bytes()[*end] == b']'),
+            _ => None,
+        };
         if let Some(end) = bracketed_end {
-            output.push_str(&after_first[..end]);
+            output.push(&after_first[..end])?;
             rest = &after_first[end + 1..];
             continue;
         }
@@ -722,14 +754,14 @@ fn format_date(moment: OffsetDateTime, pattern: &str) -> String {
             .find(|(token, _)| rest.starts_with(token))
         {
             Some((token, field)) => {
-                output.push_str(&date_field(moment, *field));
+                output.push(&date_field(moment, *field))?;
                 rest = &rest[token.len()..];
             }
             None => {
-                output.push(first);
+                output.push(&rest[..first.len_utf8()])?;
                 rest = after_first;
             }
         }
     }
-    output
+    Ok(output.into_text())
 }

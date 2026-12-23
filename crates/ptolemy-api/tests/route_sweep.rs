@@ -95,10 +95,7 @@ const PARAM_BY_NAME: &[(&str, &str)] = &[
 /// A `POST` that creates something registers what it made under the last static
 /// segment of its path, so `POST /api/v1/datasets/{id}/rasters` fills the `{id}`
 /// of `/api/v1/rasters/{id}`. This names the ones read back under another word.
-const LEARN_AS: &[(&str, &str)] = &[
-    ("relationships", "relationship-classes"),
-    ("records", "relationship-records"),
-];
+const LEARN_AS: &[(&str, &str)] = &[("relationships", "relationship-classes")];
 
 /// Query strings, keyed by `METHOD path`. Only where the handler requires one,
 /// or where a second one reaches a query the first does not.
@@ -127,6 +124,10 @@ const QUERY: &[(&str, &str)] = &[
     ),
     ("GET /api/v1/h3/cell", "lat=0&lng=0&resolution=7"),
     ("GET /api/v1/h3/boundary", "cell=8928308280fffff"),
+    (
+        "GET /api/v1/features/{id}/related",
+        "branch_id={{branches}}",
+    ),
     (
         "GET /api/v1/trajectories/{id}/at",
         "timestamp=2020-01-01T00:00:00Z",
@@ -297,6 +298,14 @@ const BODY: &[(&str, &str)] = &[
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"name":"sweep"}}]}"#,
     ),
     (
+        "POST /api/v1/branches/{id}/parcels/merge",
+        r#"{"parcel_ids":["{{features}}","{{features}}"],"author":"sweep"}"#,
+    ),
+    (
+        "POST /api/v1/branches/{id}/parcels/split",
+        r#"{"parcel_id":"{{features}}","cut_line":{"type":"LineString","coordinates":[[0,0],[3,3]]},"author":"sweep"}"#,
+    ),
+    (
         "POST /api/v1/branches/{id}/permissions",
         r#"{"user_id":"sweep","permission":"read","granted_by":"sweep"}"#,
     ),
@@ -394,7 +403,7 @@ const BODY: &[(&str, &str)] = &[
     ("POST /api/v1/datasets/{id}/rasters", r#"{"name":"sweep"}"#),
     (
         "POST /api/v1/datasets/{id}/relationships",
-        r#"{"name":"sweep","origin_dataset_id":"{{datasets}}","destination_dataset_id":"{{datasets}}","origin_foreign_key":"sweep"}"#,
+        r#"{"name":"sweep","origin_dataset_id":"{{datasets}}","destination_dataset_id":"{{datasets}}","origin_primary_key":"sweep","origin_foreign_key":"sweep","mapping":{"dataset_id":"{{datasets}}","destination_foreign_key":"sweep"}}"#,
     ),
     (
         "POST /api/v1/datasets/{id}/routes",
@@ -504,10 +513,6 @@ const BODY: &[(&str, &str)] = &[
     (
         "POST /api/v1/rasters/{id}/tiles",
         r#"{"zoom_level":1,"bounds_wkb_hex":"0101000000000000000000F03F0000000000000040","rast_hex":"00"}"#,
-    ),
-    (
-        "POST /api/v1/relationship-classes/{id}/records",
-        r#"{"origin_feature_id":"{{features}}","destination_feature_id":"{{features}}"}"#,
     ),
     (
         "POST /api/v1/reviews",

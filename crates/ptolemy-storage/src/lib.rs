@@ -8,9 +8,11 @@ pub mod attribute_rules;
 mod crs;
 pub mod esri_sql;
 pub mod grant;
+pub mod parcels;
 pub mod permission;
 pub mod postgres;
 pub mod quota;
+pub mod relationships;
 pub mod topology;
 pub mod workspace;
 pub mod write_rules;
@@ -22,6 +24,7 @@ pub use attribute_rules::{
     RuleError, RuleErrorFilter, RuleType, StoredAttributeRule, ValidationRun,
 };
 pub use grant::WriteGrant;
+pub use parcels::{ParcelEdit, WrittenParcel};
 pub use permission::{
     Check, Reader, Scope, Writer, permission_level, stronger_permission, visible_datasets_sql,
     write_allowed,
@@ -34,6 +37,7 @@ pub use postgres::{
 };
 pub use postgres::{LATEST_COLUMNS, MVT_TILE_EXTENT, PropertyFilter, mvt_simplify_tolerance};
 pub use quota::UserQuotas;
+pub use relationships::{RelatedDirection, RelationshipClass, RelationshipMapping};
 pub use workspace::{
     CollaborationRole, CreatedInvitation, ExpectedProjectState, InvitationTarget, Project,
     ProjectInvitation, ProjectMember, ProjectStateEntry, ProjectWithRole, Workspace,

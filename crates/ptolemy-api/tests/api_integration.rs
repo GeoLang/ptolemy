@@ -4400,88 +4400,453 @@ async fn test_private_dataset_style_is_404_for_outsiders() {
 // Relationship Tests
 // ═══════════════════════════════════════════════════════════════════════
 
+async fn create_relationship(app: &axum::Router, class: Value) -> Uuid {
+    let origin = class["origin_dataset_id"].as_str().unwrap();
+    let uri = format!("/api/v1/datasets/{origin}/relationships");
+    let (status, body) = post_json(app, &uri, class).await;
+    assert_eq!(status, StatusCode::CREATED, "create class: {body}");
+    body["id"].as_str().unwrap().parse().unwrap()
+}
+
+async fn related_to(app: &axum::Router, branch_id: Uuid, feature_id: Uuid) -> Value {
+    let uri = format!("/api/v1/features/{feature_id}/related?branch_id={branch_id}");
+    let (status, body) = get_json(app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "related: {body}");
+    body
+}
+
+fn related_ids(related: &Value, direction: &str) -> Vec<Uuid> {
+    let mut ids: Vec<Uuid> = related[direction]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["feature_id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    ids.sort();
+    ids
+}
+
+async fn insert_rows(app: &axum::Router, branch_id: Uuid, rows: &[Value]) -> Vec<Uuid> {
+    let ids: Vec<Uuid> = rows.iter().map(|_| Uuid::now_v7()).collect();
+    let operations: Vec<Value> = ids
+        .iter()
+        .zip(rows)
+        .map(|(id, row)| insert_at(*id, point_wkb(1.0, 1.0), row.clone()))
+        .collect();
+    commit_features(app, branch_id, json!(operations)).await;
+    ids
+}
+
 #[tokio::test]
-async fn test_relationship_class_and_record_round_trip() {
+async fn test_relationship_class_round_trip() {
     let (app, _) = setup_app().await;
     let origin = create_dataset(&app).await;
     let destination = create_dataset(&app).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{origin}/relationships"),
-        json!({
-            "name": "parcel to owner",
-            "origin_dataset_id": origin,
-            "destination_dataset_id": destination,
-            "origin_foreign_key": "parcel_id",
-            "cardinality": "one_to_many",
-            "forward_label": "owned by",
-            "backward_label": "owns",
-            "is_composite": true,
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create class: {body}");
-    let class_id = body["id"].as_str().unwrap().to_string();
+    let mapping = create_dataset(&app).await;
+    let class = json!({
+        "name": "parcel to owner",
+        "origin_dataset_id": origin,
+        "destination_dataset_id": destination,
+        "origin_primary_key": "parcel_no",
+        "origin_foreign_key": "parcel_ref",
+        "mapping": {
+            "dataset_id": mapping,
+            "destination_primary_key": "owner_no",
+            "destination_foreign_key": "owner_ref",
+        },
+        "cardinality": "many_to_many",
+        "forward_label": "owned by",
+        "backward_label": "owns",
+        "is_composite": true,
+    });
+    let class_id = create_relationship(&app, class.clone()).await;
 
     let (status, body) = get_json(&app, &format!("/api/v1/relationship-classes/{class_id}")).await;
     assert_eq!(status, StatusCode::OK, "get class: {body}");
-    assert_eq!(body["name"], "parcel to owner", "{body}");
-    assert_eq!(body["cardinality"], "one_to_many", "{body}");
-    assert_eq!(body["forward_label"], "owned by", "{body}");
-    assert_eq!(body["backward_label"], "owns", "{body}");
-    assert_eq!(body["is_composite"], true, "{body}");
+    let mut expected = class;
+    expected["id"] = json!(class_id);
+    assert_eq!(body, expected);
 
     let (status, body) = get_json(&app, &format!("/api/v1/datasets/{origin}/relationships")).await;
     assert_eq!(status, StatusCode::OK, "list classes: {body}");
-    assert_eq!(body[0]["id"], class_id, "{body}");
-    assert_eq!(body[0]["is_composite"], true, "{body}");
+    assert_eq!(body, json!([expected]));
+}
 
-    let parcel = Uuid::now_v7();
-    let owner = Uuid::now_v7();
-    let (status, body) = post_json(
+#[tokio::test]
+async fn test_a_relationship_class_is_refused_with_keys_that_cannot_relate() {
+    let (app, _) = setup_app().await;
+    let origin = create_dataset(&app).await;
+    let destination = create_dataset(&app).await;
+    let fields =
+        json!({"fields": [{"name": "Parcel_Ref", "field_type": "integer", "required": false}]});
+    let schema_uri = format!("/api/v1/datasets/{destination}/schema");
+    let (status, body) = request_as(&app, "PUT", &schema_uri, None, Some(fields)).await;
+    assert!(status.is_success(), "{body}");
+    let uri = format!("/api/v1/datasets/{origin}/relationships");
+    let class = json!({"name": "parcel to owner", "origin_dataset_id": origin,
+                       "destination_dataset_id": destination, "origin_foreign_key": "parcel_ref"});
+
+    let mut unmapped = class.clone();
+    unmapped["cardinality"] = json!("many_to_many");
+    let (status, body) = post_json(&app, &uri, unmapped).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("mapping"),
+        "{body}"
+    );
+
+    let mut misspelled = class.clone();
+    misspelled["origin_foreign_key"] = json!("parcel_id");
+    let (status, body) = post_json(&app, &uri, misspelled).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("parcel_id"),
+        "{body}"
+    );
+
+    let class_id = create_relationship(&app, class).await;
+    let (_, body) = get_json(&app, &format!("/api/v1/relationship-classes/{class_id}")).await;
+    assert_eq!(body["origin_foreign_key"], "Parcel_Ref", "{body}");
+}
+
+#[tokio::test]
+async fn test_related_features_are_found_by_key_on_the_asked_branch() {
+    let (app, _) = setup_app().await;
+    let parcels = create_dataset(&app).await;
+    let parcels_main = create_branch(&app, parcels, "main").await;
+    let owners = create_dataset(&app).await;
+    let owners_main = create_branch(&app, owners, "main").await;
+    create_relationship(
         &app,
-        &format!("/api/v1/relationship-classes/{class_id}/records"),
-        json!({
-            "origin_feature_id": parcel,
-            "destination_feature_id": owner,
-            "properties": {"since": 2024},
-        }),
+        json!({"name": "parcel to owner", "origin_dataset_id": parcels,
+               "destination_dataset_id": owners, "origin_primary_key": "OBJECTID",
+               "origin_foreign_key": "parcel_ref", "forward_label": "owned by",
+               "backward_label": "owns"}),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create record: {body}");
-
-    let (status, body) = get_json(
+    let parcel_rows = insert_rows(
         &app,
-        &format!("/api/v1/relationship-classes/{class_id}/records"),
+        parcels_main,
+        &[
+            json!({"OBJECTID": 5}),
+            json!({"OBJECTID": 6}),
+            json!({"name": "no key"}),
+        ],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list records: {body}");
-    assert_eq!(body[0]["origin_feature_id"], parcel.to_string(), "{body}");
-    assert_eq!(
-        body[0]["destination_feature_id"],
-        owner.to_string(),
-        "{body}"
-    );
-    assert_eq!(body[0]["properties"]["since"], 2024, "{body}");
+    let owner_rows = insert_rows(
+        &app,
+        owners_main,
+        &[
+            json!({"parcel_ref": 5}),
+            json!({"parcel_ref": 5.0}),
+            json!({"parcel_ref": "5"}),
+            json!({"parcel_ref": 6}),
+            json!({"parcel_ref": 55}),
+            json!({"parcel_ref": null}),
+            json!({}),
+        ],
+    )
+    .await;
 
-    let (status, body) = get_json(&app, &format!("/api/v1/features/{parcel}/related")).await;
-    assert_eq!(status, StatusCode::OK, "related: {body}");
+    let related = related_to(&app, parcels_main, parcel_rows[0]).await;
     assert_eq!(
-        body["forward"][0]["feature_id"],
-        owner.to_string(),
-        "{body}"
+        related_ids(&related, "forward"),
+        owner_rows[..3],
+        "{related}"
     );
-    assert_eq!(body["forward"][0]["label"], "owned by", "{body}");
+    assert_eq!(related["backward"], json!([]), "{related}");
+    assert_eq!(
+        related["forward"][0],
+        json!({"feature_id": owner_rows[0], "dataset_id": owners,
+               "class": "parcel to owner", "label": "owned by"})
+    );
+    for owner in &owner_rows[..3] {
+        let related = related_to(&app, owners_main, *owner).await;
+        assert_eq!(
+            related_ids(&related, "backward"),
+            parcel_rows[..1],
+            "{related}"
+        );
+        assert_eq!(related["backward"][0]["label"], "owns", "{related}");
+    }
+    let without_key = related_to(&app, parcels_main, parcel_rows[2]).await;
+    assert_eq!(without_key, json!({"forward": [], "backward": []}));
+    let uri = format!(
+        "/api/v1/features/{}/related?branch_id={parcels_main}&direction=backward",
+        parcel_rows[0]
+    );
+    let (_, body) = get_json(&app, &uri).await;
+    assert_eq!(body, json!({"forward": [], "backward": []}));
 
-    let (status, body) = get_json(&app, &format!("/api/v1/features/{owner}/related")).await;
-    assert_eq!(status, StatusCode::OK, "related: {body}");
+    let owners_dev = create_fork(&app, owners, "dev", owners_main).await;
+    commit_features(
+        &app,
+        owners_dev,
+        json!([update_of(owner_rows[0], json!({"parcel_ref": 6}))]),
+    )
+    .await;
+    let on_dev = related_to(&app, owners_dev, owner_rows[0]).await;
     assert_eq!(
-        body["backward"][0]["feature_id"],
-        parcel.to_string(),
-        "{body}"
+        related_ids(&on_dev, "backward"),
+        parcel_rows[1..2],
+        "{on_dev}"
     );
-    assert_eq!(body["backward"][0]["label"], "owns", "{body}");
+    let on_main = related_to(&app, owners_main, owner_rows[0]).await;
+    assert_eq!(
+        related_ids(&on_main, "backward"),
+        parcel_rows[..1],
+        "{on_main}"
+    );
+
+    commit_features(
+        &app,
+        owners_main,
+        json!([
+            update_of(owner_rows[0], json!({"parcel_ref": 6})),
+            {"type": "delete", "feature_id": owner_rows[1]}
+        ]),
+    )
+    .await;
+    let old_parent = related_to(&app, parcels_main, parcel_rows[0]).await;
+    assert_eq!(
+        related_ids(&old_parent, "forward"),
+        owner_rows[2..3],
+        "{old_parent}"
+    );
+    let new_parent = related_to(&app, parcels_main, parcel_rows[1]).await;
+    assert_eq!(
+        related_ids(&new_parent, "forward"),
+        [owner_rows[0], owner_rows[3]],
+        "{new_parent}"
+    );
+    let uri = format!(
+        "/api/v1/features/{}/related?branch_id={owners_main}",
+        owner_rows[1]
+    );
+    let (status, body) = get_json(&app, &uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "deleted: {body}");
+}
+
+#[tokio::test]
+async fn test_a_relationship_inside_one_dataset_reads_the_asked_branch() {
+    let (app, _) = setup_app().await;
+    let pipes = create_dataset(&app).await;
+    create_branch(&app, pipes, "main").await;
+    let dev = create_branch(&app, pipes, "dev").await;
+    create_relationship(
+        &app,
+        json!({"name": "upstream", "origin_dataset_id": pipes, "destination_dataset_id": pipes,
+               "origin_foreign_key": "upstream_id"}),
+    )
+    .await;
+    let source = insert_rows(&app, dev, &[json!({})]).await[0];
+    let braced = format!("{{{}}}", source.to_string().to_uppercase());
+    let middle = insert_rows(&app, dev, &[json!({"upstream_id": braced})]).await[0];
+    let last = insert_rows(&app, dev, &[json!({"upstream_id": middle})]).await[0];
+
+    let related = related_to(&app, dev, middle).await;
+    assert_eq!(related_ids(&related, "forward"), [last], "{related}");
+    assert_eq!(related_ids(&related, "backward"), [source], "{related}");
+}
+
+struct ManyToMany {
+    students: Uuid,
+    students_main: Uuid,
+    courses: Uuid,
+    courses_main: Uuid,
+    enrolments: Uuid,
+    enrolments_main: Uuid,
+    student_rows: Vec<Uuid>,
+    course_rows: Vec<Uuid>,
+    enrolment_rows: Vec<Uuid>,
+}
+
+async fn seed_many_to_many(app: &axum::Router) -> ManyToMany {
+    let students = create_dataset(app).await;
+    let students_main = create_branch(app, students, "main").await;
+    let courses = create_dataset(app).await;
+    let courses_main = create_branch(app, courses, "main").await;
+    let enrolments = create_dataset(app).await;
+    let enrolments_main = create_branch(app, enrolments, "main").await;
+    create_relationship(
+        app,
+        json!({"name": "enrolled", "origin_dataset_id": students,
+               "destination_dataset_id": courses, "origin_primary_key": "student_no",
+               "origin_foreign_key": "student_ref", "cardinality": "many_to_many",
+               "mapping": {"dataset_id": enrolments, "destination_primary_key": "code",
+                           "destination_foreign_key": "course_ref"}}),
+    )
+    .await;
+    let student_rows = insert_rows(
+        app,
+        students_main,
+        &[json!({"student_no": 1}), json!({"student_no": 2})],
+    )
+    .await;
+    let course_rows = insert_rows(
+        app,
+        courses_main,
+        &[
+            json!({"code": "GIS"}),
+            json!({"code": "MATH"}),
+            json!({"code": "ART"}),
+        ],
+    )
+    .await;
+    let enrolment_rows = insert_rows(
+        app,
+        enrolments_main,
+        &[
+            json!({"student_ref": 1, "course_ref": "GIS"}),
+            json!({"student_ref": 1, "course_ref": "MATH"}),
+            json!({"student_ref": 2, "course_ref": "MATH"}),
+            json!({"student_ref": 2, "course_ref": null}),
+        ],
+    )
+    .await;
+    ManyToMany {
+        students,
+        students_main,
+        courses,
+        courses_main,
+        enrolments,
+        enrolments_main,
+        student_rows,
+        course_rows,
+        enrolment_rows,
+    }
+}
+
+#[tokio::test]
+async fn test_many_to_many_features_relate_through_the_mapping_dataset() {
+    let (app, _) = setup_app().await;
+    let seeded = seed_many_to_many(&app).await;
+    let courses_of = async |student: usize| {
+        let related = related_to(&app, seeded.students_main, seeded.student_rows[student]).await;
+        related_ids(&related, "forward")
+    };
+    assert_eq!(courses_of(0).await, seeded.course_rows[..2]);
+    assert_eq!(courses_of(1).await, seeded.course_rows[1..2]);
+    let related = related_to(&app, seeded.courses_main, seeded.course_rows[1]).await;
+    assert_eq!(
+        related_ids(&related, "backward"),
+        seeded.student_rows,
+        "{related}"
+    );
+    let unmapped = related_to(&app, seeded.courses_main, seeded.course_rows[2]).await;
+    assert_eq!(unmapped, json!({"forward": [], "backward": []}));
+
+    commit_features(
+        &app,
+        seeded.enrolments_main,
+        json!([
+            {"type": "delete", "feature_id": seeded.enrolment_rows[0]},
+            update_of(seeded.enrolment_rows[1], json!({"student_ref": 1, "course_ref": "ART"}))
+        ]),
+    )
+    .await;
+    assert_eq!(courses_of(0).await, seeded.course_rows[2..]);
+}
+
+#[tokio::test]
+async fn test_arcade_reads_many_to_many_rows_through_the_mapping_dataset() {
+    let (app, _) = setup_app().await;
+    let seeded = seed_many_to_many(&app).await;
+    add_attribute_rule(
+        &app,
+        seeded.students,
+        json!({"name": "courses", "rule_type": "calculation", "trigger_event": "update",
+               "field_name": "courses",
+               "expression": r#"var related = FeatureSetByRelationshipName($feature, "enrolled");
+                                Count(related) + " " + First(OrderBy(related, "code DESC")).code"#}),
+    )
+    .await;
+    let student = seeded.student_rows[0];
+    commit_features(
+        &app,
+        seeded.students_main,
+        json!([update_of(student, json!({"student_no": 1}))]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(&app, seeded.students_main, student).await["courses"],
+        "2 MATH"
+    );
+}
+
+#[tokio::test]
+async fn test_related_features_leave_out_a_class_with_an_unreadable_dataset() {
+    let (app, state) = setup_app().await;
+    let seeded = seed_many_to_many(&app).await;
+    let datasets = [seeded.students, seeded.courses, seeded.enrolments];
+    let app = app_with_auth(state.clone(), AuthConfig::enabled(TEST_SECRET));
+    let vic = token_for_user("vic", Role::Viewer);
+    let related_uri = format!(
+        "/api/v1/features/{}/related?branch_id={}",
+        seeded.student_rows[0], seeded.students_main
+    );
+    let classes_uri = format!("/api/v1/datasets/{}/relationships", seeded.students);
+    for hidden in [seeded.enrolments, seeded.courses] {
+        for dataset in datasets {
+            let visibility = if dataset == hidden {
+                "private"
+            } else {
+                "public"
+            };
+            sqlx::query("UPDATE datasets SET visibility = $2 WHERE id = $1")
+                .bind(dataset)
+                .bind(visibility)
+                .execute(state.unguarded_pool())
+                .await
+                .unwrap();
+        }
+        let (status, body) = request_as(&app, "GET", &related_uri, Some(&vic), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"forward": [], "backward": []}));
+        let (status, body) = request_as(&app, "GET", &classes_uri, Some(&vic), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!([]));
+
+        grant(&app, "datasets", hidden, "vic", "read").await;
+        let (_, body) = request_as(&app, "GET", &related_uri, Some(&vic), None).await;
+        assert_eq!(
+            related_ids(&body, "forward"),
+            seeded.course_rows[..2],
+            "{body}"
+        );
+        let (_, body) = request_as(&app, "GET", &classes_uri, Some(&vic), None).await;
+        assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn test_a_relationship_class_needs_a_grant_on_its_mapping_dataset() {
+    let app = setup_app_authed().await;
+    let (origin, _, _) = owned_dataset(&app).await;
+    let (destination, _, _) = owned_dataset(&app).await;
+    let (mapping, _, _) = seed_private_dataset(&app).await;
+    let eve = token_for_user("eve", Role::Editor);
+    for dataset in [origin, destination] {
+        grant(&app, "datasets", dataset, "eve", "write").await;
+    }
+    let uri = format!("/api/v1/datasets/{origin}/relationships");
+    let class = json!({"name": "mapped", "origin_dataset_id": origin,
+                       "destination_dataset_id": destination, "origin_foreign_key": "a",
+                       "mapping": {"dataset_id": mapping, "destination_foreign_key": "b"}});
+    let (status, body) = request_as(&app, "POST", &uri, Some(&eve), Some(class.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    grant(&app, "datasets", mapping, "eve", "write").await;
+    let (status, body) = request_as(&app, "POST", &uri, Some(&eve), Some(class)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let class_uri = format!(
+        "/api/v1/relationship-classes/{}",
+        body["id"].as_str().unwrap()
+    );
+    let vic = token_for_user("vic", Role::Viewer);
+    let (status, body) = request_as(&app, "GET", &class_uri, Some(&vic), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 /// A body that says nothing about `is_composite` gets a simple class, which is
@@ -9836,28 +10201,9 @@ const CHILD_ID_KINDS: &[ChildIdKind] = &[
         insert: "INSERT INTO relationship_classes
                      (id, name, origin_dataset_id, destination_dataset_id, origin_foreign_key)
                  VALUES ($1, 'rel', $2, $2, 'fk')",
-        paths: &["/relationship-classes/{id}", "/relationship-classes/{id}/records"],
+        paths: &["/relationship-classes/{id}"],
     },
 ];
-
-/// The kinds whose only route is a delete. An anonymous request there is a 401
-/// from the auth layer, so what visibility decides is whether an editor without
-/// a grant on the dataset can reach the row. A webhook id is not in here: every
-/// method on `/webhooks/{id}` is admin-only, and an instance admin skips
-/// visibility, so nothing it decides is observable there.
-const DELETE_ONLY_ID_KINDS: &[ChildIdKind] = &[ChildIdKind {
-    name: "relationship record",
-    insert: "WITH c AS (
-                     INSERT INTO relationship_classes
-                         (id, name, origin_dataset_id, destination_dataset_id, origin_foreign_key)
-                     VALUES (gen_random_uuid(), 'rel', $2, $2, 'fk')
-                     RETURNING id
-                 )
-                 INSERT INTO relationship_records
-                     (id, relationship_class_id, origin_feature_id, destination_feature_id)
-                 SELECT $1, c.id, gen_random_uuid(), gen_random_uuid() FROM c",
-    paths: &["/relationship-records/{id}"],
-}];
 
 async fn seed_child_id(state: &AppState, kind: &ChildIdKind, dataset_id: Uuid) -> Uuid {
     let id = Uuid::now_v7();
@@ -9945,44 +10291,6 @@ async fn test_public_dataset_children_stay_anonymous() {
     }
 }
 
-/// The delete-only kinds: without a grant on the private dataset the row is not
-/// there to delete, with one it is.
-#[tokio::test]
-async fn test_private_dataset_delete_only_children_need_a_grant() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let (dataset_id, _, _) = seed_private_dataset(&app).await;
-    let eve = token_for_user("eve", Role::Editor);
-
-    let mut granted = Vec::new();
-    for kind in DELETE_ONLY_ID_KINDS {
-        let child = seed_child_id(&state, kind, dataset_id).await;
-        for uri in child_uris(kind, child) {
-            let (status, body) = request_as(&app, "DELETE", &uri, Some(&eve), None).await;
-            assert_eq!(
-                status,
-                StatusCode::NOT_FOUND,
-                "non-granted editor DELETE a {} at {uri}: {body}",
-                kind.name
-            );
-        }
-        granted.push((kind, seed_child_id(&state, kind, dataset_id).await));
-    }
-
-    grant(&app, "datasets", dataset_id, "eve", "write").await;
-
-    for (kind, child) in granted {
-        for uri in child_uris(kind, child) {
-            let (status, body) = request_as(&app, "DELETE", &uri, Some(&eve), None).await;
-            assert_eq!(
-                status,
-                StatusCode::NO_CONTENT,
-                "granted editor DELETE a {} at {uri}: {body}",
-                kind.name
-            );
-        }
-    }
-}
-
 /// A relationship class spans two datasets, so it resolves to both and a grant on
 /// only one of them is not enough.
 #[tokio::test]
@@ -10016,7 +10324,7 @@ async fn test_relationship_class_needs_every_dataset_granted() {
         "{resolved:?}"
     );
 
-    let uri = format!("/api/v1/relationship-classes/{class_id}/records");
+    let uri = format!("/api/v1/relationship-classes/{class_id}");
     let (status, body) = request_as(&app, "GET", &uri, Some(&vic), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
@@ -12269,6 +12577,33 @@ fn upload_body(name: &str, data: &str) -> Value {
         "data": base64::engine::general_purpose::STANDARD.encode(data),
         "created_by": "test",
     })
+}
+
+#[tokio::test]
+async fn test_feature_attachment_takes_a_photo_over_two_megabytes() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(feature_id, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+    let photo = "p".repeat(3 * 1024 * 1024);
+    let uri = format!("/api/v1/branches/{branch_id}/features/{feature_id}/attachments");
+
+    let (status, body) = post_json(&app, &uri, upload_body("photo.jpg", &photo)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let attachment = format!("/api/v1/attachments/{}", body["id"].as_str().unwrap());
+    let (status, bytes) = get_bytes(&app, &attachment).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes == photo.as_bytes(), "got {} bytes", bytes.len());
+
+    let over_the_upload_limit = "p".repeat(33 * 1024 * 1024);
+    let (status, _) = post_json(&app, &uri, upload_body("p", &over_the_upload_limit)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]
@@ -22811,6 +23146,82 @@ async fn test_resolve_refuses_a_custom_resolution_that_breaks_a_domain() {
     );
 }
 
+fn deeply_nested_wkb() -> String {
+    "010700000001000000".repeat(100_000)
+}
+
+#[tokio::test]
+async fn test_deeply_nested_wkb_is_refused_on_commit() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "geometry").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let (nested, nested_native) = (Uuid::now_v7(), Uuid::now_v7());
+    for (feature_id, operation) in [
+        (nested, insert_at(nested, deeply_nested_wkb(), json!({}))),
+        (
+            nested_native,
+            json!({"type": "insert", "feature_id": nested_native, "properties": {},
+                   "geometry_wkb_hex": point_wkb(1.0, 1.0),
+                   "native_geometry_wkb_hex": deeply_nested_wkb(), "native_srid": 32632}),
+        ),
+    ] {
+        let message = refused_commit(&app, branch_id, json!([operation])).await;
+        assert_eq!(
+            violations_in(&message),
+            vec![broke(feature_id, "geometry_type")],
+            "{message}"
+        );
+        assert!(message.contains("nested"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn test_deeply_nested_wkb_is_refused_by_the_routes_that_take_one_geometry() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    for (uri, body) in [
+        (
+            format!("/api/v1/branches/{branch_id}/transform"),
+            json!({"from_srid": 4326, "to_srid": 3857, "geometry_wkb_hex": deeply_nested_wkb()}),
+        ),
+        (
+            format!("/api/v1/datasets/{dataset_id}/routes"),
+            json!({"name": "nested", "geometry_wkb_hex": deeply_nested_wkb()}),
+        ),
+    ] {
+        let (status, body) = post_json(&app, &uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert!(error_text(&body).contains("nested"), "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn test_csv_import_fills_an_integer_field() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let (status, body) = put_schema(
+        &app,
+        dataset_id,
+        json!([{"name": "lanes", "field_type": "integer", "required": true},
+               {"name": "width", "field_type": "float", "required": true}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/api/v1/branches/{branch_id}/import/csv"),
+        json!({"csv": "lng,lat,lanes,width\n1,2,10,3\n"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let features = exported_features(&app, branch_id).await;
+    assert_eq!(features.len(), 1, "{features:?}");
+    assert_eq!(features[0]["properties"]["lanes"], json!(10));
+}
+
 #[tokio::test]
 async fn test_incident_on_a_polygon_dataset_is_refused() {
     let (app, _) = setup_app().await;
@@ -24278,6 +24689,323 @@ async fn test_check_answers_overlaps_in_source_data_for_an_empty_dataset_and_wri
     assert_eq!(rules, json!([]));
 }
 
+fn row_of_rectangles(count: usize, min_y: f64) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            let min_x = index as f64;
+            polygon_at(
+                Uuid::now_v7(),
+                rectangle(min_x, min_y, min_x + 1.0, min_y + 1.0),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_polygon_that_closes_a_ring_leaves_a_gap() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(&app, dataset_id, exact_rule("polygons_must_not_have_gaps")).await;
+    let mut open_ring = row_of_rectangles(9, 0.0);
+    open_ring.extend(row_of_rectangles(9, 8.0));
+    open_ring.push(polygon_at(Uuid::now_v7(), rectangle(8.0, 1.0, 9.0, 8.0)));
+    commit_features(&app, branch_id, json!(open_ring)).await;
+
+    let closing = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([polygon_at(closing, rectangle(0.0, 1.0, 1.0, 8.0))]),
+    )
+    .await;
+    assert_eq!(
+        violations_in(&message),
+        vec![broke(closing, "polygons_must_not_have_gaps")],
+        "{message}"
+    );
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([
+            polygon_at(closing, rectangle(0.0, 1.0, 1.0, 8.0)),
+            polygon_at(Uuid::now_v7(), rectangle(1.0, 1.0, 8.0, 8.0)),
+        ]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_polygon_that_joins_two_others_without_closing_a_ring_leaves_no_gap() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset_of(&app, "polygon").await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    add_topology_rule(&app, dataset_id, exact_rule("polygons_must_not_have_gaps")).await;
+    let mut rows = row_of_rectangles(9, 0.0);
+    rows.extend(row_of_rectangles(9, 8.0));
+    commit_features(&app, branch_id, json!(rows)).await;
+
+    commit_features(
+        &app,
+        branch_id,
+        json!([polygon_at(Uuid::now_v7(), rectangle(0.0, 1.0, 1.0, 8.0))]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_subtype_a_topology_rule_names_cannot_be_deleted() {
+    let (app, _) = setup_app().await;
+    let zones = create_dataset_of(&app, "polygon").await;
+    let parcels = create_dataset_of(&app, "polygon").await;
+    for dataset_id in [zones, parcels] {
+        create_branch(&app, dataset_id, "main").await;
+        add_subtype(
+            &app,
+            dataset_id,
+            json!({"subtype_field": "kind", "name": "first", "code": 1, "is_default": true}),
+        )
+        .await;
+    }
+    let second = json!({"subtype_field": "kind", "name": "second", "code": 2});
+    let named_by_zones = add_subtype(&app, zones, second.clone()).await;
+    let named_by_parcels = add_subtype(&app, parcels, second).await;
+    let mut rule = covering_rule("must_be_covered_by_dataset", zones);
+    rule["subtype_code"] = json!(2);
+    rule["covering_subtype_code"] = json!(2);
+    let rule_id = add_topology_rule(&app, parcels, rule).await;
+
+    let delete_subtype = async |subtype_id: Uuid| {
+        request_as(
+            &app,
+            "DELETE",
+            &format!("/api/v1/subtypes/{subtype_id}"),
+            None,
+            None,
+        )
+        .await
+    };
+    for subtype_id in [named_by_zones, named_by_parcels] {
+        let (status, body) = delete_subtype(subtype_id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(error_text(&body).contains(&rule_id.to_string()), "{body}");
+    }
+    let (status, body) = request_as(
+        &app,
+        "DELETE",
+        &format!("/api/v1/topology-rules/{rule_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    for subtype_id in [named_by_zones, named_by_parcels] {
+        let (status, body) = delete_subtype(subtype_id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+}
+
+struct CoveredByAnotherOwner {
+    zones: Uuid,
+    zones_main: Uuid,
+    zone: Uuid,
+    parcels: Uuid,
+    parcels_main: Uuid,
+    parcel: Uuid,
+    rule_id: Uuid,
+}
+
+async fn commit_operations_as(
+    app: &axum::Router,
+    branch_id: Uuid,
+    token: &str,
+    operations: Value,
+) -> (StatusCode, Value) {
+    request_as(
+        app,
+        "POST",
+        &format!("/api/v1/branches/{branch_id}/commit"),
+        Some(token),
+        Some(json!({"message": "m", "author": "x", "operations": operations})),
+    )
+    .await
+}
+
+async fn polygon_dataset_as(app: &axum::Router, token: &str, visibility: &str) -> (Uuid, Uuid) {
+    let (status, dataset) = request_as(
+        app,
+        "POST",
+        "/api/v1/datasets",
+        Some(token),
+        Some(
+            json!({"name": format!("test_{}", Uuid::now_v7()), "geometry_type": "polygon",
+                    "created_by": "x", "visibility": visibility}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    let dataset_id = Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap();
+    let (status, branch) = request_as(
+        app,
+        "POST",
+        &format!("/api/v1/datasets/{dataset_id}/branches"),
+        Some(token),
+        Some(json!({"name": "main", "created_by": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{branch}");
+    let branch_id = Uuid::parse_str(branch["id"].as_str().unwrap()).unwrap();
+    (dataset_id, branch_id)
+}
+
+async fn carols_zone_covers_eves_parcel(
+    app: &axum::Router,
+    zones_visibility: &str,
+) -> CoveredByAnotherOwner {
+    let carol = token_for_user("carol", Role::Editor);
+    let eve = token_for_user("eve", Role::Editor);
+    let (zones, zones_main) = polygon_dataset_as(app, &carol, zones_visibility).await;
+    let (parcels, parcels_main) = polygon_dataset_as(app, &eve, "private").await;
+    let (zone, parcel) = (Uuid::now_v7(), Uuid::now_v7());
+    let zone_insert = polygon_at(zone, rectangle(0.0, 0.0, 2.0, 1.0));
+    let parcel_insert = polygon_at(parcel, rectangle(1.25, 0.25, 1.75, 0.75));
+    for (branch_id, token, insert) in [
+        (zones_main, &carol, zone_insert),
+        (parcels_main, &eve, parcel_insert),
+    ] {
+        let (status, body) = commit_operations_as(app, branch_id, token, json!([insert])).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    grant(app, "datasets", zones, "eve", "write").await;
+    let (status, body) = request_as(
+        app,
+        "POST",
+        &format!("/api/v1/datasets/{parcels}/topology-rules"),
+        Some(&eve),
+        Some(covering_rule("must_be_covered_by_dataset", zones)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rule_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let (status, body) = request_as(
+        app,
+        "DELETE",
+        &format!("/api/v1/datasets/{zones}/permissions/eve"),
+        Some(&carol),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    CoveredByAnotherOwner {
+        zones,
+        zones_main,
+        zone,
+        parcels,
+        parcels_main,
+        parcel,
+        rule_id,
+    }
+}
+
+#[tokio::test]
+async fn test_covering_dataset_needs_a_write_grant_to_be_named_in_a_rule() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let eve = token_for_user("eve", Role::Editor);
+    let (zones, _) = polygon_dataset_as(&app, &carol, "public").await;
+    let (parcels, _) = polygon_dataset_as(&app, &eve, "public").await;
+    let create = async || {
+        request_as(
+            &app,
+            "POST",
+            &format!("/api/v1/datasets/{parcels}/topology-rules"),
+            Some(&eve),
+            Some(covering_rule("must_be_covered_by_dataset", zones)),
+        )
+        .await
+    };
+
+    let (status, body) = create().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    grant(&app, "datasets", zones, "eve", "read").await;
+    let (status, body) = create().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    grant(&app, "datasets", zones, "eve", "write").await;
+    let (status, body) = create().await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn test_covering_owner_can_end_a_rule_on_a_dataset_they_cannot_read() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let covered = carols_zone_covers_eves_parcel(&app, "public").await;
+    let shrink = json!([{"type": "update", "feature_id": covered.zone,
+                         "geometry_wkb_hex": rectangle(0.0, 0.0, 1.0, 1.0)}]);
+
+    let (status, body) =
+        commit_operations_as(&app, covered.zones_main, &carol, shrink.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        violations_in(message),
+        vec![broke(covered.zone, "must_be_covered_by_dataset")],
+        "{message}"
+    );
+    assert!(message.contains(&covered.rule_id.to_string()), "{message}");
+    for hidden in [covered.parcels, covered.parcels_main, covered.parcel] {
+        assert!(!message.contains(&hidden.to_string()), "{message}");
+    }
+
+    let rule = format!("/api/v1/topology-rules/{}", covered.rule_id);
+    let mallory = token_for_user("mallory", Role::Editor);
+    let (status, body) = request_as(&app, "DELETE", &rule, Some(&mallory), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = request_as(&app, "DELETE", &rule, Some(&carol), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = commit_operations_as(&app, covered.zones_main, &carol, shrink).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn test_covered_writer_is_not_shown_a_covering_dataset_they_cannot_read() {
+    let app = setup_app_authed().await;
+    let eve = token_for_user("eve", Role::Editor);
+    let covered = carols_zone_covers_eves_parcel(&app, "private").await;
+    let outside = Uuid::now_v7();
+
+    let (status, body) = commit_operations_as(
+        &app,
+        covered.parcels_main,
+        &eve,
+        json!([polygon_at(outside, rectangle(5.0, 5.0, 6.0, 6.0))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = error_text(&body);
+    assert_eq!(
+        violations_in(message),
+        vec![broke(outside, "must_be_covered_by_dataset")],
+        "{message}"
+    );
+    assert!(!message.contains(&covered.zones.to_string()), "{message}");
+}
+
+#[tokio::test]
+async fn test_unknown_and_hidden_topology_rules_are_deleted_with_the_same_answer() {
+    let app = setup_app_authed().await;
+    let covered = carols_zone_covers_eves_parcel(&app, "private").await;
+    let mallory = token_for_user("mallory", Role::Editor);
+    let mut answers = Vec::new();
+    for rule_id in [covered.rule_id, Uuid::now_v7()] {
+        let uri = format!("/api/v1/topology-rules/{rule_id}");
+        answers.push(request_as(&app, "DELETE", &uri, Some(&mallory), None).await);
+    }
+    assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{answers:?}");
+    assert_eq!(answers[0], answers[1]);
+}
+
 // ─── Attribute rules ────────────────────────────────────────────────
 
 async fn add_attribute_rule(app: &axum::Router, dataset_id: Uuid, rule: Value) -> Uuid {
@@ -24871,6 +25599,232 @@ async fn test_merge_runs_constraint_rules_on_the_merged_feature() {
     );
     assert!(message.contains("a and b are too big"), "{message}");
     assert_eq!(history_len(&app, main_id).await, before);
+}
+
+async fn merge_branch(app: &axum::Router, target: Uuid, source: Uuid) -> (StatusCode, Value) {
+    post_json(
+        app,
+        &format!("/api/v1/branches/{target}/merge/{source}"),
+        json!({}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_merge_leaves_target_features_the_source_did_not_change_alone() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    let (edited, removed) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        main_id,
+        json!([
+            insert_at(edited, point_wkb(1.0, 1.0), json!({"asset_id": "a"})),
+            insert_at(removed, point_wkb(2.0, 2.0), json!({"asset_id": "b"})),
+        ]),
+    )
+    .await;
+    for rule in [
+        json!({"name": "stamp", "rule_type": "calculation", "trigger_event": "insert,update",
+               "field_name": "stamp", "expression": "Guid()"}),
+        constraint_rule(
+            "unique asset",
+            "insert",
+            r#"var id = $feature.asset_id;
+               Count(Filter($featureSet, "asset_id = @id")) == 0"#,
+            "the asset id is taken",
+        ),
+    ] {
+        add_attribute_rule(&app, dataset_id, rule).await;
+    }
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    let (on_main, on_dev) = (Uuid::now_v7(), Uuid::now_v7());
+    commit_features(
+        &app,
+        main_id,
+        json!([
+            insert_at(on_main, point_wkb(3.0, 3.0), json!({"asset_id": "c"})),
+            update_of(edited, json!({"asset_id": "a", "name": "main"})),
+            deletion(removed),
+        ]),
+    )
+    .await;
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        constraint_rule("keep", "delete", "false", "features stay"),
+    )
+    .await;
+    commit_features(
+        &app,
+        dev_id,
+        json!([insert_at(
+            on_dev,
+            point_wkb(4.0, 4.0),
+            json!({"asset_id": "d"})
+        )]),
+    )
+    .await;
+    let before = [
+        properties_of(&app, main_id, on_main).await,
+        properties_of(&app, main_id, edited).await,
+    ];
+
+    let (status, body) = merge_branch(&app, main_id, dev_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "success", "{body}");
+    let after = [
+        properties_of(&app, main_id, on_main).await,
+        properties_of(&app, main_id, edited).await,
+    ];
+    assert_eq!(after, before);
+    assert_eq!(properties_of(&app, main_id, on_dev).await["asset_id"], "d");
+}
+
+#[tokio::test]
+async fn test_merge_does_not_refill_a_default_the_target_removed() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    add_subtype(
+        &app,
+        dataset_id,
+        json!({"subtype_field": "kind", "name": "road", "code": 1, "is_default": true,
+               "default_values": {"surface": "gravel"}}),
+    )
+    .await;
+    let road = |feature_id: Uuid| insert_at(feature_id, point_wkb(1.0, 1.0), json!({"kind": 1}));
+    commit_features(&app, main_id, json!([road(Uuid::now_v7())])).await;
+    let dev_id = create_fork(&app, dataset_id, "dev", main_id).await;
+    let on_main = Uuid::now_v7();
+    commit_features(&app, main_id, json!([road(on_main)])).await;
+    commit_features(
+        &app,
+        main_id,
+        json!([update_of(on_main, json!({"kind": 1}))]),
+    )
+    .await;
+    commit_features(&app, dev_id, json!([road(Uuid::now_v7())])).await;
+
+    let (status, body) = merge_branch(&app, main_id, dev_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        properties_of(&app, main_id, on_main).await,
+        json!({"kind": 1})
+    );
+}
+
+async fn forked_with_a_locked_total(app: &axum::Router) -> (Uuid, Uuid, Uuid) {
+    let dataset_id = create_dataset(app).await;
+    let main_id = create_branch(app, dataset_id, "main").await;
+    let mut rule = calculation_rule("total", "total", "$feature.a + $feature.b");
+    rule["is_editable"] = json!(false);
+    rule["triggering_fields"] = json!(["a", "b"]);
+    add_attribute_rule(app, dataset_id, rule).await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        app,
+        main_id,
+        json!([insert_at(
+            feature_id,
+            point_wkb(1.0, 1.0),
+            json!({"a": 1, "b": 1})
+        )]),
+    )
+    .await;
+    let dev_id = create_fork(app, dataset_id, "dev", main_id).await;
+    (main_id, dev_id, feature_id)
+}
+
+async fn set_a(app: &axum::Router, branch_id: Uuid, feature_id: Uuid, a: i64) {
+    let mut properties = properties_of(app, branch_id, feature_id).await;
+    properties["a"] = json!(a);
+    commit_features(app, branch_id, json!([update_of(feature_id, properties)])).await;
+}
+
+#[tokio::test]
+async fn test_merge_takes_a_calculated_field_that_is_not_editable() {
+    let (app, _) = setup_app().await;
+    let (main_id, dev_id, feature_id) = forked_with_a_locked_total(&app).await;
+    set_a(&app, dev_id, feature_id, 5).await;
+
+    let (status, body) = merge_branch(&app, main_id, dev_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        properties_of(&app, main_id, feature_id).await["total"].as_f64(),
+        Some(6.0)
+    );
+}
+
+#[tokio::test]
+async fn test_conflict_resolution_cannot_set_a_calculated_field_by_hand() {
+    let (app, _) = setup_app().await;
+    let (main_id, dev_id, feature_id) = forked_with_a_locked_total(&app).await;
+    set_a(&app, main_id, feature_id, 2).await;
+    set_a(&app, dev_id, feature_id, 5).await;
+    let resolve = async |properties: Value| {
+        post_json(
+            &app,
+            &format!("/api/v1/branches/{main_id}/merge/{dev_id}/resolve"),
+            json!({"author": "test", "resolutions": [{
+                "feature_id": feature_id, "strategy": "custom", "custom_properties": properties}]}),
+        )
+        .await
+    };
+
+    // the second a is the target's, so no triggering field changes and the rule does not run
+    for a in [5, 2] {
+        let (status, body) = resolve(json!({"a": a, "b": 1, "total": 99})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let message = error_text(&body);
+        assert_eq!(
+            violations_in(message),
+            vec![broke(feature_id, "total")],
+            "{message}"
+        );
+        assert!(message.contains("cannot be edited"), "{message}");
+    }
+    let (status, body) = resolve(json!({"a": 5, "b": 1, "total": 6})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    assert_eq!(
+        properties_of(&app, main_id, feature_id).await["total"].as_f64(),
+        Some(6.0)
+    );
+}
+
+#[tokio::test]
+async fn test_calculated_number_sent_back_in_another_notation_is_not_an_edit() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let branch_id = create_branch(&app, dataset_id, "main").await;
+    let mut rule = calculation_rule("size", "size", "12");
+    rule["is_editable"] = json!(false);
+    add_attribute_rule(&app, dataset_id, rule).await;
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        branch_id,
+        json!([insert_at(feature_id, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+
+    for same in [json!(12), json!(12.0)] {
+        commit_features(
+            &app,
+            branch_id,
+            json!([update_of(feature_id, json!({"size": same}))]),
+        )
+        .await;
+    }
+    let message = refused_commit(
+        &app,
+        branch_id,
+        json!([update_of(feature_id, json!({"size": 12.5}))]),
+    )
+    .await;
+    assert_eq!(violations_in(&message), vec![broke(feature_id, "size")]);
 }
 
 #[tokio::test]
@@ -25548,6 +26502,276 @@ async fn test_rule_reads_an_external_dataset() {
 }
 
 #[tokio::test]
+async fn test_steps_after_top_read_only_the_rows_top_keeps() {
+    let (app, state) = setup_app().await;
+    let trees_name = unique_name("trees");
+    let trees = create_named_dataset(&app, &trees_name, "point").await;
+    let (status, body) = put_schema(
+        &app,
+        trees,
+        json!([{"name": "height", "field_type": "float", "required": false},
+               {"name": "kind", "field_type": "string", "required": false}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let trees_main = create_branch(&app, trees, "main").await;
+    let sites = create_dataset(&app).await;
+    let sites_main = create_branch(&app, sites, "main").await;
+    let project_id = seed_project_row(&state).await;
+    join_project(&state, project_id, &[trees, sites]).await;
+    // the three tallest are 60 at x 6, 50 at x 5 and 40 at x 4
+    let stored: Vec<Value> = [
+        (10.0, "oak"),
+        (20.0, "ash"),
+        (30.0, "oak"),
+        (40.0, "ash"),
+        (50.0, "oak"),
+        (60.0, "ash"),
+    ]
+    .iter()
+    .map(|(height, kind)| {
+        insert_at(
+            Uuid::now_v7(),
+            point_wkb(height / 10.0, 0.0),
+            json!({"height": height, "kind": kind}),
+        )
+    })
+    .collect();
+    commit_features(&app, trees_main, json!(stored)).await;
+
+    let west = "Extent({xmin: 0, ymin: -1, xmax: 4.5, ymax: 1, spatialReference: {wkid: 4326}})";
+    let steps = [
+        (
+            "filter_count",
+            "Count(Filter(tallest, 'height < 45'))",
+            json!(1.0),
+        ),
+        (
+            "filter_first",
+            "First(Filter(tallest, 'height < 55')).height",
+            json!(50.0),
+        ),
+        (
+            "filter_sum",
+            "Sum(Filter(tallest, 'height < 55'), 'height')",
+            json!(90.0),
+        ),
+        (
+            "order_first",
+            "First(OrderBy(tallest, 'height ASC')).height",
+            json!(40.0),
+        ),
+        (
+            "order_top",
+            "Sum(Top(OrderBy(tallest, 'height ASC'), 2), 'height')",
+            json!(90.0),
+        ),
+        (
+            "spatial_count",
+            "Count(Intersects(tallest, west))",
+            json!(1.0),
+        ),
+        ("within_count", "Count(Within(west, tallest))", json!(0.0)),
+        (
+            "contains_count",
+            "Count(Contains(west, tallest))",
+            json!(1.0),
+        ),
+        ("count", "Count(tallest)", json!(3.0)),
+        ("first", "First(tallest).height", json!(60.0)),
+        ("sum", "Sum(tallest, 'height')", json!(150.0)),
+        ("min", "Min(tallest, 'height')", json!(40.0)),
+        ("max", "Max(tallest, 'height')", json!(60.0)),
+        ("average", "Average(tallest, 'height')", json!(50.0)),
+        (
+            "variance",
+            "Round(Variance(tallest, 'height'), 6)",
+            json!(66.666667),
+        ),
+        ("top_again", "Count(Top(tallest, 5))", json!(3.0)),
+        ("distinct", "Count(Distinct(tallest, 'kind'))", json!(2.0)),
+        (
+            "distinct_filter",
+            "Count(Distinct(Filter(tallest, 'height > 55'), 'kind'))",
+            json!(1.0),
+        ),
+        (
+            "loop",
+            "var t = 0; for (var f in Filter(tallest, 'height < 55')) { t += f.height } t",
+            json!(90.0),
+        ),
+        (
+            "two_tops",
+            "Count(Filter(Top(Filter(tallest, 'height < 55'), 1), 'height > 45'))",
+            json!(1.0),
+        ),
+    ];
+    for (field, expression, _) in &steps {
+        let expression = format!(
+            r#"var west = {west};
+               var tallest = Top(OrderBy(FeatureSetByName($datastore, "{trees_name}"), "height DESC"), 3);
+               {expression}"#
+        );
+        add_attribute_rule(&app, sites, calculation_rule(field, field, &expression)).await;
+    }
+    let site = Uuid::now_v7();
+    commit_features(
+        &app,
+        sites_main,
+        json!([insert_at(site, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+    let properties = properties_of(&app, sites_main, site).await;
+    let wrong: Vec<String> = steps
+        .iter()
+        .filter(|(field, _, expected)| properties[field] != *expected)
+        .map(|(field, _, expected)| format!("{field}: {} not {expected}", properties[field]))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test]
+async fn test_planar_units_convert_from_the_us_feet_of_the_dataset_crs() {
+    let (app, state) = setup_app().await;
+    let (status, body) = post_json(
+        &app,
+        "/api/v1/datasets",
+        json!({"name": unique_name("feet"), "geometry_type": "polygon", "srid": 4326,
+               "created_by": "test", "native_srid": 2263}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let dataset_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let main = create_branch(&app, dataset_id, "main").await;
+    let us_foot = 1200.0 / 3937.0;
+    let area_square_feet = 1000.0 * 500.0;
+    // sides of 1000 and 500 US feet
+    let expected = [
+        ("area", "Area($feature)", area_square_feet),
+        (
+            "acres",
+            "Area($feature, 'acres')",
+            area_square_feet * us_foot * us_foot / 4046.8564224,
+        ),
+        ("us_feet", "Length($feature, 'us-feet')", 3000.0),
+        ("metres", "Length($feature, 'meters')", 3000.0 * us_foot),
+        (
+            "no_reference",
+            "Length(Polyline({paths: [[[0, 0], [100, 0]]]}), 'us-feet')",
+            100.0,
+        ),
+        (
+            "distance",
+            "var g = Geometry($feature).rings[0]; Distance(g[0], g[2], 'us-feet')",
+            1000f64.hypot(500.0),
+        ),
+        (
+            "buffer",
+            "var e = Extent(Buffer(Centroid($feature), 1, 'meters')); e.width",
+            2.0 / us_foot,
+        ),
+        (
+            "densified",
+            "Count(Densify($feature, 110, 'us-feet').rings[0])",
+            31.0,
+        ),
+        (
+            "geodetic_densified",
+            "IIf(Count(DensifyGeodetic($feature, 110, 'us-feet').rings[0]) >= 31, 1, 0)",
+            1.0,
+        ),
+        (
+            "generalized",
+            "Count(Generalize(Polyline({paths: [[[0, 0], [50, 2], [100, 0]]]}), 1, false, 'meters').paths[0])",
+            2.0,
+        ),
+    ];
+    for (field, expression, _) in &expected {
+        add_attribute_rule(&app, dataset_id, calculation_rule(field, field, expression)).await;
+    }
+    let native = rectangle(980_000.0, 200_000.0, 981_000.0, 200_500.0);
+    let in_4326: String = sqlx::query_scalar(
+        "SELECT encode(ST_AsBinary(ST_Transform(ST_GeomFromWKB(decode($1, 'hex'), 2263), 4326)), 'hex')",
+    )
+    .bind(&native)
+    .fetch_one(state.unguarded_pool())
+    .await
+    .unwrap();
+    let feature_id = Uuid::now_v7();
+    commit_features(
+        &app,
+        main,
+        json!([{"type": "insert", "feature_id": feature_id, "geometry_wkb_hex": in_4326,
+                "native_geometry_wkb_hex": native, "native_srid": 2263, "properties": {}}]),
+    )
+    .await;
+    let properties = properties_of(&app, main, feature_id).await;
+    for (field, _, value) in &expected {
+        assert_near(&properties[field], *value, value * 1e-6);
+    }
+}
+
+#[tokio::test]
+async fn test_a_rule_past_the_memory_limit_refuses_the_write() {
+    let (app, _) = setup_app().await;
+    let square = rectangle(0.0, 0.0, 1.0, 1.0);
+    for expression in [
+        "Array(1000000000000)",
+        "Densify($feature, 0.00000001)",
+        "DensifyGeodetic($feature, 0.001)",
+        "var kept = []; for (var i = 1; i < 60; i++) { Push(kept, Densify($feature, 0.00005)) } 1",
+    ] {
+        let dataset_id = create_dataset_of(&app, "polygon").await;
+        let main = create_branch(&app, dataset_id, "main").await;
+        add_attribute_rule(&app, dataset_id, calculation_rule("big", "big", expression)).await;
+        let feature_id = Uuid::now_v7();
+        let message =
+            refused_commit(&app, main, json!([polygon_at(feature_id, square.clone())])).await;
+        assert_eq!(violations_in(&message), vec![broke(feature_id, "big")]);
+        assert!(message.contains("MiB of memory"), "{expression}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn test_a_rule_that_reads_a_feature_set_past_the_memory_limit_refuses_the_write() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main = create_branch(&app, dataset_id, "main").await;
+    let note = "x".repeat(1024 * 1024);
+    for _ in 0..70 {
+        commit_features(
+            &app,
+            main,
+            json!([insert_at(
+                Uuid::now_v7(),
+                point_wkb(1.0, 1.0),
+                json!({"note": note})
+            )]),
+        )
+        .await;
+    }
+    add_attribute_rule(
+        &app,
+        dataset_id,
+        calculation_rule(
+            "read all",
+            "notes",
+            "var n = 0; for (var f in $featureSet) { n++ } n",
+        ),
+    )
+    .await;
+    let feature_id = Uuid::now_v7();
+    let message = refused_commit(
+        &app,
+        main,
+        json!([insert_at(feature_id, point_wkb(1.0, 1.0), json!({}))]),
+    )
+    .await;
+    assert_eq!(violations_in(&message), vec![broke(feature_id, "read all")]);
+    assert!(message.contains("MiB of memory"), "{message}");
+}
+
+#[tokio::test]
 async fn test_feature_set_by_relationship_name_reads_related_rows() {
     let (app, _) = setup_app().await;
     let parcels = create_dataset(&app).await;
@@ -26100,4 +27324,472 @@ async fn test_a_reader_lists_rule_errors_and_is_refused_validate() {
     assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
     let (status, body) = request_as(&app, "POST", &validate, Some(&vic), Some(json!({}))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Parcel split and merge
+// ═══════════════════════════════════════════════════════════════════════
+
+type Corner = (f64, f64);
+
+const NORTH_WEST: Corner = (500_000.123_456_7, 5_000_100.765_432_1);
+const NORTH_EAST: Corner = (500_083.333_333_3, 5_000_103.141_592_6);
+const SOUTH_EAST: Corner = (500_081.271_828_1, 5_000_001.414_213_5);
+const SOUTH_WEST: Corner = (500_002.718_281_8, 5_000_000.577_215_6);
+const FAR_NORTH_WEST: Corner = (499_998.693_147_1, 5_000_190.915_965_5);
+const FAR_NORTH_EAST: Corner = (500_085.661_706_7, 5_000_191.202_056_9);
+const FAR_SOUTH_EAST: Corner = (500_160.434_294_4, 5_000_002.302_585_1);
+const FAR_EAST: Corner = (500_161.301_029_9, 5_000_104.669_201_6);
+
+fn native_parcel(corners: &[Corner]) -> String {
+    polygon_wkb(&[[corners, &corners[..1]].concat()])
+}
+
+struct ParcelBranch {
+    app: axum::Router,
+    state: AppState,
+    dataset_id: Uuid,
+    branch_id: Uuid,
+}
+
+impl ParcelBranch {
+    async fn new() -> ParcelBranch {
+        let (app, state) = setup_app().await;
+        let dataset_id = create_dataset_of(&app, "polygon").await;
+        let branch_id = create_branch(&app, dataset_id, "main").await;
+        ParcelBranch {
+            app,
+            state,
+            dataset_id,
+            branch_id,
+        }
+    }
+
+    async fn add(&self, corners: &[Corner], properties: Value) -> Uuid {
+        let id = Uuid::now_v7();
+        let mut operation = utm_polygon_at(&self.state, id, native_parcel(corners), true).await;
+        operation["properties"] = properties;
+        commit_features(&self.app, self.branch_id, json!([operation])).await;
+        id
+    }
+
+    async fn edit(&self, edit: &str, body: Value) -> (StatusCode, Value) {
+        let uri = format!("/api/v1/branches/{}/parcels/{edit}", self.branch_id);
+        post_json(&self.app, &uri, body).await
+    }
+
+    async fn cut_line(&self, from: Corner, to: Corner) -> Value {
+        let mut coordinates = Vec::new();
+        for (x, y) in [from, to] {
+            let position: (f64, f64) = sqlx::query_as(
+                "SELECT ST_X(p), ST_Y(p)
+                 FROM ST_Transform(ST_SetSRID(ST_MakePoint($1, $2), 32632), 4326) AS p",
+            )
+            .bind(x)
+            .bind(y)
+            .fetch_one(self.state.read_pool())
+            .await
+            .unwrap();
+            coordinates.push(position);
+        }
+        json!({"type": "LineString", "coordinates": coordinates})
+    }
+
+    async fn split(&self, parcel_id: Uuid, from: Corner, to: Corner) -> (StatusCode, Value) {
+        let cut_line = self.cut_line(from, to).await;
+        self.edit(
+            "split",
+            json!({"parcel_id": parcel_id, "cut_line": cut_line, "author": "test"}),
+        )
+        .await
+    }
+
+    async fn merge(&self, parcel_ids: &[Uuid]) -> (StatusCode, Value) {
+        self.edit("merge", json!({"parcel_ids": parcel_ids, "author": "test"}))
+            .await
+    }
+
+    async fn native_corners_and_area(&self, parcel_id: Uuid) -> (Vec<Corner>, f64) {
+        let uri = format!(
+            "/api/v1/branches/{}/features/{parcel_id}/native",
+            self.branch_id
+        );
+        let (status, body) = get_json(&self.app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["native_srid"], 32632, "{body}");
+        let wkb = hex::decode(body["native_geometry_wkb_hex"].as_str().unwrap()).unwrap();
+        let corners = sqlx::query_as(
+            "SELECT ST_X(geom), ST_Y(geom) FROM ST_DumpPoints(ST_GeomFromWKB($1)) ORDER BY path",
+        )
+        .bind(&wkb)
+        .fetch_all(self.state.read_pool())
+        .await
+        .unwrap();
+        let area = sqlx::query_scalar("SELECT ST_Area(ST_GeomFromWKB($1))")
+            .bind(&wkb)
+            .fetch_one(self.state.read_pool())
+            .await
+            .unwrap();
+        (corners, area)
+    }
+
+    async fn assert_refused(&self, edit: (StatusCode, Value), head: &Value, reason: &str) {
+        let (status, body) = edit;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains(reason), "{body}");
+        assert_eq!(&branch_head(&self.app, self.branch_id).await, head);
+    }
+}
+
+fn written_parcels(body: &Value) -> Vec<Uuid> {
+    body["parcels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|parcel| Uuid::parse_str(parcel["id"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_parcel_split_keeps_the_native_corners_bit_for_bit() {
+    let branch = ParcelBranch::new().await;
+    let corners = [NORTH_WEST, NORTH_EAST, SOUTH_EAST, SOUTH_WEST];
+    let properties = json!({"apn": "10", "owner": "Ada", "acres": 1, "sqft": 1,
+                            "merged_from": ["8", "9"]});
+    let parcel = branch.add(&corners, properties).await;
+    let (_, whole_area) = branch.native_corners_and_area(parcel).await;
+    let head = branch_head(&branch.app, branch.branch_id).await;
+
+    let (status, body) = branch
+        .split(parcel, (500_040.0, 5_000_200.0), (500_035.0, 4_999_900.0))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["changeset"]["parent_id"], head, "{body}");
+    assert_eq!(
+        branch_head(&branch.app, branch.branch_id).await,
+        body["changeset"]["id"]
+    );
+
+    let pieces = written_parcels(&body);
+    assert_eq!(pieces.len(), 2, "{body}");
+    let mut new_corners = Vec::new();
+    let mut kept = Vec::new();
+    let (mut area, mut acres) = (0.0, 0.0);
+    for (index, piece) in pieces.iter().enumerate() {
+        let (piece_corners, piece_area) = branch.native_corners_and_area(*piece).await;
+        area += piece_area;
+        let (own, cut): (Vec<Corner>, Vec<Corner>) = piece_corners[1..]
+            .iter()
+            .partition(|corner| corners.contains(corner));
+        assert_eq!((own.len(), cut.len()), (2, 2), "{piece_corners:?}");
+        kept.extend(own);
+        new_corners.push(cut);
+        let properties = properties_of(&branch.app, branch.branch_id, *piece).await;
+        assert_eq!(properties["apn"], format!("10-{}", index + 1));
+        assert_eq!(properties["owner"], "Ada");
+        assert_eq!(properties["split_from"], "10");
+        assert_eq!(properties["merged_from"], Value::Null, "{properties}");
+        assert_eq!(properties["source_parcel_ids"], json!([parcel]));
+        assert_near(
+            &properties["sqft"],
+            properties["acres"].as_f64().unwrap() * 43_560.0,
+            1e-6,
+        );
+        acres += properties["acres"].as_f64().unwrap();
+    }
+    assert!(corners.iter().all(|corner| kept.contains(corner)));
+    assert!(new_corners[0].iter().all(|c| new_corners[1].contains(c)));
+    assert!((area - whole_area).abs() < 1e-6, "{area} of {whole_area}");
+    // the central meridian of UTM has a scale of 0.9996
+    let ground_acres = whole_area / 0.9996_f64.powi(2) / 4_046.856_422_4;
+    assert!(
+        (acres - ground_acres).abs() < 1e-5,
+        "{acres} {ground_acres}"
+    );
+
+    let source = format!("/api/v1/branches/{}/features/{parcel}", branch.branch_id);
+    assert_eq!(
+        get_json(&branch.app, &source).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn test_parcel_merge_joins_a_split_piece_to_the_parcels_beside_it() {
+    let branch = ParcelBranch::new().await;
+    let south = branch
+        .add(
+            &[NORTH_WEST, NORTH_EAST, SOUTH_EAST, SOUTH_WEST],
+            json!({"apn": "10", "owner": "Ada", "sqft": 1}),
+        )
+        .await;
+    let north = branch
+        .add(
+            &[NORTH_WEST, FAR_NORTH_WEST, FAR_NORTH_EAST, NORTH_EAST],
+            json!({"apn": "11", "owner": "Grace", "flood_zone": "AE"}),
+        )
+        .await;
+    let east = branch
+        .add(
+            &[NORTH_EAST, FAR_EAST, FAR_SOUTH_EAST, SOUTH_EAST],
+            json!({"apn": "12"}),
+        )
+        .await;
+    // several cuts, since the rounding of a new corner is to either side of the north boundary
+    let mut remainder = south;
+    let mut pieces = Vec::new();
+    for x in [500_010.0, 500_023.0, 500_037.0, 500_059.0] {
+        let (status, body) = branch
+            .split(remainder, (x, 5_000_200.0), (x + 1.7, 4_999_900.0))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let mut written = Vec::new();
+        for id in written_parcels(&body) {
+            let (corners, _) = branch.native_corners_and_area(id).await;
+            written.push((corners.contains(&NORTH_EAST), id));
+        }
+        written.sort_unstable();
+        assert_eq!([written[0].0, written[1].0], [false, true]);
+        pieces.push(written[0].1);
+        remainder = written[1].1;
+    }
+
+    let mut merged = north;
+    let mut expected_area = branch.native_corners_and_area(north).await.1;
+    for piece in pieces.into_iter().chain([remainder, east]) {
+        expected_area += branch.native_corners_and_area(piece).await.1;
+        let (status, body) = branch.merge(&[merged, piece]).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let [id] = written_parcels(&body)[..] else {
+            panic!("{body}");
+        };
+        let properties = properties_of(&branch.app, branch.branch_id, id).await;
+        assert_eq!(properties["owner"], "Grace");
+        assert_eq!(properties["source_parcel_ids"], json!([merged, piece]));
+        merged = id;
+    }
+    let (corners, area) = branch.native_corners_and_area(merged).await;
+    assert!(
+        (area - expected_area).abs() < 0.01,
+        "{area} {expected_area}"
+    );
+    for corner in [
+        NORTH_WEST,
+        FAR_NORTH_WEST,
+        FAR_NORTH_EAST,
+        FAR_EAST,
+        FAR_SOUTH_EAST,
+        SOUTH_WEST,
+    ] {
+        assert!(corners.contains(&corner), "{corner:?} of {corners:?}");
+    }
+    assert_eq!(
+        get_json(
+            &branch.app,
+            &format!("/api/v1/branches/{}/features/count", branch.branch_id)
+        )
+        .await
+        .1["count"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_parcel_merge_takes_the_first_parcels_attributes_and_needs_a_shared_boundary() {
+    let branch = ParcelBranch::new().await;
+    let first = branch
+        .add(
+            &[NORTH_WEST, NORTH_EAST, SOUTH_EAST, SOUTH_WEST],
+            json!({"apn": "10", "assessed_value": 1}),
+        )
+        .await;
+    let north = branch
+        .add(
+            &[NORTH_WEST, FAR_NORTH_WEST, FAR_NORTH_EAST, NORTH_EAST],
+            json!({"apn": "11", "assessed_value": 2, "flood_zone": "AE"}),
+        )
+        .await;
+    let corner_only = branch
+        .add(
+            &[NORTH_EAST, (500_161.0, 5_000_190.0), FAR_EAST],
+            json!({"apn": "12"}),
+        )
+        .await;
+    let apart = branch
+        .add(
+            &[
+                (500_300.0, 5_000_000.0),
+                (500_310.0, 5_000_000.0),
+                (500_310.0, 5_000_010.0),
+            ],
+            json!({"apn": "13"}),
+        )
+        .await;
+    let head = branch_head(&branch.app, branch.branch_id).await;
+    for (ids, reason) in [
+        (vec![first, apart], "do not all share a boundary"),
+        (vec![first, corner_only], "do not all share a boundary"),
+        (vec![first, north, apart], "do not all share a boundary"),
+        (vec![first], "needs two parcels"),
+        (vec![first, first], "listed twice"),
+    ] {
+        branch
+            .assert_refused(branch.merge(&ids).await, &head, reason)
+            .await;
+    }
+
+    let (_, first_area) = branch.native_corners_and_area(first).await;
+    let (_, north_area) = branch.native_corners_and_area(north).await;
+    let (status, body) = branch.merge(&[first, north]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["parcels"][0]["apn"], "10-M", "{body}");
+    let merged = written_parcels(&body)[0];
+    assert_eq!(
+        properties_of(&branch.app, branch.branch_id, merged).await,
+        json!({"apn": "10-M", "assessed_value": 1, "flood_zone": "AE",
+               "merged_from": ["10", "11"], "source_parcel_ids": [first, north]})
+    );
+    let (corners, area) = branch.native_corners_and_area(merged).await;
+    assert!((area - first_area - north_area).abs() < 1e-6);
+    for corner in [
+        NORTH_WEST,
+        FAR_NORTH_WEST,
+        FAR_NORTH_EAST,
+        NORTH_EAST,
+        SOUTH_EAST,
+        SOUTH_WEST,
+    ] {
+        assert!(corners.contains(&corner), "{corner:?} of {corners:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_refused_parcel_edits_write_nothing() {
+    let branch = ParcelBranch::new().await;
+    let corners = [NORTH_WEST, NORTH_EAST, SOUTH_EAST, SOUTH_WEST];
+    let parcel = branch.add(&corners, json!({"apn": "10"})).await;
+    let surveyed = branch
+        .add(&corners, json!({"apn": "11", "course_count": 4}))
+        .await;
+    let unnamed = branch.add(&corners, json!({})).await;
+    let without_native = Uuid::now_v7();
+    let mut operation = utm_polygon_at(
+        &branch.state,
+        without_native,
+        native_parcel(&corners),
+        false,
+    )
+    .await;
+    operation["properties"] = json!({"apn": "12"});
+    commit_features(&branch.app, branch.branch_id, json!([operation])).await;
+    let head = branch_head(&branch.app, branch.branch_id).await;
+
+    let north = (500_040.0, 5_000_200.0);
+    let south = (500_040.0, 4_999_900.0);
+    for (id, to, reason) in [
+        (parcel, (500_300.0, 5_000_200.0), "does not cross"),
+        (parcel, (500_040.0, 5_000_050.0), "does not cross"),
+        (surveyed, south, "course lines"),
+        (unnamed, south, "has no apn"),
+    ] {
+        branch
+            .assert_refused(branch.split(id, north, to).await, &head, reason)
+            .await;
+    }
+    for (id, reason) in [
+        (surveyed, "course lines"),
+        (without_native, "different CRSs"),
+    ] {
+        branch
+            .assert_refused(branch.merge(&[parcel, id]).await, &head, reason)
+            .await;
+    }
+
+    add_domain(
+        &branch.app,
+        branch.dataset_id,
+        coded_string_domain("numbers", &["10", "10-1", "11", "12"]),
+    )
+    .await;
+    let (status, body) = put_schema(
+        &branch.app,
+        branch.dataset_id,
+        json!([{"name": "apn", "field_type": "string", "required": false, "domain": "numbers"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = branch.split(parcel, north, south).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(branch_head(&branch.app, branch.branch_id).await, head);
+    assert_eq!(
+        properties_of(&branch.app, branch.branch_id, parcel).await,
+        json!({"apn": "10"})
+    );
+}
+
+#[tokio::test]
+async fn test_parcel_edits_need_a_write_grant() {
+    let app = setup_app_authed().await;
+    let owner = token_for_user("parcel-owner", Role::Editor);
+    let other = token_for_user("parcel-visitor", Role::Editor);
+    for (visibility, refusal) in [
+        ("public", StatusCode::FORBIDDEN),
+        ("private", StatusCode::NOT_FOUND),
+    ] {
+        let mut dataset = new_dataset_body();
+        dataset["geometry_type"] = json!("polygon");
+        dataset["visibility"] = json!(visibility);
+        let (_, dataset) = request_as(
+            &app,
+            "POST",
+            "/api/v1/datasets",
+            Some(&owner),
+            Some(dataset),
+        )
+        .await;
+        let branches = format!(
+            "/api/v1/datasets/{}/branches",
+            dataset["id"].as_str().unwrap()
+        );
+        let main = json!({"name": "main", "created_by": "ignored"});
+        let (_, main) = request_as(&app, "POST", &branches, Some(&owner), Some(main)).await;
+        let branch = format!("/api/v1/branches/{}", main["id"].as_str().unwrap());
+        let (west, east) = (Uuid::now_v7(), Uuid::now_v7());
+        let commit = json!({"message": "m", "author": "ignored", "operations": [
+            insert_at(west, rectangle(9.0, 50.0, 9.001, 50.001), json!({"apn": "1"})),
+            insert_at(east, rectangle(9.001, 50.0, 9.002, 50.001), json!({"apn": "2"})),
+        ]});
+        let uri = format!("{branch}/commit");
+        let (status, committed) = request_as(&app, "POST", &uri, Some(&owner), Some(commit)).await;
+        assert_eq!(status, StatusCode::CREATED, "{committed}");
+
+        let edits = [
+            (
+                format!("{branch}/parcels/split"),
+                json!({"parcel_id": west, "author": "ignored", "cut_line":
+                       {"type": "LineString", "coordinates": [[9.0005, 49.9], [9.0005, 50.1]]}}),
+            ),
+            (
+                format!("{branch}/parcels/merge"),
+                json!({"parcel_ids": [west, east], "author": "ignored"}),
+            ),
+        ];
+        for (uri, body) in &edits {
+            let (status, answer) =
+                request_as(&app, "POST", uri, Some(&other), Some(body.clone())).await;
+            assert_eq!(status, refusal, "{uri}: {answer}");
+        }
+        let (_, read) = request_as(&app, "GET", &branch, Some(&owner), None).await;
+        assert_eq!(read["head"], committed["id"], "{read}");
+
+        let (uri, body) = edits[0].clone();
+        let (status, answer) = request_as(&app, "POST", &uri, Some(&owner), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(answer["changeset"]["author"], "parcel-owner", "{answer}");
+        for piece in written_parcels(&answer) {
+            let uri = format!("{branch}/features/{piece}/native");
+            let (_, native) = request_as(&app, "GET", &uri, Some(&owner), None).await;
+            assert_eq!(native["native_geometry_wkb_hex"], Value::Null, "{native}");
+        }
+    }
 }

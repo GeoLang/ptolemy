@@ -251,3 +251,24 @@ async fn property_projection() {
     let got = store.get_features("pts", q).await.unwrap();
     assert_eq!(got[0].properties, json!({"a": 1}));
 }
+
+#[tokio::test]
+async fn deeply_nested_geometry_in_a_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested.gpkg");
+    let store = connected_store(&path).await;
+    let id = store
+        .insert_feature("roads", feature(point(1.0, 1.0), json!({})))
+        .await
+        .unwrap();
+    let mut blob = vec![b'G', b'P', 0, 1];
+    blob.extend(4326i32.to_le_bytes());
+    blob.extend([1, 7, 0, 0, 0, 1, 0, 0, 0].repeat(100_000));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE roads SET geom = ?1", [blob])
+        .unwrap();
+
+    let refusal = store.get_feature("roads", &id).await.unwrap_err();
+    assert!(refusal.to_string().contains("nested"), "{refusal}");
+}

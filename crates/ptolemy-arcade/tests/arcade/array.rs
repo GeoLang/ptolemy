@@ -327,3 +327,28 @@ async fn sort_orders_by_value_or_by_a_comparator() {
         "[\"Emma\",\"Sam\",\"Bob\"]"
     );
 }
+
+#[tokio::test]
+async fn sort_picks_one_order_for_the_whole_array() {
+    assert_eq!(
+        gives("Sort([Number('x'), 3, 1, 20, 100, null])").await,
+        "[1,3,20,100,NaN,]"
+    );
+    assert_eq!(
+        gives("Sort([1, 'a', 10, 9, '1a', '9a'])").await,
+        "[1,10,\"1a\",9,\"9a\",\"a\"]"
+    );
+    assert_eq!(gives("Sort([3, {a: 1}, 1])").await, "[3,{\"a\":1},1]");
+    assert_eq!(gives("Sort([[3], [1], [2]])").await, "[[3],[1],[2]]");
+}
+
+#[tokio::test]
+async fn sort_of_many_mixed_numbers_and_nan_does_not_panic() {
+    for other in ["Number('x')", "Text(i * 7 % 13)"] {
+        let source = format!(
+            "var a = []; for (var i = 0; i < 100; i++) {{ Push(a, (i * 37) % 101); Push(a, {other}) }}
+             Count(Sort(a))"
+        );
+        assert_eq!(gives(&source).await, "200");
+    }
+}

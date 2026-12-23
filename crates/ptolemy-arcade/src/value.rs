@@ -13,6 +13,7 @@ use time::{Date, OffsetDateTime, Time};
 use uuid::Uuid;
 
 use crate::ArcadeError;
+use crate::memory::{Allowance, Memory};
 use crate::syntax::FunctionDeclaration;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +53,16 @@ pub struct FeatureSetSource {
     pub branch_id: Uuid,
     // a stored feature checked as an insert, which an insert does not see yet
     pub hidden_feature: Option<Uuid>,
+    pub related_keys: Option<RelatedKeys>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RelatedKeys {
+    FeatureIds(Vec<Uuid>),
+    FieldValues {
+        field: String,
+        values: Vec<serde_json::Value>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -84,8 +95,18 @@ pub struct SpatialFilter {
 }
 
 #[derive(Debug, Clone)]
+pub struct LimitedRows {
+    pub filters: Vec<WhereTerm>,
+    pub spatial_filters: Vec<SpatialFilter>,
+    pub order: Option<String>,
+    pub limit: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct FeatureSetQuery {
     pub source: Arc<FeatureSetSource>,
+    // each one selects from the rows of the one before, and `filters` from the last
+    pub limited: Vec<LimitedRows>,
     pub filters: Vec<WhereTerm>,
     pub spatial_filters: Vec<SpatialFilter>,
     pub order: Option<String>,
@@ -114,7 +135,7 @@ pub enum Value {
     Null,
     Boolean(bool),
     Number(f64),
-    Text(String),
+    Text(Arc<str>),
     Date(OffsetDateTime),
     DateOnly(Date),
     Time(Time),
@@ -179,7 +200,7 @@ impl Feature {
         }
         Ok(match self.id {
             Some(id) if keys_match(name, "globalid") => {
-                Some(Value::Text(ptolemy_core::feature::global_id(id)))
+                Some(Value::text(ptolemy_core::feature::global_id(id)))
             }
             _ => None,
         })
@@ -195,7 +216,7 @@ impl Feature {
 }
 
 impl Value {
-    pub fn text(text: impl Into<String>) -> Value {
+    pub fn text(text: impl Into<Arc<str>>) -> Value {
         Value::Text(text.into())
     }
 
@@ -239,7 +260,7 @@ impl Value {
             Json::Null => Value::Null,
             Json::Bool(b) => Value::Boolean(*b),
             Json::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
-            Json::String(s) => Value::Text(s.clone()),
+            Json::String(s) => Value::text(s.as_str()),
             Json::Array(items) => Value::array(items.iter().map(Value::from_json).collect()),
             Json::Object(map) => Value::dictionary(
                 map.iter()
@@ -250,65 +271,169 @@ impl Value {
     }
 
     pub fn to_json(&self) -> Result<Json, ArcadeError> {
-        json_at(self, 0)
+        json_at(self, 0, &mut Allowance::default())
+    }
+
+    // a copy that shares no Array or Dictionary with this value
+    pub fn detached(&self) -> Result<Value, ArcadeError> {
+        detached_at(self, 0, &mut Allowance::default())
     }
 }
 
-// a value can hold itself through Push, so nesting is capped instead of recursing forever
-const MAX_NESTING: usize = 100;
+pub const MAX_NESTING: usize = 100;
 
-fn too_deep() -> ArcadeError {
+pub fn too_deep() -> ArcadeError {
     ArcadeError::new(format!(
         "the value nests deeper than {MAX_NESTING} levels or contains itself"
     ))
 }
 
-fn json_at(value: &Value, depth: usize) -> Result<Json, ArcadeError> {
+fn detached_entries(
+    entries: Vec<(String, Value)>,
+    depth: usize,
+    allowance: &mut Allowance,
+) -> Result<Vec<(String, Value)>, ArcadeError> {
+    entries
+        .into_iter()
+        .map(|(key, item)| {
+            allowance.spend(size_of::<(String, Value)>() + key.len())?;
+            Ok((key, detached_at(&item, depth + 1, allowance)?))
+        })
+        .collect()
+}
+
+fn detached_feature(
+    feature: &Arc<Feature>,
+    depth: usize,
+    allowance: &mut Allowance,
+) -> Result<Arc<Feature>, ArcadeError> {
+    let shares_nothing = feature.attributes.iter().all(|(_, item)| {
+        !matches!(
+            item,
+            Value::Array(_) | Value::Dictionary(_) | Value::Feature(_)
+        )
+    });
+    if shares_nothing {
+        return Ok(feature.clone());
+    }
+    let attributes = detached_entries(feature.attributes.clone(), depth, allowance)?;
+    Ok(Arc::new(Feature {
+        attributes,
+        ..Feature::clone(feature)
+    }))
+}
+
+fn detached_at(
+    value: &Value,
+    depth: usize,
+    allowance: &mut Allowance,
+) -> Result<Value, ArcadeError> {
     if depth > MAX_NESTING {
         return Err(too_deep());
     }
-    {
-        Ok(match value {
-            Value::Null => Json::Null,
-            Value::Boolean(b) => Json::Bool(*b),
-            Value::Number(n) => serde_json::Number::from_f64(*n)
-                .map(Json::Number)
-                .ok_or_else(|| ArcadeError::new(format!("{n} cannot be stored")))?,
-            Value::Text(s) => Json::String(s.clone()),
-            Value::Date(date) => Json::String(date_text(*date)),
-            Value::DateOnly(date) => Json::String(date_only_text(*date)),
-            Value::Time(time) => Json::String(time_text(*time)),
-            Value::Array(items) => {
-                let items = lock(items).clone();
-                Json::Array(
-                    items
-                        .iter()
-                        .map(|item| json_at(item, depth + 1))
+    Ok(match value {
+        Value::Array(items) => {
+            let items = lock(items).clone();
+            allowance.spend(size_of_val(items.as_slice()) + size_of::<Vec<Value>>())?;
+            Value::array(
+                items
+                    .iter()
+                    .map(|item| detached_at(item, depth + 1, allowance))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        Value::Dictionary(dictionary) => {
+            let entries = lock(dictionary).entries().to_vec();
+            Value::Dictionary(Arc::new(Mutex::new(Dictionary {
+                entries: detached_entries(entries, depth, allowance)?,
+            })))
+        }
+        Value::Feature(feature) => Value::Feature(detached_feature(feature, depth, allowance)?),
+        Value::FeatureSet(set) => match &**set {
+            FeatureSet::Query(_) => value.clone(),
+            FeatureSet::DistinctRows(rows) => {
+                Value::FeatureSet(Arc::new(FeatureSet::DistinctRows(
+                    rows.iter()
+                        .map(|row| detached_feature(row, depth, allowance))
                         .collect::<Result<_, _>>()?,
-                )
+                )))
             }
-            Value::Dictionary(dictionary) => {
-                let entries = lock(dictionary).entries().to_vec();
-                Json::Object(
-                    entries
-                        .iter()
-                        .map(|(k, v)| Ok((k.clone(), json_at(v, depth + 1)?)))
-                        .collect::<Result<_, ArcadeError>>()?,
-                )
-            }
-            Value::Feature(_)
-            | Value::Geometry(_)
-            | Value::FeatureSet(_)
-            | Value::Datastore
-            | Value::Function(_)
-            | Value::Builtin(_) => {
-                return Err(ArcadeError::new(format!(
-                    "a {} cannot be stored in a field",
-                    value.type_name()
-                )));
-            }
-        })
+        },
+        other => other.clone(),
+    })
+}
+
+fn json_at(value: &Value, depth: usize, allowance: &mut Allowance) -> Result<Json, ArcadeError> {
+    if depth > MAX_NESTING {
+        return Err(too_deep());
     }
+    allowance.spend(JSON_VALUE_BYTES)?;
+    Ok(match value {
+        Value::Null => Json::Null,
+        Value::Boolean(b) => Json::Bool(*b),
+        Value::Number(n) => serde_json::Number::from_f64(*n)
+            .map(Json::Number)
+            .ok_or_else(|| ArcadeError::new(format!("{n} cannot be stored")))?,
+        Value::Text(s) => {
+            allowance.spend(s.len())?;
+            Json::String(s.to_string())
+        }
+        Value::Date(date) => Json::String(date_text(*date)),
+        Value::DateOnly(date) => Json::String(date_only_text(*date)),
+        Value::Time(time) => Json::String(time_text(*time)),
+        Value::Array(items) => {
+            let items = lock(items).clone();
+            Json::Array(
+                items
+                    .iter()
+                    .map(|item| json_at(item, depth + 1, allowance))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        Value::Dictionary(dictionary) => {
+            let entries = lock(dictionary).entries().to_vec();
+            json_object(&entries, allowance, |item, allowance| {
+                json_at(item, depth + 1, allowance)
+            })?
+        }
+        Value::Feature(_)
+        | Value::Geometry(_)
+        | Value::FeatureSet(_)
+        | Value::Datastore
+        | Value::Function(_)
+        | Value::Builtin(_) => {
+            return Err(ArcadeError::new(format!(
+                "a {} cannot be stored in a field",
+                value.type_name()
+            )));
+        }
+    })
+}
+
+pub fn json_object(
+    entries: &[(String, Value)],
+    allowance: &mut Allowance,
+    json_of: impl Fn(&Value, &mut Allowance) -> Result<Json, ArcadeError>,
+) -> Result<Json, ArcadeError> {
+    let mut object = serde_json::Map::new();
+    for (key, item) in entries {
+        allowance.spend(key.len())?;
+        object.insert(key.clone(), json_of(item, allowance)?);
+    }
+    Ok(Json::Object(object))
+}
+
+// a serde_json value with its key's String and its share of the map or array
+pub const JSON_VALUE_BYTES: usize = 96;
+
+pub fn parse_json(name: &str, text: &str, memory: &mut Memory) -> Result<Json, ArcadeError> {
+    let values = text
+        .bytes()
+        .filter(|byte| matches!(byte, b',' | b'[' | b'{'))
+        .count();
+    memory.charge(text.len() + values.saturating_mul(JSON_VALUE_BYTES))?;
+    serde_json::from_str(text)
+        .map_err(|error| ArcadeError::new(format!("{name} takes JSON text: {error}")))
 }
 
 pub fn geometry_type_name(geometry: &Geometry) -> &'static str {
@@ -376,23 +501,16 @@ pub fn number_text(n: f64) -> String {
 }
 
 pub fn to_text(value: &Value) -> Result<String, ArcadeError> {
-    text_at(value, 0)
-}
-
-fn text_at(value: &Value, depth: usize) -> Result<String, ArcadeError> {
-    if depth > MAX_NESTING {
-        return Err(too_deep());
-    }
     Ok(match value {
         Value::Null => String::new(),
         Value::Boolean(b) => b.to_string(),
         Value::Number(n) => number_text(*n),
-        Value::Text(s) => s.clone(),
+        Value::Text(s) => s.to_string(),
         Value::Date(date) => date_text(*date),
         Value::DateOnly(date) => date_only_text(*date),
         Value::Time(time) => time_text(*time),
         Value::Array(_) | Value::Dictionary(_) | Value::Feature(_) | Value::Geometry(_) => {
-            serde_json::to_string(&value_to_json_text(value, depth)?)
+            serde_json::to_string(&value_to_json_text(value, 0, &mut Allowance::default())?)
                 .map_err(|e| ArcadeError::new(e.to_string()))?
         }
         Value::Function(declaration) => format!("function {}", declaration.name.written),
@@ -406,18 +524,17 @@ fn text_at(value: &Value, depth: usize) -> Result<String, ArcadeError> {
     })
 }
 
-fn value_to_json_text(value: &Value, depth: usize) -> Result<Json, ArcadeError> {
+fn value_to_json_text(
+    value: &Value,
+    depth: usize,
+    allowance: &mut Allowance,
+) -> Result<Json, ArcadeError> {
     if depth > MAX_NESTING {
         return Err(too_deep());
     }
-    let entries_json = |entries: &[(String, Value)]| -> Result<Json, ArcadeError> {
-        Ok(Json::Object(
-            entries
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), value_to_json_text(v, depth + 1)?)))
-                .collect::<Result<_, ArcadeError>>()?,
-        ))
-    };
+    allowance.spend(JSON_VALUE_BYTES)?;
+    let item_json =
+        |item: &Value, allowance: &mut Allowance| value_to_json_text(item, depth + 1, allowance);
     match value {
         // esri's executor writes whole numbers in JSON text without a fraction, as JavaScript does
         Value::Number(n) if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 => {
@@ -428,19 +545,21 @@ fn value_to_json_text(value: &Value, depth: usize) -> Result<Json, ArcadeError> 
             Ok(Json::Array(
                 items
                     .iter()
-                    .map(|item| value_to_json_text(item, depth + 1))
+                    .map(|item| item_json(item, allowance))
                     .collect::<Result<_, _>>()?,
             ))
         }
         Value::Dictionary(dictionary) => {
             let entries = lock(dictionary).entries().to_vec();
-            entries_json(&entries)
+            json_object(&entries, allowance, item_json)
         }
         Value::Feature(feature) => Ok(serde_json::json!({
-            "attributes": entries_json(&feature.attributes)?,
+            "attributes": json_object(&feature.attributes, allowance, item_json)?,
         })),
-        Value::Geometry(geometry) => crate::functions::geometry::esri_json(geometry),
-        other => other.to_json(),
+        Value::Geometry(geometry) => {
+            crate::functions::geometry::esri_json_within(geometry, allowance)
+        }
+        other => json_at(other, depth, allowance),
     }
 }
 
@@ -526,7 +645,7 @@ pub fn field_value(field: Option<&FieldDef>, json: &Json) -> Value {
     match (field.map(|f| &f.field_type), json) {
         (Some(FieldType::Date), Json::String(text)) => ptolemy_core::schema::parse_date(text)
             .map(Value::Date)
-            .unwrap_or_else(|| Value::Text(text.clone())),
+            .unwrap_or_else(|| Value::text(text.as_str())),
         _ => Value::from_json(json),
     }
 }

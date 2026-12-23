@@ -502,6 +502,20 @@ pub struct ResolvedVersion {
     pub valid_to: Option<OffsetDateTime>,
 }
 
+pub fn unreadable_geometry(version: &ResolvedVersion) -> Option<ValidationError> {
+    let native = version.native.as_ref().map(NativeGeometry::wkb);
+    let error = [version.geometry_wkb.as_deref(), native]
+        .into_iter()
+        .flatten()
+        .find_map(|wkb| wkb_shape(wkb).err())?;
+    Some(ValidationError {
+        feature_id: version.feature_id,
+        field: None,
+        rule: "geometry_type".into(),
+        message: error.to_string(),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct DatasetWriteRules {
     pub schema: Option<DatasetSchema>,

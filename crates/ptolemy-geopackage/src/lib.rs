@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use geozero::{CoordDimensions, ToWkb};
-use ptolemy_core::geoconvert::wkb_bbox;
+use ptolemy_core::geoconvert::{geometry_shape, wkb_bbox};
 use ptolemy_core::{
     Bbox, BoxFuture, DataStore, DataStoreError, Dataset, Feature, FeatureQuery, GeometryType,
     StoreCapabilities, StoreResult,
@@ -160,7 +160,9 @@ fn encode_gpkg_geom(wkb: &[u8]) -> StoreResult<(Vec<u8>, [f64; 4])> {
 
 /// Decode a GeoPackage geometry blob back into standard WKB.
 fn decode_gpkg_geom(blob: &[u8]) -> StoreResult<Vec<u8>> {
-    geozero::wkb::GpkgWkb(blob)
+    let geometry = geozero::wkb::GpkgWkb(blob);
+    geometry_shape(&geometry)?;
+    geometry
         .to_wkb(CoordDimensions::xy())
         .map_err(|e| DataStoreError::Internal(format!("decode gpkg geom: {e}")))
 }

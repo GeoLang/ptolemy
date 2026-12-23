@@ -4,16 +4,22 @@
 
 mod esri;
 mod shape;
+mod units;
 
 use std::sync::Arc;
 
 use serde_json::Value as Json;
 
-use super::GEOMETRY;
+use super::{Context, GEOMETRY};
 use crate::ArcadeError;
 use crate::host::{Answer, Bind, GeometryQuery, Host, Output};
-use crate::value::{Geometry, SpatialReference, Value, geometry_type_name, lock, to_text};
+use crate::memory::{Allowance, MEMORY_LIMIT_BYTES, Memory, geometry_bytes, over_memory_limit};
+use crate::value::{
+    Geometry, JSON_VALUE_BYTES, MAX_NESTING, SpatialReference, Value, geometry_type_name,
+    json_object, lock, parse_json, to_text, too_deep,
+};
 use shape::{Parts, Shape, Vertex};
+use units::{Measure, geodetic_unit_size, planar_unit_size};
 
 pub fn handles(name: &str, arguments: &[Value]) -> bool {
     GEOMETRY.contains(&name)
@@ -23,20 +29,48 @@ pub fn handles(name: &str, arguments: &[Value]) -> bool {
 pub async fn call<H: Host>(
     name: &str,
     arguments: &[Value],
+    context: &mut Context,
     host: &mut H,
 ) -> Result<Value, ArcadeError> {
-    let (query, expected) = match plan(name, arguments)? {
+    let default_reference = host.spatial_reference();
+    let planner = Planner {
+        default_reference: default_reference.as_ref(),
+        memory: &mut context.memory,
+    };
+    let (query, expected) = match planner.plan(name, arguments)? {
         Step::Done(value) => return Ok(value),
         Step::Query(query, expected) => (query, expected),
+        Step::Densify {
+            length,
+            query,
+            expected,
+        } => {
+            let measured = ask(name, length.query, host).await?;
+            if let Answer::Number(metres) = measured {
+                check_densified_size(metres, length.longest_segment, length.vertices)?;
+            }
+            (query, expected)
+        }
     };
-    let answer = host
-        .run_geometry_query(query)
-        .await
-        .map_err(|e| ArcadeError::new(format!("{name} failed in the database: {e}")))?;
-    expected.value(name, answer)
+    let answer = ask(name, query, host).await?;
+    expected.value(name, answer, &mut context.memory)
 }
 
-pub fn member(geometry: &Geometry, name: &str) -> Result<Option<Value>, ArcadeError> {
+async fn ask<H: Host>(
+    name: &str,
+    query: GeometryQuery,
+    host: &mut H,
+) -> Result<Answer, ArcadeError> {
+    host.run_geometry_query(query)
+        .await
+        .map_err(|e| ArcadeError::new(format!("{name} failed in the database: {e}")))
+}
+
+pub fn member(
+    geometry: &Geometry,
+    name: &str,
+    memory: &mut Memory,
+) -> Result<Option<Value>, ArcadeError> {
     let shape = shape::read_wkb(&geometry.wkb)?;
     let name = name.to_ascii_lowercase();
     let value = match name.as_str() {
@@ -48,7 +82,7 @@ pub fn member(geometry: &Geometry, name: &str) -> Result<Option<Value>, ArcadeEr
         "hasz" => Value::Boolean(shape.has_z),
         "hasm" => Value::Boolean(shape.has_m),
         _ if geometry.is_extent => return extent_member(geometry, &shape, &name),
-        _ => return shape_member(geometry, &shape, &name),
+        _ => return shape_member(geometry, &shape, &name, memory),
     };
     Ok(Some(value))
 }
@@ -120,7 +154,17 @@ fn shape_member(
     geometry: &Geometry,
     shape: &Shape,
     name: &str,
+    memory: &mut Memory,
 ) -> Result<Option<Value>, ArcadeError> {
+    if matches!(name, "points" | "paths" | "rings") {
+        let empty_point_bytes = geometry_bytes(&Geometry {
+            wkb: Vec::new(),
+            spatial_reference: geometry.spatial_reference.clone(),
+            is_extent: false,
+        });
+        let points = shape.vertices().len();
+        memory.charge(points.saturating_mul(empty_point_bytes))?;
+    }
     let optional = |wanted: bool, ordinate: f64| {
         if wanted {
             Value::Number(ordinate)
@@ -146,6 +190,17 @@ pub fn esri_json(geometry: &Geometry) -> Result<Json, ArcadeError> {
     esri::write(geometry)
 }
 
+const ORDINATE_BYTES: usize = size_of::<f64>();
+
+pub fn esri_json_within(
+    geometry: &Geometry,
+    allowance: &mut Allowance,
+) -> Result<Json, ArcadeError> {
+    let ordinates = geometry.wkb.len() / ORDINATE_BYTES;
+    allowance.spend(ordinates.saturating_mul(JSON_VALUE_BYTES) + geometry_bytes(geometry))?;
+    esri::write(geometry)
+}
+
 pub fn from_esri_value(value: &Value) -> Result<Arc<Geometry>, ArcadeError> {
     match value {
         Value::Dictionary(_) => Ok(Arc::new(esri::read(&json_of_value(value)?)?)),
@@ -157,32 +212,45 @@ pub fn from_esri_value(value: &Value) -> Result<Arc<Geometry>, ArcadeError> {
 }
 
 fn json_of_value(value: &Value) -> Result<Json, ArcadeError> {
+    json_of_value_at(value, 0, &mut Allowance::default())
+}
+
+fn json_of_value_at(
+    value: &Value,
+    depth: usize,
+    allowance: &mut Allowance,
+) -> Result<Json, ArcadeError> {
+    if depth > MAX_NESTING {
+        return Err(too_deep());
+    }
+    allowance.spend(JSON_VALUE_BYTES)?;
     match value {
-        Value::Geometry(geometry) => esri::write(geometry),
+        Value::Geometry(geometry) => esri_json_within(geometry, allowance),
         Value::Array(items) => {
             let items = lock(items).clone();
-            items.iter().map(json_of_value).collect()
+            items
+                .iter()
+                .map(|item| json_of_value_at(item, depth + 1, allowance))
+                .collect()
         }
         Value::Dictionary(dictionary) => {
             let entries = lock(dictionary).entries().to_vec();
-            entries
-                .iter()
-                .map(|(key, item)| Ok((key.clone(), json_of_value(item)?)))
-                .collect::<Result<_, ArcadeError>>()
-                .map(Json::Object)
+            json_object(&entries, allowance, |item, allowance| {
+                json_of_value_at(item, depth + 1, allowance)
+            })
         }
-        other => other.to_json(),
+        Value::Text(text) => {
+            allowance.spend(text.len())?;
+            value.to_json()
+        }
+        _ => value.to_json(),
     }
 }
 
-fn definition(name: &str, value: &Value) -> Result<Geometry, ArcadeError> {
+fn definition(name: &str, value: &Value, memory: &mut Memory) -> Result<Geometry, ArcadeError> {
     match value {
         Value::Dictionary(_) => esri::read(&json_of_value(value)?),
-        Value::Text(text) => {
-            let json = serde_json::from_str(text)
-                .map_err(|e| ArcadeError::new(format!("{name} cannot read the JSON text: {e}")))?;
-            esri::read(&json)
-        }
+        Value::Text(text) => esri::read(&parse_json(name, text, memory)?),
         other => Err(ArcadeError::new(format!(
             "{name} takes a Dictionary or JSON text, not a {}",
             other.type_name()
@@ -197,6 +265,18 @@ fn takes(name: &str, expected: &str) -> ArcadeError {
 enum Step {
     Done(Value),
     Query(GeometryQuery, Expected),
+    // the length on the ellipsoid gives the number of vertices, so it is measured first
+    Densify {
+        length: DensifiedLength,
+        query: GeometryQuery,
+        expected: Expected,
+    },
+}
+
+struct DensifiedLength {
+    query: GeometryQuery,
+    longest_segment: f64,
+    vertices: usize,
 }
 
 enum Expected {
@@ -210,7 +290,7 @@ enum Expected {
 }
 
 impl Expected {
-    fn value(self, name: &str, answer: Answer) -> Result<Value, ArcadeError> {
+    fn value(self, name: &str, answer: Answer, memory: &mut Memory) -> Result<Value, ArcadeError> {
         match (self, answer) {
             (Expected::Boolean, Answer::Boolean(b)) => Ok(Value::Boolean(b)),
             (Expected::Number { unit_size }, Answer::Number(n)) => Ok(Value::Number(n / unit_size)),
@@ -225,14 +305,14 @@ impl Expected {
                 })))
             }
             (Expected::CutPieces(reference), Answer::Geometry(wkb)) => {
-                let pieces = geometries(&wkb, reference)?;
+                let pieces = geometries(&wkb, reference, memory)?;
                 if pieces.len() < 2 {
                     return Ok(Value::array(Vec::new()));
                 }
                 Ok(Value::array(pieces))
             }
             (Expected::Parts(reference), Answer::Geometry(wkb)) => {
-                Ok(Value::array(geometries(&wkb, reference)?))
+                Ok(Value::array(geometries(&wkb, reference, memory)?))
             }
             (Expected::CutPieces(_) | Expected::Parts(_), Answer::Null) => {
                 Ok(Value::array(Vec::new()))
@@ -245,9 +325,20 @@ impl Expected {
     }
 }
 
-fn geometries(wkb: &[u8], reference: Option<SpatialReference>) -> Result<Vec<Value>, ArcadeError> {
+fn geometries(
+    wkb: &[u8],
+    reference: Option<SpatialReference>,
+    memory: &mut Memory,
+) -> Result<Vec<Value>, ArcadeError> {
     let mut values = Vec::new();
-    for part in shape::split_wkb(wkb)? {
+    let parts = shape::split_wkb(wkb)?;
+    let empty_part_bytes = geometry_bytes(&Geometry {
+        wkb: Vec::new(),
+        spatial_reference: reference.clone(),
+        is_extent: false,
+    });
+    memory.charge(parts.len().saturating_mul(empty_part_bytes))?;
+    for part in parts {
         if shape::read_wkb(&part)?.vertices().is_empty() {
             continue;
         }
@@ -385,209 +476,6 @@ fn common_reference(
     Ok(found.cloned())
 }
 
-fn is_geographic(reference: &SpatialReference) -> bool {
-    match reference {
-        SpatialReference::Wkid(wkid) => {
-            // epsg numbers most geographic CRSs from 4000 to 4999, esri from 104000 to 104999
-            (4000..5000).contains(wkid) || (104_000..105_000).contains(wkid)
-        }
-        SpatialReference::Wkt(wkt) => {
-            let wkt = wkt.trim_start().to_ascii_uppercase();
-            wkt.starts_with("GEOGCS") || wkt.starts_with("GEOGCRS")
-        }
-    }
-}
-
-struct Unit {
-    name: &'static str,
-    // esriSRUnitType, esriSRUnit2Type and ArcGIS Pro area unit codes
-    code: Option<u32>,
-    metres: f64,
-}
-
-const US_FOOT: f64 = 1200.0 / 3937.0;
-const US_MILE: f64 = 5280.0 * US_FOOT;
-
-const LINEAR_UNITS: &[Unit] = &[
-    Unit {
-        name: "centimeters",
-        code: Some(1033),
-        metres: 0.01,
-    },
-    Unit {
-        name: "decimeters",
-        code: Some(109_005),
-        metres: 0.1,
-    },
-    Unit {
-        name: "feet",
-        code: Some(9002),
-        metres: 0.3048,
-    },
-    Unit {
-        name: "inches",
-        code: Some(109_008),
-        metres: 0.0254,
-    },
-    Unit {
-        name: "kilometers",
-        code: Some(9036),
-        metres: 1000.0,
-    },
-    Unit {
-        name: "meters",
-        code: Some(9001),
-        metres: 1.0,
-    },
-    Unit {
-        name: "miles",
-        code: Some(9093),
-        metres: 1609.344,
-    },
-    Unit {
-        name: "millimeters",
-        code: Some(1025),
-        metres: 0.001,
-    },
-    Unit {
-        name: "nautical-miles",
-        code: Some(9030),
-        metres: 1852.0,
-    },
-    Unit {
-        name: "us-feet",
-        code: Some(9003),
-        metres: US_FOOT,
-    },
-    Unit {
-        name: "us-miles",
-        code: Some(9035),
-        metres: US_MILE,
-    },
-    Unit {
-        name: "yards",
-        code: Some(9096),
-        metres: 0.9144,
-    },
-];
-
-const AREA_UNITS: &[Unit] = &[
-    Unit {
-        name: "acres",
-        code: Some(109_403),
-        metres: 4_046.856_422_4,
-    },
-    Unit {
-        name: "hectares",
-        code: Some(109_401),
-        metres: 10_000.0,
-    },
-    Unit {
-        name: "square-centimeters",
-        code: Some(109_451),
-        metres: 1e-4,
-    },
-    Unit {
-        name: "square-decimeters",
-        code: Some(109_450),
-        metres: 0.01,
-    },
-    Unit {
-        name: "square-feet",
-        code: Some(109_405),
-        metres: 0.092_903_04,
-    },
-    Unit {
-        name: "square-inches",
-        code: Some(109_453),
-        metres: 0.000_645_16,
-    },
-    Unit {
-        name: "square-kilometers",
-        code: Some(109_414),
-        metres: 1e6,
-    },
-    Unit {
-        name: "square-meters",
-        code: Some(109_404),
-        metres: 1.0,
-    },
-    Unit {
-        name: "square-miles",
-        code: Some(109_439),
-        metres: 2_589_988.110_336,
-    },
-    Unit {
-        name: "square-millimeters",
-        code: Some(109_452),
-        metres: 1e-6,
-    },
-    Unit {
-        name: "square-us-feet",
-        code: None,
-        metres: US_FOOT * US_FOOT,
-    },
-    Unit {
-        name: "square-us-miles",
-        code: None,
-        metres: US_MILE * US_MILE,
-    },
-    Unit {
-        name: "square-yards",
-        code: Some(109_442),
-        metres: 0.836_127_36,
-    },
-];
-
-fn unit_size(name: &str, unit: &Value, units: &[Unit]) -> Result<f64, ArcadeError> {
-    let found = match unit {
-        Value::Text(text) => units.iter().find(|u| u.name.eq_ignore_ascii_case(text)),
-        Value::Number(code) => units
-            .iter()
-            .find(|u| u.code.is_some_and(|c| f64::from(c) == *code)),
-        other => {
-            return Err(ArcadeError::new(format!(
-                "{name} takes a unit name or code, not a {}",
-                other.type_name()
-            )));
-        }
-    };
-    match found {
-        Some(unit) => Ok(unit.metres),
-        None => Err(ArcadeError::new(format!(
-            "{name} has no unit {}",
-            to_text(unit)?
-        ))),
-    }
-}
-
-fn planar_unit_size(
-    name: &str,
-    unit: Option<&Value>,
-    units: &[Unit],
-    reference: Option<&SpatialReference>,
-) -> Result<f64, ArcadeError> {
-    let Some(unit) = unit else {
-        return Ok(1.0);
-    };
-    // planar unit arguments convert from metres, which a geographic CRS is not in
-    if let Some(reference) = reference.filter(|r| is_geographic(r)) {
-        return Err(ArcadeError::new(format!(
-            "{name} cannot give a unit for a geometry in the geographic spatial reference \
-             {reference:?}, use the geodetic function"
-        )));
-    }
-    unit_size(name, unit, units)
-}
-
-fn geodetic_unit_size(
-    name: &str,
-    unit: Option<&Value>,
-    units: &[Unit],
-) -> Result<f64, ArcadeError> {
-    unit.map_or(Ok(1.0), |unit| unit_size(name, unit, units))
-}
-
 fn require_geodesic(name: &str, curve_type: Option<&Value>) -> Result<(), ArcadeError> {
     // postgis geography measures along geodesics on the spheroid
     match curve_type {
@@ -622,35 +510,66 @@ fn collection_extract_type(geometry: &Geometry) -> u8 {
     }
 }
 
-fn plan(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
-    match name {
-        "point" | "multipoint" | "polyline" | "polygon" => {
-            constructed(name, arguments).map(Step::Done)
+// a densified geometry stores two ordinates for each vertex
+fn check_densified_size(
+    length: f64,
+    longest_segment: f64,
+    vertices: usize,
+) -> Result<(), ArcadeError> {
+    let bytes = (length / longest_segment + vertices as f64) * (2 * ORDINATE_BYTES) as f64;
+    if bytes.is_nan() || bytes > MEMORY_LIMIT_BYTES as f64 {
+        return Err(over_memory_limit());
+    }
+    Ok(())
+}
+
+struct Planner<'a> {
+    // esri's executor gives a geometry with no spatial reference the one it runs in
+    default_reference: Option<&'a SpatialReference>,
+    memory: &'a mut Memory,
+}
+
+impl Planner<'_> {
+    fn plan(self, name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
+        let Planner {
+            default_reference,
+            memory,
+        } = self;
+        match name {
+            "point" | "multipoint" | "polyline" | "polygon" => {
+                constructed(name, arguments, memory).map(Step::Done)
+            }
+            "extent" => extent(arguments, memory).map(Step::Done),
+            "geometry" => geometry(arguments, memory).map(Step::Done),
+            "area" | "areageodetic" | "length" | "lengthgeodetic" => {
+                measure(name, arguments, default_reference)
+            }
+            "distance" => distance(arguments, default_reference),
+            "distancegeodetic" => distance_geodetic(arguments),
+            "buffer" | "buffergeodetic" | "densify" | "densifygeodetic" => {
+                by_distance(name, arguments, default_reference)
+            }
+            "generalize" => generalize(arguments, default_reference),
+            "centroid" => centroid(arguments),
+            "convexhull" | "simplify" | "multiparttosinglepart" => unary(name, arguments),
+            "clip" | "difference" | "intersection" | "symmetricdifference" => {
+                overlay(name, arguments)
+            }
+            "cut" => cut(arguments),
+            "union" => union(arguments),
+            "relate" => relate(arguments),
+            "contains" | "crosses" | "disjoint" | "envelopeintersects" | "equals"
+            | "intersects" | "overlaps" | "touches" | "within" => relation(name, arguments),
+            "isselfintersecting" | "issimple" => simplicity(name, arguments),
+            "angle" | "bearing" => direction(name, arguments),
+            other => Err(ArcadeError::new(format!(
+                "{other} is not a geometry function"
+            ))),
         }
-        "extent" => extent(arguments).map(Step::Done),
-        "geometry" => geometry(arguments).map(Step::Done),
-        "area" | "areageodetic" | "length" | "lengthgeodetic" => measure(name, arguments),
-        "distance" => distance(arguments),
-        "distancegeodetic" => distance_geodetic(arguments),
-        "buffer" | "buffergeodetic" | "densify" | "densifygeodetic" => by_distance(name, arguments),
-        "generalize" => generalize(arguments),
-        "centroid" => centroid(arguments),
-        "convexhull" | "simplify" | "multiparttosinglepart" => unary(name, arguments),
-        "clip" | "difference" | "intersection" | "symmetricdifference" => overlay(name, arguments),
-        "cut" => cut(arguments),
-        "union" => union(arguments),
-        "relate" => relate(arguments),
-        "contains" | "crosses" | "disjoint" | "envelopeintersects" | "equals" | "intersects"
-        | "overlaps" | "touches" | "within" => relation(name, arguments),
-        "isselfintersecting" | "issimple" => simplicity(name, arguments),
-        "angle" | "bearing" => direction(name, arguments),
-        other => Err(ArcadeError::new(format!(
-            "{other} is not a geometry function"
-        ))),
     }
 }
 
-fn constructed(name: &str, arguments: &[Value]) -> Result<Value, ArcadeError> {
+fn constructed(name: &str, arguments: &[Value], memory: &mut Memory) -> Result<Value, ArcadeError> {
     let expected = match name {
         "point" => "Point",
         "multipoint" => "Multipoint",
@@ -660,7 +579,7 @@ fn constructed(name: &str, arguments: &[Value]) -> Result<Value, ArcadeError> {
     let [definition_value] = arguments else {
         return Err(takes(name, "one Dictionary or JSON text"));
     };
-    let geometry = definition(name, definition_value)?;
+    let geometry = definition(name, definition_value, memory)?;
     let found = geometry_type_name(&geometry);
     if found != expected {
         return Err(ArcadeError::new(format!(
@@ -670,7 +589,7 @@ fn constructed(name: &str, arguments: &[Value]) -> Result<Value, ArcadeError> {
     Ok(Value::Geometry(Arc::new(geometry)))
 }
 
-fn extent(arguments: &[Value]) -> Result<Value, ArcadeError> {
+fn extent(arguments: &[Value], memory: &mut Memory) -> Result<Value, ArcadeError> {
     let [argument] = arguments else {
         return Err(takes(
             "Extent",
@@ -678,7 +597,7 @@ fn extent(arguments: &[Value]) -> Result<Value, ArcadeError> {
         ));
     };
     if matches!(argument, Value::Dictionary(_) | Value::Text(_)) {
-        let geometry = definition("Extent", argument)?;
+        let geometry = definition("Extent", argument, memory)?;
         if !geometry.is_extent {
             return Err(ArcadeError::new(format!(
                 "Extent got the definition of a {}, not an Extent",
@@ -700,7 +619,7 @@ fn extent(arguments: &[Value]) -> Result<Value, ArcadeError> {
     })))
 }
 
-fn geometry(arguments: &[Value]) -> Result<Value, ArcadeError> {
+fn geometry(arguments: &[Value], memory: &mut Memory) -> Result<Value, ArcadeError> {
     let [argument] = arguments else {
         return Err(takes(
             "Geometry",
@@ -708,14 +627,18 @@ fn geometry(arguments: &[Value]) -> Result<Value, ArcadeError> {
         ));
     };
     match argument {
-        Value::Dictionary(_) | Value::Text(_) => {
-            Ok(Value::Geometry(Arc::new(definition("Geometry", argument)?)))
-        }
+        Value::Dictionary(_) | Value::Text(_) => Ok(Value::Geometry(Arc::new(definition(
+            "Geometry", argument, memory,
+        )?))),
         _ => Ok(geometry_argument("Geometry", argument)?.map_or(Value::Null, Value::Geometry)),
     }
 }
 
-fn measure(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
+fn measure(
+    name: &str,
+    arguments: &[Value],
+    default_reference: Option<&SpatialReference>,
+) -> Result<Step, ArcadeError> {
     let geodetic = name.ends_with("geodetic");
     let is_area = name.starts_with("area");
     let maximum = if geodetic { 3 } else { 2 };
@@ -735,7 +658,11 @@ fn measure(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
     let Some(geometry) = measured_argument(name, &arguments[0], list)? else {
         return Ok(Step::Done(Value::Null));
     };
-    let units = if is_area { AREA_UNITS } else { LINEAR_UNITS };
+    let unit_measure = if is_area {
+        Measure::Area
+    } else {
+        Measure::Length
+    };
     let function = match (is_area, is_areal(&geometry)) {
         (true, _) => "ST_Area",
         (false, true) => "ST_Perimeter",
@@ -746,13 +673,13 @@ fn measure(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
         require_geodesic(name, arguments.get(2))?;
         (
             binds.geodetic(&geometry),
-            geodetic_unit_size(name, arguments.get(1), units)?,
+            geodetic_unit_size(name, arguments.get(1), unit_measure)?,
         )
     } else {
-        let reference = geometry.spatial_reference.as_ref();
+        let reference = geometry.spatial_reference.as_ref().or(default_reference);
         (
             binds.planar(&geometry),
-            planar_unit_size(name, arguments.get(1), units, reference)?,
+            planar_unit_size(name, arguments.get(1), unit_measure, reference)?,
         )
     };
     Ok(Step::Query(
@@ -761,7 +688,10 @@ fn measure(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
     ))
 }
 
-fn distance(arguments: &[Value]) -> Result<Step, ArcadeError> {
+fn distance(
+    arguments: &[Value],
+    default_reference: Option<&SpatialReference>,
+) -> Result<Step, ArcadeError> {
     let name = "Distance";
     if !(2..=3).contains(&arguments.len()) {
         return Err(takes(name, "two geometries and an optional unit"));
@@ -772,7 +702,8 @@ fn distance(arguments: &[Value]) -> Result<Step, ArcadeError> {
         return Ok(Step::Done(Value::Null));
     };
     let reference = common_reference(name, &[first.clone(), second.clone()])?;
-    let unit_size = planar_unit_size(name, arguments.get(2), LINEAR_UNITS, reference.as_ref())?;
+    let reference = reference.as_ref().or(default_reference);
+    let unit_size = planar_unit_size(name, arguments.get(2), Measure::Length, reference)?;
     let mut binds = Binds::default();
     let first = binds.planar(&first);
     let second = binds.planar(&second);
@@ -797,7 +728,7 @@ fn distance_geodetic(arguments: &[Value]) -> Result<Step, ArcadeError> {
     };
     common_reference(name, &[first.clone(), second.clone()])?;
     require_geodesic(name, arguments.get(3))?;
-    let unit_size = geodetic_unit_size(name, arguments.get(2), LINEAR_UNITS)?;
+    let unit_size = geodetic_unit_size(name, arguments.get(2), Measure::Length)?;
     let mut binds = Binds::default();
     let first = binds.geodetic(&first);
     let second = binds.geodetic(&second);
@@ -807,7 +738,11 @@ fn distance_geodetic(arguments: &[Value]) -> Result<Step, ArcadeError> {
     ))
 }
 
-fn by_distance(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
+fn by_distance(
+    name: &str,
+    arguments: &[Value],
+    default_reference: Option<&SpatialReference>,
+) -> Result<Step, ArcadeError> {
     let geodetic = name.ends_with("geodetic");
     let (function, what) = if name.starts_with("buffer") {
         ("ST_Buffer", "distance")
@@ -822,7 +757,8 @@ fn by_distance(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
         ));
     }
     let length = number_argument(name, &arguments[1], what)?;
-    if function == "ST_Segmentize" && length <= 0.0 {
+    let is_densify = function == "ST_Segmentize";
+    if is_densify && (length.is_nan() || length <= 0.0) {
         return Err(ArcadeError::new(format!(
             "{name} takes a {what} above zero, not {length}"
         )));
@@ -831,18 +767,34 @@ fn by_distance(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
         return Ok(Step::Done(Value::Null));
     };
     let reference = geometry.spatial_reference.clone();
+    let mut densified_length = None;
     let mut binds = Binds::default();
     let (select, output) = if geodetic {
         require_geodesic(name, arguments.get(3))?;
-        let metres = length * geodetic_unit_size(name, arguments.get(2), LINEAR_UNITS)?;
+        let metres = length * geodetic_unit_size(name, arguments.get(2), Measure::Length)?;
         let input = binds.geodetic(&geometry);
+        if is_densify {
+            let mut length_binds = Binds::default();
+            let measured = length_binds.geodetic(&geometry);
+            let select = format!("ST_Length({measured}) + ST_Perimeter({measured})");
+            densified_length = Some(DensifiedLength {
+                query: length_binds.query(select, Output::Number),
+                longest_segment: metres,
+                vertices: shape::read_wkb(&geometry.wkb)?.vertices().len(),
+            });
+        }
         let length = binds.push(Bind::Number(metres));
         (
             format!("ST_AsBinary({function}({input}, {length})::geometry)"),
             Output::GeodeticGeometry,
         )
     } else {
-        let unit_size = planar_unit_size(name, arguments.get(2), LINEAR_UNITS, reference.as_ref())?;
+        let unit_reference = reference.as_ref().or(default_reference);
+        let unit_size = planar_unit_size(name, arguments.get(2), Measure::Length, unit_reference)?;
+        if is_densify {
+            let shape = shape::read_wkb(&geometry.wkb)?;
+            check_densified_size(shape.length(), length * unit_size, shape.vertices().len())?;
+        }
         let input = binds.planar(&geometry);
         let length = binds.push(Bind::Number(length * unit_size));
         (
@@ -850,13 +802,22 @@ fn by_distance(name: &str, arguments: &[Value]) -> Result<Step, ArcadeError> {
             Output::PlanarGeometry,
         )
     };
-    Ok(Step::Query(
-        binds.query(select, output),
-        Expected::Geometry(reference),
-    ))
+    let query = binds.query(select, output);
+    let expected = Expected::Geometry(reference);
+    Ok(match densified_length {
+        Some(length) => Step::Densify {
+            length,
+            query,
+            expected,
+        },
+        None => Step::Query(query, expected),
+    })
 }
 
-fn generalize(arguments: &[Value]) -> Result<Step, ArcadeError> {
+fn generalize(
+    arguments: &[Value],
+    default_reference: Option<&SpatialReference>,
+) -> Result<Step, ArcadeError> {
     let name = "Generalize";
     if !(2..=4).contains(&arguments.len()) {
         return Err(takes(
@@ -879,7 +840,8 @@ fn generalize(arguments: &[Value]) -> Result<Step, ArcadeError> {
         return Ok(Step::Done(Value::Null));
     };
     let reference = geometry.spatial_reference.clone();
-    let unit_size = planar_unit_size(name, arguments.get(3), LINEAR_UNITS, reference.as_ref())?;
+    let unit_reference = reference.as_ref().or(default_reference);
+    let unit_size = planar_unit_size(name, arguments.get(3), Measure::Length, unit_reference)?;
     let mut binds = Binds::default();
     let input = binds.planar(&geometry);
     let tolerance = binds.push(Bind::Number(deviation * unit_size));
@@ -908,7 +870,12 @@ fn centroid(arguments: &[Value]) -> Result<Step, ArcadeError> {
             )));
         }
     };
-    let Some(geometry) = measured_argument(name, &arguments[0], PointList::Ring)? else {
+    // esri's geometric centroid of an Array is the mean of its points
+    let list = match function {
+        "ST_Centroid" => PointList::Points,
+        _ => PointList::Ring,
+    };
+    let Some(geometry) = measured_argument(name, &arguments[0], list)? else {
         return Ok(Step::Done(Value::Null));
     };
     let mut binds = Binds::default();
@@ -1068,6 +1035,10 @@ fn union(arguments: &[Value]) -> Result<Step, ArcadeError> {
         )));
     }
     let reference = common_reference(name, &geometries)?;
+    let mut allowance = Allowance::default();
+    for geometry in &geometries {
+        allowance.spend(geometry_bytes(geometry))?;
+    }
     let mut binds = Binds::default();
     let inputs: Vec<String> = geometries.iter().map(|g| binds.planar(g)).collect();
     let select = format!("ST_AsBinary(ST_Union(ARRAY[{}]))", inputs.join(", "));

@@ -512,6 +512,8 @@ writes, ArcGIS `applyEdits`, repair, incidents and the CLI. An update is checked
 with its omitted geometry and properties filled from the branch. One broken rule
 refuses the whole write with 422, one line per violation:
 `feature <uuid>: <rule>: <message>`. ArcGIS answers it as Esri error code 400.
+A geometry with collections nested more than 32 deep is refused under the rule
+`geometry_type`, and with 400 by the other routes that take WKB.
 
 Creating a dataset needs a `geometry_type` from the table below, in lowercase.
 A missing one answers 422 and an unknown one answers 400.
@@ -549,7 +551,7 @@ the subtype field out gets the default subtype, and every key of the subtype's
 Setting a schema or creating a subtype checks the live features of every branch
 first, and answers 409 listing `branch <uuid>: feature <uuid>: ...` for each one
 that breaks it. Deleting a domain a field or subtype uses, or the default subtype
-while others exist, answers 409. Schemas and subtypes stored before migration 043
+while others exist, or a subtype a topology rule names, answers 409. Schemas and subtypes stored before migration 043
 were never checked: `GET /api/v1/branches/{id}/quality` lists the features that
 break the rules, and each must be fixed in its next edit.
 
@@ -591,6 +593,13 @@ branch of the covered dataset, and the message ends with `on branch <uuid>`.
 A covering dataset with no `main` refuses the write with 409. `subtype_code`
 and `covering_subtype_code` limit each side to one subtype.
 
+Creating a rule needs a write grant on the covering dataset as well, since the
+rule refuses commits to it. A write grant on either dataset is enough to delete
+the rule, so the covering dataset's writers can end it after its creator loses
+theirs. A refusal shows no id of a dataset the caller cannot read. When the
+covered dataset is hidden, it names the rule's id and the first feature the
+commit updates or deletes.
+
 `tolerance` is in the units of the CRS named by exactly one of `tolerance_srid`
 and `tolerance_crs_wkt`, and every check runs in that CRS. A feature's
 `native_geometry` is used as stored when its CRS is the rule's, otherwise its
@@ -606,9 +615,11 @@ of the dataset and answers 409 listing the features that break it. A duplicate
 rule answers 409. Ptolemy stores no topology errors and no exceptions.
 
 A gap is reported against the edited feature nearest to it, with a point inside
-it in EPSG:4326. A hole that features outside the edited area partly fill is
-not seen. Deleting a line checks the ends of other lines near it only, not
-their far ends.
+it in EPSG:4326. A polygon that closes a ring of polygons leaves a gap too. The
+search for that ring loads the polygons in a growing window around the edit, up
+to 20,000 in one commit, and a longer ring is not seen. A check with the rule
+sent to `/checks/{id}/topology-rules` reads the whole branch and sees it.
+Deleting a line checks the ends of other lines near it only, not their far ends.
 
 ### Attribute rules
 
@@ -638,7 +649,10 @@ run by `execution_order`, then id. Calculation rules run after subtype defaults
 and before the schema and domain checks, so a calculated value that breaks a
 domain is refused. Constraint rules run after those checks. A calculation rule
 with `"is_editable": false` refuses an update that sends its `field_name` with
-a value other than the stored one. Batch rules never run on a write or a check.
+a value other than the stored one, whatever triggers the rule. A merge accepts
+the source branch's value too, so a custom conflict resolution cannot set
+another. A merge runs no attribute rules on a feature it leaves as the target
+branch has it. Batch rules never run on a write or a check.
 
 | Global | Value |
 |---|---|
@@ -674,8 +688,10 @@ is stored as a JSON integer. A Date is stored as RFC 3339 text in UTC.
 Geometries are in the dataset's native CRS: the version's `native_geometry`
 when it is in that CRS, otherwise its EPSG:4326 geometry transformed with
 projicio. `Area`, `Length`, `Distance`, `Buffer` and the other planar functions
-answer in the native CRS's units, degrees for EPSG:4326. The `Geodetic`
-functions compute on the ellipsoid. A geometry a calculation rule returns is
+use the native CRS's units when no unit is given, degrees for EPSG:4326. With a
+unit they convert from the length unit of the geometry's CRS, or of the
+dataset's CRS for a geometry with no `spatialReference`. The `Geodetic`
+functions compute on the ellipsoid, in metres when no unit is given. A geometry a calculation rule returns is
 stored as the native geometry and transformed to EPSG:4326. Each geometry
 function runs as one PostGIS statement.
 
@@ -695,10 +711,9 @@ dataset by `source_catalog_id` when the title is a UUID in braces, as ArcGIS
 writes it, and by name otherwise. Two matches in the project refuse the write.
 `FeatureSetByRelationshipName($feature,
 name, fields, includeGeometry)` finds the relationship class by name with the
-feature's dataset on either side. From the origin side it reads the
-destination rows whose `origin_foreign_key` property equals the feature's
-`origin_primary_key`, and from the destination side the origin row the other
-way round. A key of `id` is the feature id.
+feature's dataset on either side, and reads the rows the class relates to the
+feature, see [Relationship classes](#relationship-classes). It does not check
+that the caller can read the other dataset or the mapping dataset.
 
 `Filter` takes an SQL-92 condition in the grammar of the ArcGIS `where`
 parameter, and `@name` in it binds the Arcade variable of that name as one
@@ -706,7 +721,9 @@ value, so `Filter($featureSet, "asset_id = @id")` with `var id =
 $feature.asset_id` is safe whatever the id holds. `OrderBy` takes
 `field [ASC|DESC], ...`. `Filter`, `FilterBySubtypeCode`, `OrderBy`, `Top` and
 the spatial functions run no SQL. `First`, `Count`, `Distinct`, the statistics
-and `for` loops each run one statement. A spatial function given a FeatureSet
+and `for` loops each run one statement. A step after `Top` reads only the rows
+`Top` keeps, and at most 32 such steps can follow each other. A spatial function
+given a FeatureSet
 compares in EPSG:4326, after transforming the geometry from the native CRS.
 
 `"skip_calculation_rules": true` on a commit or a check skips the calculation
@@ -747,8 +764,11 @@ Where the subset differs from ArcGIS:
 - `Cut` does not sort its pieces into left and right. `IsSimple` on a polygon is
   `ST_IsValid`.
 - A planar function given a unit raises on a geographic CRS.
-- A script stops with an error after 10 million loop steps or at a call depth of
-  200.
+- A script stops with an error after 10 million loop steps, when it keeps more
+  than 64 MiB of values, FeatureSet rows included, or when its calls and
+  expressions nest deeper than 1000 levels. Source text nested deeper than 100
+  levels does not parse, and a value nested deeper than 100 levels cannot be
+  returned, copied or turned into text.
 - `Do` in a date pattern is the day followed by `o`. Esri prints `Do`.
 - A geometry in another spatial reference than the dataset's is not refused,
   where Esri's executor refuses one that differs from its own.
@@ -799,6 +819,46 @@ branches.
 | PATCH | `/api/v1/rule-errors/{id}` | `{"is_exception": bool}`, as ArcGIS's Mark as Exception |
 | DELETE | `/api/v1/rule-errors/{id}` | Delete one row |
 | DELETE | `/api/v1/branches/{id}/rule-errors?rule_id=` | Delete the branch's rows, or one rule's |
+
+## Relationship classes
+
+A relationship class relates the features of an origin dataset to those of a
+destination dataset by comparing two key fields. No pairs are stored, so an edit
+to a key changes what is related.
+
+`POST /api/v1/datasets/{id}/relationships` takes:
+
+| Field | |
+|---|---|
+| `name`, `origin_dataset_id`, `destination_dataset_id` | required |
+| `origin_primary_key` | the origin's key field. Left out, the key is the feature id |
+| `origin_foreign_key` | the field that has the origin's key, on the destination, or on the mapping dataset when there is one |
+| `mapping` | `{"dataset_id", "destination_primary_key", "destination_foreign_key"}`: a dataset with one row per related pair. `destination_foreign_key` is its field for the destination's key, and `destination_primary_key` is the destination's key field, the feature id when left out |
+| `cardinality` | `one_to_one`, `one_to_many` (the default) or `many_to_many`, which needs a `mapping`. Nothing checks the features against it |
+| `forward_label`, `backward_label` | returned with the related features |
+| `is_composite` | stored and returned. Deleting an origin feature does not delete its related features |
+
+Creating or deleting a class needs a write grant on each of its datasets, the
+mapping dataset included. A key that is not a field of the dataset's schema
+answers 400. A dataset without a schema takes any key.
+
+Keys are equal when their values are. A whole number equals the same number as
+text, so `5`, `5.0` and `"5"` are one key and `"007"` is another. A GUID equals
+itself with or without braces, in either case. A null or missing key relates to
+nothing.
+
+`GET /api/v1/features/{id}/related?branch_id={branch}` answers
+`{"forward": [..], "backward": [..]}`, each row with `feature_id`, `dataset_id`,
+`class` and `label`. `forward` is from an origin to its destinations.
+`direction=forward` or `backward` asks for one of them. The feature is read on
+the given branch, and so is the rest of its own dataset. The other datasets are
+read on their `main`, and one with no `main` answers 409.
+
+A class with a dataset the caller cannot read, the mapping dataset included, is
+left out of this answer and of `GET /api/v1/datasets/{id}/relationships`.
+
+A key is looked up through a GIN index on `feature_versions.properties`, so the
+dataset is not scanned. The branch's commits are walked, as on every other read.
 
 ## Audit log
 
@@ -1129,10 +1189,7 @@ are outside this codebase.
 | POST | `/api/v1/datasets/{id}/relationships` | Create relationship class |
 | GET | `/api/v1/relationship-classes/{id}` | Get relationship class |
 | DELETE | `/api/v1/relationship-classes/{id}` | Delete relationship class |
-| GET | `/api/v1/relationship-classes/{id}/records` | List records |
-| POST | `/api/v1/relationship-classes/{id}/records` | Create record |
-| DELETE | `/api/v1/relationship-records/{id}` | Delete record |
-| GET | `/api/v1/features/{id}/related` | Navigate relationships |
+| GET | `/api/v1/features/{id}/related?branch_id=&direction=` | List a feature's related features |
 | **Cartography** | | |
 | GET | `/api/v1/datasets/{id}/symbology` | List symbology rules |
 | POST | `/api/v1/datasets/{id}/symbology` | Create symbology rule |
@@ -1255,6 +1312,8 @@ are outside this codebase.
 | GET POST | `/api/v1/incidents` | Features read as incidents, or commit one |
 | POST | `/api/v1/incidents/evacuate` | Danger-zone circle and the caller's assembly points by distance |
 | GET | `/api/v1/parcels/search` | Search a branch by bbox, apn, address or owner |
+| POST | `/api/v1/branches/{id}/parcels/split` | Cut a parcel along a line and commit the pieces |
+| POST | `/api/v1/branches/{id}/parcels/merge` | Join parcels that share a boundary and commit the result |
 | GET | `/api/v1/comps/search` | Comparable parcels within a radius of a point, nearest first |
 
 A route that needs an extension answers `501` without it.
@@ -1262,14 +1321,36 @@ A route that needs an extension answers `501` without it.
 The geoprocessing routes answer GeoJSON and write no changeset, so commit a
 result yourself to keep it. The vertical routes read conventions over feature
 `properties` on a branch, such as a `sensor_type`, `mean_elevation` or
-`ndvi_mean` property. `POST /api/v1/incidents` is the only one that commits.
+`ndvi_mean` property. `POST /api/v1/incidents` and the parcel split and merge
+are the ones that commit.
+
+A split takes `{"parcel_id", "cut_line", "author"}`, where `cut_line` is a GeoJSON
+LineString in longitude and latitude. A merge takes `{"parcel_ids", "author"}`. Both
+answer `{changeset, parcels}`, with the `id` and `apn` of each new parcel.
+
+- The work is done on the parcel's native geometry, in its own CRS, and each new parcel
+  has a native geometry. A parcel without one is cut in EPSG:4326.
+- One changeset adds the new parcels and deletes the old ones. It needs the same write
+  grant as a commit and runs the dataset's rules. A commit that lands meanwhile answers 409.
+- Pieces of `10` are `10-1`, `10-2` and so on, with `split_from`. A merge of `10` and `11`
+  is `10-M`, with `merged_from`, and where attributes differ the first parcel's are kept.
+  `source_parcel_ids` has the feature ids of the old parcels.
+- `area_sqm`, `sqft`, `area_sqft`, `acres`, and `lng` with `lat`, are measured again when
+  the parcel has them. The area is on the ellipsoid, not on the CRS's grid.
+- A merge takes corners closer than 1e-10 of the coordinate, about a millimetre, as the same corner.
+  Other corners keep their native coordinates bit for bit.
+- These answer 400: a line that does not cross the parcel, parcels that do not share a
+  boundary or have different CRSs, a parcel of several parts, one without an `apn`, and one
+  with a `course_count`, whose saved course lines would no longer match it.
 
 Both imports answer `{imported, skipped, changeset_id, errors}`. Rows that fail
 to parse are skipped and named in `errors`, and the rest land as one changeset.
 A request whose rows all fail answers 422 and writes nothing. One request takes
-at most 50,000 features and a 64 MiB body.
+at most 50,000 features and a 64 MiB body. A CSV cell of digits becomes an
+integer, and one with a decimal point a float.
 
-Feature and dataset attachment uploads take axum's default 2 MB body.
+A feature attachment upload takes a 32 MiB body, a file of about 24 MiB in
+base64. A dataset attachment upload takes axum's default 2 MB body.
 
 ## Optional PostgreSQL extensions
 

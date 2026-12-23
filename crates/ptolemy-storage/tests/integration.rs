@@ -7,9 +7,11 @@
 use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
+use ptolemy_core::schema::{DatasetSchema, Subtype};
 use ptolemy_storage::permission::{Reader, Writer};
 use ptolemy_storage::postgres::{MergeResult, PgStore};
-use ptolemy_storage::{CommitOptions, ExpectedHead, StoreError};
+use ptolemy_storage::writes::SubtypeInput;
+use ptolemy_storage::{AttributeRuleDefinition, CommitOptions, ExpectedHead, StoreError};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
@@ -1685,6 +1687,111 @@ async fn test_merge_is_refused_when_a_commit_lands_while_it_runs() {
         "{refused:?}"
     );
     assert_eq!(store.get_branch(main.id).await.unwrap().head, Some(landed));
+}
+
+async fn is_waiting_for_a_lock(store: &PgStore) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock')",
+    )
+    .fetch_one(store.read_pool())
+    .await
+    .unwrap()
+}
+
+type BoxedWrite =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send>>;
+
+#[tokio::test]
+async fn test_schema_changes_lock_the_branches_before_the_dataset() {
+    let store = std::sync::Arc::new(setup().await);
+    let ds = create_test_dataset(&store).await;
+    let main = create_test_branch(&store, ds.id, "main").await;
+    let grant = store.ensure_id_writable(ds.id, &W).await.unwrap();
+    let road = Subtype {
+        code: 1,
+        name: "road".into(),
+        default_values: Default::default(),
+        domain_assignments: Default::default(),
+    };
+    let track = Subtype {
+        code: 2,
+        name: "track".into(),
+        ..road.clone()
+    };
+    let add_subtype = |subtype: Subtype, is_default: bool| {
+        let (store, grant) = (store.clone(), grant.clone());
+        async move {
+            let input = SubtypeInput {
+                subtype_field: "kind",
+                subtype: &subtype,
+                is_default,
+            };
+            store.create_subtype(&grant, &input).await
+        }
+    };
+    add_subtype(road, true).await.unwrap();
+    let removed = add_subtype(track.clone(), false).await.unwrap();
+    let removed = store.ensure_id_writable(removed, &W).await.unwrap();
+    let constraint: AttributeRuleDefinition = serde_json::from_value(json!({
+        "name": "any", "rule_type": "constraint", "trigger_event": "insert",
+        "expression": "true", "error_message": "never"}))
+    .unwrap();
+    let schema: DatasetSchema = serde_json::from_value(json!({
+        "dataset_id": ds.id, "fields": [], "geometry_rules": {}}))
+    .unwrap();
+
+    let track = add_subtype(track, false);
+    let (deleting, setting, constraining) = (store.clone(), store.clone(), store.clone());
+    let writes: Vec<(&str, BoxedWrite)> = vec![
+        (
+            "delete_subtype",
+            Box::pin(async move { deleting.delete_subtype(&removed).await }),
+        ),
+        (
+            "create_subtype",
+            Box::pin(async move { track.await.map(drop) }),
+        ),
+        (
+            "set_dataset_schema",
+            Box::pin(async move { setting.set_dataset_schema(&schema).await }),
+        ),
+        (
+            "create_attribute_rule",
+            Box::pin(async move {
+                constraining
+                    .create_attribute_rule(&grant, &constraint)
+                    .await
+                    .map(drop)
+            }),
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (name, write) in writes {
+        let mut commit = store.read_pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM branches WHERE id = $1 FOR UPDATE")
+            .bind(main.id)
+            .fetch_one(&mut *commit)
+            .await
+            .unwrap();
+        let write = tokio::spawn(write);
+        while !is_waiting_for_a_lock(&store).await && !write.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if write.is_finished() {
+            problems.push(format!("{name} took no branch lock"));
+        }
+        let dataset_lock = sqlx::query("SELECT 1 FROM datasets WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(ds.id)
+            .fetch_one(&mut *commit)
+            .await;
+        if dataset_lock.is_err() {
+            problems.push(format!("{name} locked the dataset before the branches"));
+        }
+        commit.rollback().await.unwrap();
+        write.await.unwrap().unwrap();
+    }
+    assert!(problems.is_empty(), "{problems:?}");
 }
 
 #[tokio::test]

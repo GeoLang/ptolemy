@@ -9,16 +9,15 @@ use ptolemy_core::schema::{Domain, DomainConstraint, DomainFieldType, FieldType,
 
 use super::{Context, Outcome, wrong_arguments};
 use crate::ArcadeError;
-use crate::value::{Feature, FeatureClass, Geometry, Value, keys_match, lock, to_text};
+use crate::value::{Feature, FeatureClass, Geometry, Value, keys_match, lock, parse_json, to_text};
 
-pub fn call(name: &str, arguments: &[Value], context: &Context) -> Outcome {
-    let _ = context;
+pub fn call(name: &str, arguments: &[Value], context: &mut Context) -> Outcome {
     Some(match name {
         "expects" => match arguments.first() {
             Some(_) => Ok(Value::Null),
             None => return wrong_arguments("Expects", "a Feature and field names"),
         },
-        "feature" => construct(arguments),
+        "feature" => construct(arguments, context),
         "domain" => match arguments {
             [Value::Feature(feature), Value::Text(field)] => domain(feature, field, None),
             _ => return wrong_arguments("Domain", "a Feature and a field name"),
@@ -39,7 +38,7 @@ pub fn call(name: &str, arguments: &[Value], context: &Context) -> Outcome {
         "subtypename" => match arguments {
             [Value::Feature(feature)] => {
                 feature_subtype(feature, None).map(|subtype| match subtype {
-                    Some(subtype) => Value::text(&subtype.name),
+                    Some(subtype) => Value::text(subtype.name.as_str()),
                     None => Value::Null,
                 })
             }
@@ -162,7 +161,7 @@ fn domain_dictionary(domain: &Domain) -> Value {
                 .iter()
                 .map(|coded| {
                     Value::dictionary(vec![
-                        ("name".to_string(), Value::text(&coded.name)),
+                        ("name".to_string(), Value::text(coded.name.as_str())),
                         ("code".to_string(), Value::from_json(&coded.code)),
                     ])
                 })
@@ -189,7 +188,7 @@ fn domain_dictionary(domain: &Domain) -> Value {
     };
     let mut entries = vec![
         ("type".to_string(), Value::text(kind)),
-        ("name".to_string(), Value::text(&domain.name)),
+        ("name".to_string(), Value::text(domain.name.as_str())),
         (
             "dataType".to_string(),
             Value::text(esri_domain_type(domain.field_type)),
@@ -262,7 +261,7 @@ fn domain_name(arguments: &[Value]) -> Result<Value, ArcadeError> {
     Ok(coded_values(&lookup)?
         .iter()
         .find(|coded| code_matches(&coded.code, &code))
-        .map(|coded| Value::text(&coded.name))
+        .map(|coded| Value::text(coded.name.as_str()))
         .unwrap_or(Value::Null))
 }
 
@@ -305,7 +304,7 @@ fn schema(feature: &Feature) -> Result<Value, ArcadeError> {
                 .as_deref()
                 .and_then(|name| class.domains.iter().find(|domain| domain.name == name));
             Value::dictionary(vec![
-                ("name".to_string(), Value::text(&field.name)),
+                ("name".to_string(), Value::text(field.name.as_str())),
                 (
                     "alias".to_string(),
                     Value::text(field.alias.as_deref().unwrap_or(&field.name)),
@@ -347,13 +346,16 @@ fn subtypes(feature: &Feature) -> Value {
         .iter()
         .map(|subtype| {
             Value::dictionary(vec![
-                ("name".to_string(), Value::text(&subtype.name)),
+                ("name".to_string(), Value::text(subtype.name.as_str())),
                 ("code".to_string(), Value::Number(f64::from(subtype.code))),
             ])
         })
         .collect();
     Value::dictionary(vec![
-        ("subtypeField".to_string(), Value::text(&subtypes.field)),
+        (
+            "subtypeField".to_string(),
+            Value::text(subtypes.field.as_str()),
+        ),
         ("subtypes".to_string(), Value::array(items)),
     ])
 }
@@ -404,12 +406,11 @@ fn from_dictionary(value: &Value) -> Result<Value, ArcadeError> {
     new_feature(&geometry, attributes_of(&attributes)?)
 }
 
-fn construct(arguments: &[Value]) -> Result<Value, ArcadeError> {
+fn construct(arguments: &[Value], context: &mut Context) -> Result<Value, ArcadeError> {
     match arguments {
         [Value::Feature(feature)] => Ok(Value::Feature(Arc::new(Feature::clone(feature)))),
         [Value::Text(json)] => {
-            let parsed: serde_json::Value = serde_json::from_str(json)
-                .map_err(|e| ArcadeError::new(format!("Feature cannot read the JSON: {e}")))?;
+            let parsed = parse_json("Feature", json, &mut context.memory)?;
             from_dictionary(&Value::from_json(&parsed))
         }
         [dictionary @ Value::Dictionary(_)] => from_dictionary(dictionary),
@@ -423,7 +424,7 @@ fn construct(arguments: &[Value]) -> Result<Value, ArcadeError> {
                 let Value::Text(key) = &pair[0] else {
                     return Err(ArcadeError::new("Feature attribute names are text"));
                 };
-                attributes.push((key.clone(), pair[1].clone()));
+                attributes.push((key.to_string(), pair[1].clone()));
             }
             new_feature(geometry, attributes)
         }

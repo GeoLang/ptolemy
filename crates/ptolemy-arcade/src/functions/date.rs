@@ -22,7 +22,7 @@ fn within_supported_years(value: Value) -> Result<Value, ArcadeError> {
     Ok(value)
 }
 
-pub fn call(name: &str, arguments: &[Value], context: &Context) -> Outcome {
+pub fn call(name: &str, arguments: &[Value], context: &mut Context) -> Outcome {
     let result = match name {
         "date" => construct_date(arguments, context),
         "dateadd" => date_add(arguments),
@@ -312,7 +312,7 @@ fn date_add(arguments: &[Value]) -> Result<Value, ArcadeError> {
         }
         Value::DateOnly(date) => {
             let split = split_amount(amount, unit)?;
-            let days = whole((split.milliseconds / Unit::Days.milliseconds()).trunc())
+            let days = whole((split.milliseconds / Unit::Days.milliseconds()).floor())
                 .ok_or_else(out_of_range)?;
             add_months(*date, split.months)
                 .and_then(|shifted| shifted.checked_add(Duration::days(days)))

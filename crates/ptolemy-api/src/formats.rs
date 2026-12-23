@@ -458,6 +458,11 @@ fn exported_csv_feature(record: &csv::StringRecord) -> Result<CsvFeature, String
 }
 
 fn csv_value(text: &str) -> serde_json::Value {
+    if let Ok(integer) = text.parse::<i64>()
+        && integer.to_string() == text
+    {
+        return integer.into();
+    }
     let shortest = match text.contains('.') {
         true => text.trim_end_matches('0').trim_end_matches('.'),
         false => text,
@@ -611,8 +616,7 @@ async fn transform_crs(
     Path(_branch_id): Path<Uuid>,
     Json(req): Json<TransformRequest>,
 ) -> Result<Json<serde_json::Value>, FormatError> {
-    let wkb =
-        hex::decode(&req.geometry_wkb_hex).map_err(|_| FormatError::Bad("invalid hex".into()))?;
+    let wkb = crate::geometry_from_hex(&req.geometry_wkb_hex).map_err(FormatError::Bad)?;
     let row = sqlx::query(
         "SELECT ST_AsGeoJSON(ST_Transform(ST_GeomFromWKB($1, $2), $3))::jsonb as geojson,
                 ST_AsHexEWKB(ST_Transform(ST_GeomFromWKB($1, $2), $3)) as wkb_hex",
@@ -750,7 +754,13 @@ mod tests {
             assert_eq!(csv_value(text), serde_json::json!(text), "{text}");
         }
         for (text, number) in [
-            ("10", 10.0),
+            ("10", 10),
+            ("-3", -3),
+            ("9007199254740993", 9007199254740993_i64),
+        ] {
+            assert_eq!(csv_value(text), serde_json::json!(number), "{text}");
+        }
+        for (text, number) in [
             ("-0.25", -0.25),
             ("1.50", 1.5),
             ("3.00", 3.0),

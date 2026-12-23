@@ -41,6 +41,20 @@ impl Projection {
         convert(&self.into_storage, wkb)
     }
 
+    pub fn crs_coordinate(
+        &self,
+        longitude: f64,
+        latitude: f64,
+    ) -> Result<(f64, f64), projicio_core::Error> {
+        self.into_crs
+            .convert(Coord3d {
+                x: longitude,
+                y: latitude,
+                z: 0.0,
+            })
+            .map(|point| (point.x, point.y))
+    }
+
     pub fn storage_coordinate(&self, x: f64, y: f64) -> Result<(f64, f64), projicio_core::Error> {
         self.into_storage
             .convert(Coord3d { x, y, z: 0.0 })

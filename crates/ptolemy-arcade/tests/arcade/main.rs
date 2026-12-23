@@ -9,6 +9,7 @@ mod dictionary;
 mod feature;
 mod geometry;
 mod language;
+mod limits;
 mod logical;
 mod math;
 mod text;

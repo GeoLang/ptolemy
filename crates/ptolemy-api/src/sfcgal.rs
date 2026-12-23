@@ -170,8 +170,7 @@ async fn minkowski_sum(
     Json(req): Json<MinkowskiRequest>,
 ) -> Result<Json<serde_json::Value>, SfcgalError> {
     require_sfcgal(&store).await?;
-    let wkb = hex::decode(&req.buffer_geometry_wkb_hex)
-        .map_err(|_| SfcgalError::Bad("invalid hex".into()))?;
+    let wkb = crate::geometry_from_hex(&req.buffer_geometry_wkb_hex).map_err(SfcgalError::Bad)?;
     let (external, source) = store.features_source_at(branch_id, "$2").await?;
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ST_AsGeoJSON(ST_MinkowskiSum(geometry, ST_GeomFromWKB($3, 4326)))::jsonb as geojson

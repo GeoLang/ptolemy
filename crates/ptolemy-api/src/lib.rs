@@ -67,6 +67,12 @@ pub use oidc::OidcConfig;
 
 pub type AppState = Arc<PgStore>;
 
+fn geometry_from_hex(encoded: &str) -> Result<Vec<u8>, String> {
+    let wkb = hex::decode(encoded).map_err(|_| "invalid hex")?;
+    ptolemy_core::geoconvert::wkb_shape(&wkb).map_err(|e| e.to_string())?;
+    Ok(wkb)
+}
+
 /// What a redacted `token` value reads as in a trace.
 const REDACTED: &str = "REDACTED";
 

@@ -9,6 +9,56 @@ All notable changes to this project will be documented in this file.
 - 2026-12-23: `POST /api/v1/commits` commits to several branches in one
   transaction, all or none. Each branch has an `expected_head`, and a branch with
   a newer commit answers 409.
+- 2026-12-23: `POST /api/v1/branches/{id}/parcels/split` and `/parcels/merge`
+  cut or join parcels in their native CRS and commit the result in one
+  changeset, with `source_parcel_ids` recording the old parcels.
+
+### Changed
+
+- 2026-12-23: `/features/{id}/related` finds related features by comparing key
+  fields, on the branch in `branch_id`, which is now required. Arcade uses the
+  same code.
+- 2026-12-23: a relationship class takes `origin_primary_key`, and a `mapping`
+  dataset for many-to-many. Migration 054 drops `relationship_records` and its
+  routes, and indexes feature properties.
+- 2026-12-23: a relationship class with a dataset the caller cannot read is left
+  out of the class list, and creating or deleting one needs write on all its
+  datasets.
+- 2026-12-23: a covering topology rule needs a write grant on both datasets,
+  and a writer of either can delete it.
+- 2026-12-23: a merge runs no attribute rules or subtype defaults on features
+  the target already has.
+- 2026-12-23: any edit of a calculated field that is not editable is refused,
+  whichever fields trigger its rule. A merge accepts such a field from either
+  side, and a conflict resolution cannot set it by hand.
+- 2026-12-23: a subtype that a topology rule names cannot be deleted.
+- 2026-12-23: a feature attachment upload takes a 32 MiB body, where the limit
+  was 2 MB.
+
+### Fixed
+
+- 2026-12-23: a geometry with collections nested more than 32 deep is refused.
+  It aborted the process.
+- 2026-12-23: an attribute rule can no longer stop the server. An expression
+  that keeps more than 64 MiB of values, nests calls and expressions deeper
+  than 1000 levels, or is written deeper than 100 levels is refused with an
+  error that names the limit.
+- 2026-12-23: planar Arcade functions given a unit convert from the unit of
+  the CRS. `Area($feature, "acres")` in EPSG:2263 divided square feet by
+  square metres per acre. Geographic CRSs are recognised from their
+  definition, not their code.
+- 2026-12-23: Arcade `Filter`, `OrderBy` and the spatial functions after `Top`
+  read only the rows `Top` keeps.
+- 2026-12-23: Arcade `Sort` no longer panics on NaN or mixed values,
+  `Centroid` of an Array is the mean of its points, `DateAdd` rounds the days
+  of a DateOnly down, area unit code 109402 is the acre, and `NaN` is a
+  constant.
+- 2026-12-23: a refusal no longer shows ids of a dataset the caller cannot
+  read.
+- 2026-12-23: CSV, GeoPackage and Shapefile imports keep whole numbers as
+  integers.
+- 2026-12-23: the gap left by a polygon that closes a ring is reported.
+- 2026-12-23: a deadlock between schema changes and commits.
 
 ## [0.4.0] - 2026-12-22
 

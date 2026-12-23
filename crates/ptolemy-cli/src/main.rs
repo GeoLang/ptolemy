@@ -755,6 +755,14 @@ fn features_to_geojson(features: &[ptolemy_core::Feature]) -> anyhow::Result<ser
     }))
 }
 
+fn dbase_number(number: f64) -> serde_json::Value {
+    // dbase numeric columns of whole numbers are read as f64, which is exact up to 2^53
+    if number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
+        return json!(number as i64);
+    }
+    json!(number)
+}
+
 /// Import features from a Shapefile (.shp).
 /// Reads the .shp and its companion .dbf for attributes.
 fn parse_shapefile_to_ops(path: &std::path::Path) -> anyhow::Result<ParsedFeatures> {
@@ -774,9 +782,7 @@ fn parse_shapefile_to_ops(path: &std::path::Path) -> anyhow::Result<ParsedFeatur
         for (name, value) in record.into_iter() {
             let json_val = match value {
                 FieldValue::Character(Some(s)) => serde_json::Value::String(s),
-                FieldValue::Numeric(Some(n)) => {
-                    serde_json::Value::Number(serde_json::Number::from_f64(n).unwrap_or(0.into()))
-                }
+                FieldValue::Numeric(Some(n)) => dbase_number(n),
                 FieldValue::Float(Some(f)) => serde_json::Value::Number(
                     serde_json::Number::from_f64(f as f64).unwrap_or(0.into()),
                 ),
@@ -949,12 +955,12 @@ fn parse_geopackage_to_ops(path: &std::path::Path) -> anyhow::Result<ParsedFeatu
                 // Try to extract as different types
                 if let Ok(v) = row.get::<_, String>(i) {
                     properties.insert(name.clone(), serde_json::Value::String(v));
-                } else if let Ok(v) = row.get::<_, f64>(i) {
-                    if let Some(n) = serde_json::Number::from_f64(v) {
-                        properties.insert(name.clone(), serde_json::Value::Number(n));
-                    }
                 } else if let Ok(v) = row.get::<_, i64>(i) {
                     properties.insert(name.clone(), json!(v));
+                } else if let Ok(v) = row.get::<_, f64>(i)
+                    && let Some(n) = serde_json::Number::from_f64(v)
+                {
+                    properties.insert(name.clone(), serde_json::Value::Number(n));
                 }
             }
         }
@@ -1488,6 +1494,55 @@ mod tests {
 
         assert_eq!(parsed.skipped_without_geometry, 1);
         assert_eq!(geometries_after_import_and_export(parsed), [lines]);
+    }
+
+    #[test]
+    fn geopackage_integer_and_real_columns_keep_their_types() {
+        let point = json!({"type": "Point", "coordinates": [1.0, 2.0]});
+        let file = exported_geopackage(&[feature_with(geojson_to_wkb(&point).unwrap())]);
+        rusqlite::Connection::open(&file.0)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE features ADD COLUMN lanes INTEGER;
+                 ALTER TABLE features ADD COLUMN width REAL;
+                 UPDATE features SET lanes = 2, width = 3.5;",
+            )
+            .unwrap();
+
+        let parsed = parse_geopackage_to_ops(&file.0).unwrap();
+
+        let [DiffOp::Insert { properties, .. }] = &parsed.ops[..] else {
+            panic!("Expected one insert");
+        };
+        assert_eq!(properties["lanes"], json!(2));
+        assert_eq!(properties["width"], json!(3.5));
+    }
+
+    #[test]
+    fn shapefile_whole_numbers_are_integers() {
+        use shapefile::dbase::{FieldValue, Record, TableWriterBuilder};
+        let folder = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("roads.shp");
+        let table = TableWriterBuilder::new()
+            .add_numeric_field("lanes".try_into().unwrap(), 10, 0)
+            .add_numeric_field("width".try_into().unwrap(), 10, 2);
+        let mut record = Record::default();
+        record.insert("lanes".into(), FieldValue::Numeric(Some(2.0)));
+        record.insert("width".into(), FieldValue::Numeric(Some(2.5)));
+        let mut writer = shapefile::Writer::from_path(&path, table).unwrap();
+        writer
+            .write_shape_and_record(&shapefile::Point::new(1.0, 2.0), &record)
+            .unwrap();
+        drop(writer);
+
+        let parsed = parse_shapefile_to_ops(&path).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        let [DiffOp::Insert { properties, .. }] = &parsed.ops[..] else {
+            panic!("Expected one insert");
+        };
+        assert_eq!(*properties, json!({"lanes": 2, "width": 2.5}));
     }
 
     #[test]

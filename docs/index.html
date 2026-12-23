@@ -285,10 +285,10 @@
 <div class="card">
 <h3>Relationship Classes</h3>
 <ul>
-<li>Simple and composite relationships</li>
+<li>One-to-many by key fields, many-to-many through a mapping dataset</li>
 <li>Forward/backward label navigation at <code>/api/v1/features/{id}/related</code></li>
 <li>Cross-dataset feature linking</li>
-<li>Cardinality is a stored column. Nothing checks a record against it</li>
+<li>Cardinality and the composite flag are stored columns. Nothing checks the features against the cardinality, and deleting an origin deletes nothing related</li>
 </ul>
 </div>
 <div class="card">

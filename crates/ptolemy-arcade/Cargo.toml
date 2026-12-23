@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 getrandom.workspace = true
+projicio-core.workspace = true
 ptolemy-core = { path = "../ptolemy-core" }
 serde_json.workspace = true
+stacker = "0.1"
 time.workspace = true
 uuid.workspace = true
 

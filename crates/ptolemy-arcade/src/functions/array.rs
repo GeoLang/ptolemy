@@ -6,21 +6,19 @@ use super::{Context, Outcome, wrong_arguments};
 use crate::ArcadeError;
 use crate::value::{ArrayRef, Value, lock, number_text, strictly_equal, to_number};
 
-pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
+pub fn call(name: &str, arguments: &[Value], context: &mut Context) -> Outcome {
     Some(match (name, arguments) {
         ("array", [] | [Value::Null]) => Ok(Value::array(Vec::new())),
         ("array", [Value::Array(items)] | [Value::Array(items), Value::Boolean(false)]) => {
             Ok(Value::array(lock(items).clone()))
         }
-        ("array", [items @ Value::Array(_), Value::Boolean(true)]) => {
-            deep_copy(items, &mut Vec::new())
-        }
+        ("array", [items @ Value::Array(_), Value::Boolean(true)]) => items.detached(),
         ("array", [Value::Array(_), _]) => {
             return wrong_arguments("Array", "an Array and an optional Boolean");
         }
         ("array", [length, fill @ ..]) if fill.len() <= 1 => {
             let fill = fill.first().unwrap_or(&Value::Null);
-            count_argument("Array", length).map(|length| Value::array(vec![fill.clone(); length]))
+            array_of(length, fill, context)
         }
         ("array", _) => {
             return wrong_arguments(
@@ -59,24 +57,17 @@ pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
                 .map_or(-1.0, |position| position as f64),
         )),
         ("indexof", _) => return wrong_arguments("IndexOf", "an Array and a value"),
-        ("insert", [Value::Array(items), index, value]) => insert(items, index, value),
+        ("insert", [Value::Array(items), index, value]) => insert(items, index, value, context),
         ("insert", _) => return wrong_arguments("Insert", "an Array, an index and a value"),
         ("pop", [Value::Array(items)]) => lock(items)
             .pop()
             .ok_or_else(|| ArcadeError::new("Pop of an empty Array")),
         ("pop", _) => return wrong_arguments("Pop", "one Array"),
-        ("push", [Value::Array(items), value]) => {
-            let mut items = lock(items);
-            items.push(value.clone());
-            Ok(Value::Number(items.len() as f64))
-        }
+        ("push", [Value::Array(items), value]) => push(items, value, context),
         ("push", _) => return wrong_arguments("Push", "an Array and a value"),
         ("resize", [Value::Array(items), size, fill @ ..]) if fill.len() <= 1 => {
             let fill = fill.first().unwrap_or(&Value::Null);
-            count_argument("Resize", size).map(|size| {
-                lock(items).resize(size, fill.clone());
-                Value::Null
-            })
+            resize(items, size, fill, context)
         }
         ("resize", _) => {
             return wrong_arguments("Resize", "an Array, a size and an optional value");
@@ -89,7 +80,7 @@ pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
         ("slice", _) => {
             return wrong_arguments("Slice", "an Array and optional start and end indices");
         }
-        ("splice", values) => Ok(splice(values)),
+        ("splice", values) => splice(values, context),
         ("top", [Value::Array(items), count]) => count_argument("Top", count)
             .map(|count| Value::array(lock(items).iter().take(count).cloned().collect())),
         ("top", _) => return wrong_arguments("Top", "an Array and a number of items"),
@@ -97,38 +88,30 @@ pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
     })
 }
 
-pub(super) fn deep_copy(value: &Value, enclosing: &mut Vec<Value>) -> Result<Value, ArcadeError> {
-    if !matches!(value, Value::Array(_) | Value::Dictionary(_)) {
-        return Ok(value.clone());
-    }
-    if enclosing.iter().any(|open| strictly_equal(open, value)) {
-        return Err(ArcadeError::new(format!(
-            "a deep copy cannot include an {} that contains itself",
-            value.type_name()
-        )));
-    }
-    enclosing.push(value.clone());
-    let copy = match value {
-        Value::Array(items) => {
-            let items = lock(items).clone();
-            let copied = items
-                .iter()
-                .map(|item| deep_copy(item, enclosing))
-                .collect::<Result<_, _>>()?;
-            Value::array(copied)
-        }
-        Value::Dictionary(dictionary) => {
-            let entries = lock(dictionary).entries().to_vec();
-            let copied = entries
-                .into_iter()
-                .map(|(key, item)| Ok((key, deep_copy(&item, enclosing)?)))
-                .collect::<Result<_, ArcadeError>>()?;
-            Value::dictionary(copied)
-        }
-        other => other.clone(),
-    };
-    enclosing.pop();
-    Ok(copy)
+fn array_of(length: &Value, fill: &Value, context: &mut Context) -> Result<Value, ArcadeError> {
+    let length = count_argument("Array", length)?;
+    context.memory.charge_items(length)?;
+    Ok(Value::array(vec![fill.clone(); length]))
+}
+
+fn push(items: &ArrayRef, value: &Value, context: &mut Context) -> Result<Value, ArcadeError> {
+    context.memory.charge_items(1)?;
+    let mut items = lock(items);
+    items.push(value.clone());
+    Ok(Value::Number(items.len() as f64))
+}
+
+fn resize(
+    items: &ArrayRef,
+    size: &Value,
+    fill: &Value,
+    context: &mut Context,
+) -> Result<Value, ArcadeError> {
+    let size = count_argument("Resize", size)?;
+    let added = size.saturating_sub(lock(items).len());
+    context.memory.charge_items(added)?;
+    lock(items).resize(size, fill.clone());
+    Ok(Value::Null)
 }
 
 pub(super) fn element_index(index: i64, length: usize) -> Option<usize> {
@@ -175,8 +158,14 @@ fn erase(items: &ArrayRef, index: &Value) -> Result<Value, ArcadeError> {
     Ok(Value::Null)
 }
 
-fn insert(items: &ArrayRef, index: &Value, value: &Value) -> Result<Value, ArcadeError> {
+fn insert(
+    items: &ArrayRef,
+    index: &Value,
+    value: &Value,
+    context: &mut Context,
+) -> Result<Value, ArcadeError> {
     let index = whole_number("Insert", index)?;
+    context.memory.charge_items(1)?;
     let mut items = lock(items);
     let length = items.len() as i64;
     let position = if index < 0 { length + index } else { index };
@@ -208,7 +197,15 @@ fn slice(items: &ArrayRef, bounds: &[Value]) -> Result<Value, ArcadeError> {
     Ok(Value::array(items[start..end.max(start)].to_vec()))
 }
 
-fn splice(values: &[Value]) -> Value {
+fn splice(values: &[Value], context: &mut Context) -> Result<Value, ArcadeError> {
+    let length = values
+        .iter()
+        .map(|value| match value {
+            Value::Array(items) => lock(items).len(),
+            _ => 1,
+        })
+        .sum();
+    context.memory.charge_items(length)?;
     let mut joined = Vec::new();
     for value in values {
         match value {
@@ -216,5 +213,5 @@ fn splice(values: &[Value]) -> Value {
             other => joined.push(other.clone()),
         }
     }
-    Value::array(joined)
+    Ok(Value::array(joined))
 }

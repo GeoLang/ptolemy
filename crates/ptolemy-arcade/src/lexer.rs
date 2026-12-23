@@ -3,7 +3,7 @@
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
 use crate::ParseError;
-use crate::syntax::Position;
+use crate::syntax::{MAX_SOURCE_NESTING, Position, source_too_deep};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplateChunk {
@@ -39,6 +39,7 @@ struct Lexer {
     index: usize,
     line: usize,
     column: usize,
+    open_templates: usize,
 }
 
 pub fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
@@ -47,6 +48,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
         index: 0,
         line: 1,
         column: 1,
+        open_templates: 0,
     };
     lexer.tokens(false)
 }
@@ -297,7 +299,12 @@ impl Lexer {
                     if !text.is_empty() {
                         chunks.push(TemplateChunk::Text(std::mem::take(&mut text)));
                     }
+                    self.open_templates += 1;
+                    if self.open_templates > MAX_SOURCE_NESTING {
+                        return Err(self.error(source_too_deep()));
+                    }
                     let mut tokens = self.tokens(true)?;
+                    self.open_templates -= 1;
                     tokens.push(Token {
                         kind: TokenKind::End,
                         position: self.position(),

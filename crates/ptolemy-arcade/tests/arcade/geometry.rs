@@ -339,6 +339,141 @@ async fn planar_units_refuse_a_geographic_spatial_reference() {
     );
 }
 
+fn line_in(reference: &str) -> String {
+    format!("Polyline({{paths: [[[0, 0], [30, 40]]], spatialReference: {reference}}})")
+}
+
+async fn number_asked(source: &str, answer: f64) -> f64 {
+    match asked(source, Answer::Number(answer)).await.0 {
+        Value::Number(n) => n,
+        other => panic!("{source} gave {other:?}"),
+    }
+}
+
+const US_FOOT: f64 = 1200.0 / 3937.0;
+const FOOT_WKT: &str = r#"'PROJCS["feet",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-75],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["foot",0.3048]]'"#;
+
+#[tokio::test]
+async fn planar_units_convert_from_the_unit_of_the_spatial_reference() {
+    for (reference, metres) in [
+        ("{wkid: 2263}".to_string(), US_FOOT),
+        ("{wkid: 3857}".to_string(), 1.0),
+        ("{wkid: 102100}".to_string(), 1.0),
+        // projected codes among the geographic 4000s
+        ("{wkid: 4647}".to_string(), 1.0),
+        ("{wkid: 4547}".to_string(), 1.0),
+        (format!("{{wkt: {FOOT_WKT}}}"), 0.3048),
+    ] {
+        let line = line_in(&reference);
+        for (source, answer, expected) in [
+            (format!("Length({line})"), 50.0, 50.0),
+            (format!("Length({line}, 'meters')"), 50.0, 50.0 * metres),
+            (
+                format!("Distance({line}, {line}, 'kilometers')"),
+                50.0,
+                0.05 * metres,
+            ),
+        ] {
+            let got = number_asked(&source, answer).await;
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "{source} {got} not {expected}"
+            );
+        }
+        for source in [
+            format!("Buffer({line}, 10, 'meters')"),
+            format!("Densify({line}, 10, 'meters')"),
+            format!("Generalize({line}, 10, false, 'meters')"),
+        ] {
+            let (_, query) = asked(&source, Answer::Null).await;
+            let Bind::Number(length) = query.binds[1] else {
+                panic!("{:?}", query.binds);
+            };
+            assert!((length - 10.0 / metres).abs() < 1e-9, "{source} {length}");
+        }
+    }
+    let square = SQUARE.replace("3857", "2263");
+    let acres = number_asked(&format!("Area({square}, 'acres')"), 500_000.0).await;
+    let expected = 500_000.0 * US_FOOT * US_FOOT / 4_046.856_422_4;
+    assert!((acres - expected).abs() < 1e-9, "{acres} not {expected}");
+}
+
+#[tokio::test]
+async fn planar_units_refuse_degrees_and_an_unknown_spatial_reference() {
+    // geographic codes outside the 4000s, and one of esri's
+    for wkid in [4326, 6318, 7844, 104_199] {
+        let line = line_in(&format!("{{wkid: {wkid}}}"));
+        let message = fails(&format!("Length({line}, 'meters')")).await;
+        assert!(message.contains("geographic"), "{wkid} {message}");
+    }
+    let line = line_in("{wkid: 999999}");
+    let message = fails(&format!("Length({line}, 'meters')")).await;
+    assert!(
+        message.contains("cannot read the spatial reference"),
+        "{message}"
+    );
+    let message = fails("Length(Polyline({paths: [[[0, 0], [3, 4]]]}), 'meters')").await;
+    assert!(message.contains("no spatial reference"), "{message}");
+}
+
+#[tokio::test]
+async fn acre_codes_are_the_international_acre_and_the_name_matches_it() {
+    let by_name = number_asked(&format!("Area({SQUARE}, 'acres')"), 20_000.0).await;
+    let by_code = number_asked(&format!("Area({SQUARE}, 109402)"), 20_000.0).await;
+    assert_eq!(by_name, by_code);
+    assert!((by_name - 20_000.0 / 4_046.856_422_4).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn the_geometric_centroid_of_an_array_is_the_mean_of_its_points() {
+    let points = "[Point({x: 0, y: 0}), Point({x: 0, y: 1}), Point({x: 1, y: 1})]";
+    let (_, query) = asked(&format!("Centroid({points})"), Answer::Null).await;
+    let Bind::PlanarGeometry(wkb) = &query.binds[0] else {
+        panic!("{:?}", query.binds);
+    };
+    assert_eq!(type_code(wkb), 4);
+    let (_, query) = asked(&format!("Centroid({points}, 'labelPoint')"), Answer::Null).await;
+    let Bind::PlanarGeometry(wkb) = &query.binds[0] else {
+        panic!("{:?}", query.binds);
+    };
+    assert_eq!(type_code(wkb), 3);
+}
+
+#[tokio::test]
+async fn densify_past_the_memory_limit_is_refused_before_the_geometry_is_made() {
+    let (result, queries) = evaluate_recording(&format!("Densify({LINE}, 1e-9)"), Vec::new()).await;
+    assert!(result.unwrap_err().message.contains("of memory"));
+    assert!(queries.is_empty());
+    let (result, queries) = evaluate_recording(
+        &format!("DensifyGeodetic({LINE}, 1e-9)"),
+        vec![Answer::Number(500.0)],
+    )
+    .await;
+    assert!(result.unwrap_err().message.contains("of memory"));
+    assert_eq!(
+        queries[0].select,
+        "ST_Length(ST_GeomFromWKB($1, 4326)::geography) + \
+         ST_Perimeter(ST_GeomFromWKB($1, 4326)::geography)"
+    );
+}
+
+#[tokio::test]
+async fn geometry_functions_past_the_memory_limit_are_refused() {
+    let wkt = "var w = 'aaaaaaaa'; for (var i = 0; i < 17; i++) { w += w }
+               var p = Multipoint({points: Array(1000, [1, 2]), spatialReference: {wkt: w}});";
+    assert!(
+        fails(&format!("{wkt} p.points"))
+            .await
+            .contains("of memory")
+    );
+    let many = "var p = Multipoint({points: Array(100000, [1, 2])});";
+    assert!(
+        fails(&format!("{many} Union(Array(1000, p))"))
+            .await
+            .contains("of memory")
+    );
+}
+
 #[tokio::test]
 async fn area_of_an_array_of_points_is_a_ring() {
     let (_, query) = asked(
@@ -492,11 +627,13 @@ async fn geodetic_buffer_and_densify_return_geodetic_geometry() {
     );
     assert_eq!(query.binds[1], Bind::Number(1000.0));
     assert_eq!(query.output, Output::GeodeticGeometry);
-    let (_, query) = asked(
+    let (result, queries) = evaluate_recording(
         &format!("DensifyGeodetic({LINE}, 50)"),
-        Answer::Geometry(wkb_of(LINE).await),
+        vec![Answer::Number(500.0), Answer::Geometry(wkb_of(LINE).await)],
     )
     .await;
+    result.unwrap();
+    let query = &queries[1];
     assert_eq!(
         query.select,
         "ST_AsBinary(ST_Segmentize(ST_GeomFromWKB($1, 4326)::geography, $2)::geometry)"

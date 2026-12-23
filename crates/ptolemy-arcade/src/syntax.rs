@@ -4,6 +4,12 @@
 
 use std::sync::Arc;
 
+pub const MAX_SOURCE_NESTING: usize = 100;
+
+pub fn source_too_deep() -> String {
+    format!("the expression nests deeper than {MAX_SOURCE_NESTING} levels")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     pub line: usize,
@@ -37,8 +43,7 @@ pub enum Statement {
     Var(Vec<(Name, Option<Expression>)>),
     Expression(Expression),
     If {
-        condition: Expression,
-        then: Box<Statement>,
+        branches: Vec<(Expression, Statement)>,
         otherwise: Option<Box<Statement>>,
     },
     Block(Vec<Statement>),
@@ -114,25 +119,31 @@ pub enum TemplatePart {
 
 #[derive(Debug, Clone)]
 pub enum Property {
-    Name(String),
+    Name(Arc<str>),
     Computed(Box<Expression>),
 }
 
+#[derive(Debug, Clone)]
+pub struct Access {
+    pub property: Property,
+    pub safe: bool,
+    pub position: Position,
+}
+
+// operators of one precedence and member accesses are lists, so a long line of them does not nest
 #[derive(Debug, Clone)]
 pub enum Expression {
     Null,
     Boolean(bool),
     Number(f64),
-    Text(String),
+    Text(Arc<str>),
     Template(Vec<TemplatePart>),
     Array(Vec<Expression>),
     Dictionary(Vec<(String, Expression)>),
     Identifier(Name, Position),
     Member {
         object: Box<Expression>,
-        property: Property,
-        safe: bool,
-        position: Position,
+        path: Vec<Access>,
     },
     Call {
         callee: Name,
@@ -144,14 +155,12 @@ pub enum Expression {
         operand: Box<Expression>,
     },
     Binary {
-        operator: BinaryOperator,
-        left: Box<Expression>,
-        right: Box<Expression>,
+        first: Box<Expression>,
+        rest: Vec<(BinaryOperator, Expression)>,
     },
     Logical {
         operator: LogicalOperator,
-        left: Box<Expression>,
-        right: Box<Expression>,
+        operands: Vec<Expression>,
     },
     Assign {
         target: Box<Expression>,

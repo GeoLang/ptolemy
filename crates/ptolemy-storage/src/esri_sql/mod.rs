@@ -144,6 +144,7 @@ pub enum Bind {
     /// Feature ids, which no client sends: see `oids_by_feature` in the ArcGIS facade.
     Uuids(Vec<Uuid>),
     Wkb(Vec<u8>),
+    JsonValues(Vec<Value>),
 }
 
 /// The branch as `$1` and then each filter's value in the order the filters were
@@ -163,6 +164,7 @@ pub fn bound<'q>(
             Bind::Texts(v) => query.bind(v.clone()),
             Bind::Uuids(v) => query.bind(v.clone()),
             Bind::Wkb(v) => query.bind(v.clone()),
+            Bind::JsonValues(v) => query.bind(v.clone()),
         };
     }
     query

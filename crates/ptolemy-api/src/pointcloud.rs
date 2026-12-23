@@ -191,8 +191,8 @@ async fn add_patch(
     store
         .ensure_dataset_writable(dataset_id, &actor.writer())
         .await?;
-    let wkb =
-        hex::decode(&req.bounds_wkb_hex).map_err(|_| PcError::Bad("invalid bounds hex".into()))?;
+    let wkb = crate::geometry_from_hex(&req.bounds_wkb_hex)
+        .map_err(|e| PcError::Bad(format!("bounds: {e}")))?;
     let patch_data =
         hex::decode(&req.patch_hex).map_err(|_| PcError::Bad("invalid patch hex".into()))?;
     require_pointcloud(&store).await?;
@@ -299,7 +299,7 @@ async fn elevation_profile(
     Path(catalog_id): Path<Uuid>,
     Json(req): Json<ProfileRequest>,
 ) -> Result<Json<serde_json::Value>, PcError> {
-    let wkb = hex::decode(&req.line_wkb_hex).map_err(|_| PcError::Bad("invalid hex".into()))?;
+    let wkb = crate::geometry_from_hex(&req.line_wkb_hex).map_err(PcError::Bad)?;
     require_pointcloud(&store).await?;
     // Query real elevation from point cloud patches along the line
     let rows = sqlx::query(

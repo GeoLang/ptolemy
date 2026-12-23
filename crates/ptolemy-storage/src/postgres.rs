@@ -15,9 +15,10 @@ use crate::quota::{UserQuotas, lock_user_quota, quota_refusal};
 use crate::topology::lock_commit_branches;
 use crate::workspace::{effective_project_role_sql, parse_effective_role};
 use crate::write_rules::{
-    DOMAIN_COLUMNS, LockedBranch, OpenChangeset, apply_operations, check_branch_features,
-    check_stored_features, dataset_write_rules, domain_from_row, load_dataset_schema,
-    open_changeset, stored_features_conflict, stored_value_error,
+    DOMAIN_COLUMNS, LockedBranch, OpenChangeset, WriteContext, apply_operations,
+    check_branch_features, check_stored_features, dataset_write_rules, domain_from_row,
+    load_dataset_schema, lock_dataset_branches, open_changeset, stored_features_conflict,
+    stored_value_error,
 };
 use ptolemy_core::Feature;
 use ptolemy_core::branch::Branch;
@@ -118,6 +119,17 @@ fn latest_cte(columns: &str) -> String {
 /// query that binds the branch somewhere other than `$1` passes its own
 /// placeholder; it is a caller-side constant, never request data.
 pub fn branch_features_subquery(branch_expr: &str) -> String {
+    live_features_subquery(branch_expr, "")
+}
+
+pub(crate) fn branch_features_among(branch_expr: &str, feature_ids_sql: &str) -> String {
+    live_features_subquery(
+        branch_expr,
+        &format!("WHERE fv.feature_id = ANY(ARRAY({feature_ids_sql}))"),
+    )
+}
+
+fn live_features_subquery(branch_expr: &str, version_filter: &str) -> String {
     format!(
         "(WITH RECURSIVE chain AS (
               SELECT c.id, c.parent_id FROM changesets c
@@ -133,6 +145,7 @@ pub fn branch_features_subquery(branch_expr: &str) -> String {
                      fv.geometry, fv.properties, fv.created_at,
                      fv.valid_from, fv.valid_to, fv.native_geometry, fv.native_crs_wkt
                 FROM feature_versions fv JOIN chain ch ON fv.changeset_id = ch.id
+               {version_filter}
                ORDER BY fv.feature_id, fv.created_at DESC, fv.id DESC
           )
           SELECT id, version_id, {branch_expr}::uuid AS branch_id, dataset_id, geometry,
@@ -882,8 +895,8 @@ impl PgStore {
     /// name resolves here: a dataset, a branch, a changeset, a merge request, a
     /// feature, a raster catalog or tile, a point cloud catalog or patch, an
     /// attachment, a network, an LRS route, a symbology or label rule, a domain,
-    /// a subtype, an attribute rule, a trajectory, a webhook, a relationship
-    /// class or a relationship record.
+    /// a subtype, an attribute rule, a trajectory, a webhook or a relationship
+    /// class.
     ///
     /// An id kind missing from this query answers 404 on every route that names it,
     /// so a new dataset-owned table belongs here at the same time as its route.
@@ -906,15 +919,6 @@ impl PgStore {
                  UNION ALL SELECT id, dataset_id FROM merge_requests WHERE id = ANY($1)
                  UNION ALL SELECT feature_id, dataset_id FROM feature_versions
                             WHERE feature_id = ANY($1)
-                 -- features of an external table have no feature_versions row
-                 UNION ALL SELECT rr.origin_feature_id, rc.origin_dataset_id
-                             FROM relationship_records rr
-                             JOIN relationship_classes rc ON rc.id = rr.relationship_class_id
-                            WHERE rr.origin_feature_id = ANY($1)
-                 UNION ALL SELECT rr.destination_feature_id, rc.destination_dataset_id
-                             FROM relationship_records rr
-                             JOIN relationship_classes rc ON rc.id = rr.relationship_class_id
-                            WHERE rr.destination_feature_id = ANY($1)
                  UNION ALL SELECT id, dataset_id FROM raster_catalogs WHERE id = ANY($1)
                  UNION ALL SELECT rt.id, rc.dataset_id FROM raster_tiles rt
                              JOIN raster_catalogs rc ON rc.id = rt.catalog_id
@@ -943,14 +947,11 @@ impl PgStore {
                             WHERE e.id = ANY($1)
                  UNION ALL SELECT id, dataset_id FROM trajectories WHERE id = ANY($1)
                  UNION ALL SELECT id, dataset_id FROM webhooks WHERE id = ANY($1)
-                 -- a relationship class spans two datasets, and both of them have
-                 -- to be readable, so both go in the result
-                 UNION ALL SELECT id, unnest(ARRAY[origin_dataset_id, destination_dataset_id])
+                 -- a relationship class spans two or three datasets, and all of them
+                 -- have to be readable, so all go in the result
+                 UNION ALL SELECT id, unnest(array_remove(ARRAY[origin_dataset_id,
+                                      destination_dataset_id, mapping_dataset_id], NULL))
                              FROM relationship_classes WHERE id = ANY($1)
-                 UNION ALL SELECT rr.id, unnest(ARRAY[rc.origin_dataset_id, rc.destination_dataset_id])
-                             FROM relationship_records rr
-                             JOIN relationship_classes rc ON rc.id = rr.relationship_class_id
-                            WHERE rr.id = ANY($1)
              )
              -- ANY(ARRAY(...)) rather than a join to owners: the join makes the
              -- planner seq-scan every dataset and hash-join, 16ms against 1.3ms
@@ -1002,8 +1003,8 @@ impl PgStore {
     ///
     /// A branch is returned as a branch, not as its dataset, so
     /// [`PgStore::ensure_branch_writable`] can apply the branch scope. A
-    /// relationship class spans two datasets and yields both, and the caller has
-    /// to be allowed on each.
+    /// relationship class yields its two datasets and its mapping dataset, and the
+    /// caller has to be allowed on each.
     ///
     /// Empty means the id names nothing this instance owns. There is nothing to
     /// check, and the write fails on its own foreign key.
@@ -1043,12 +1044,9 @@ impl PgStore {
                  UNION ALL SELECT NULL::uuid, dataset_id FROM webhooks WHERE id = $1
                  UNION ALL SELECT o.branch_id, b.dataset_id FROM rule_check_operations o
                              JOIN branches b ON b.id = o.branch_id WHERE o.check_id = $1
-                 UNION ALL SELECT NULL::uuid, unnest(ARRAY[origin_dataset_id, destination_dataset_id])
+                 UNION ALL SELECT NULL::uuid, unnest(array_remove(ARRAY[origin_dataset_id,
+                                      destination_dataset_id, mapping_dataset_id], NULL))
                              FROM relationship_classes WHERE id = $1
-                 UNION ALL SELECT NULL::uuid, unnest(ARRAY[rc.origin_dataset_id, rc.destination_dataset_id])
-                             FROM relationship_records rr
-                             JOIN relationship_classes rc ON rc.id = rr.relationship_class_id
-                            WHERE rr.id = $1
              ) owners",
         )
         .bind(id)
@@ -1325,8 +1323,12 @@ impl PgStore {
             operations,
         )
         .await?;
-        let violations =
-            apply_operations(tx, self, &changeset, operations, calculation_rules).await?;
+        let context = WriteContext {
+            writer,
+            merge_parent,
+            calculation_rules,
+        };
+        let violations = apply_operations(tx, self, &changeset, operations, context).await?;
         if !violations.is_empty() {
             return Err(StoreError::RuleViolations(violations));
         }
@@ -2487,6 +2489,7 @@ impl PgStore {
         let fields_json = serde_json::to_value(&schema.fields).unwrap();
         let rules_json = serde_json::to_value(&schema.geometry_rules).unwrap();
         let mut tx = self.pool.begin().await?;
+        lock_dataset_branches(&mut tx, schema.dataset_id).await?;
         let domains = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {DOMAIN_COLUMNS} FROM domains WHERE dataset_id = $1 FOR SHARE"
         )))

@@ -8,7 +8,8 @@ use std::fmt;
 use ptolemy_core::diff::DiffOp;
 use ptolemy_core::schema::{
     CodedValue, DatasetSchema, DatasetWriteRules, Domain, DomainConstraint, DomainFieldType,
-    ResolvedVersion, Subtype, Subtypes, ValidationError, VersionOperation, violation_lines,
+    ResolvedVersion, Subtype, Subtypes, ValidationError, VersionOperation, unreadable_geometry,
+    violation_lines,
 };
 use serde::Serialize;
 use sqlx::postgres::PgRow;
@@ -17,8 +18,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::attribute_rules::{
-    CalculationRules, ParentVersion, RuleRun, load_attribute_rules, native_from_columns,
+    CalculationRules, ParentVersion, RuleRun, SentProperties, load_attribute_rules,
+    native_from_columns,
 };
+use crate::permission::Writer;
 use crate::postgres::{
     PgStore, StoreError, branch_features_subquery, op_feature_id, parse_geometry_type,
 };
@@ -104,12 +107,19 @@ pub(crate) async fn open_changeset(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WriteContext<'a> {
+    pub writer: &'a Writer,
+    pub merge_parent: Option<Uuid>,
+    pub calculation_rules: CalculationRules,
+}
+
 pub(crate) async fn apply_operations(
     conn: &mut PgConnection,
     store: &PgStore,
     changeset: &OpenChangeset,
     operations: &[DiffOp],
-    calculation_rules: CalculationRules,
+    context: WriteContext<'_>,
 ) -> Result<Vec<ValidationError>, StoreError> {
     let rules = dataset_write_rules(conn, changeset.dataset_id).await?;
     let attribute_rules = load_attribute_rules(conn, changeset.dataset_id, &rules).await?;
@@ -127,29 +137,48 @@ pub(crate) async fn apply_operations(
     };
     for op in operations {
         let feature_id = op_feature_id(op);
-        let parent = match op {
-            DiffOp::Insert { .. } => None,
-            DiffOp::Update { .. } | DiffOp::Delete { .. } => {
-                parent_version(conn, changeset, feature_id).await?
-            }
+        let is_insert = matches!(op, DiffOp::Insert { .. });
+        let stored = if is_insert && context.merge_parent.is_none() {
+            None
+        } else {
+            stored_version(conn, changeset.changeset_id, feature_id).await?
         };
-        let mut version = resolve(changeset, op, parent.as_ref())?;
-        if version.operation == VersionOperation::Insert {
+        let mut version = resolve(changeset, op, stored.as_ref())?;
+        if let Some(violation) = unreadable_geometry(&version) {
+            violations.push(violation);
+            continue;
+        }
+        // PgStore::diff takes the newest version of a feature, so a merge writes the target's unchanged ones again
+        let rewritten_by_merge =
+            context.merge_parent.is_some() && is_stored_content(&version, stored.as_ref());
+        let parent = stored.filter(|_| !is_insert);
+        if version.operation == VersionOperation::Insert && !rewritten_by_merge {
             rules.apply_insert_defaults(&mut version.properties);
         }
-        if calculation_rules == CalculationRules::Run && !attribute_rules.is_empty() {
-            let sent_properties = match op {
-                DiffOp::Update { properties, .. } => properties.as_ref(),
-                DiffOp::Insert { .. } | DiffOp::Delete { .. } => None,
+        let runs_attribute_rules = !attribute_rules.is_empty() && !rewritten_by_merge;
+        if context.calculation_rules == CalculationRules::Run && runs_attribute_rules {
+            let merge_source = match context.merge_parent {
+                Some(source_head) => stored_version(conn, source_head, feature_id).await?,
+                None => None,
+            };
+            let sent = match op {
+                DiffOp::Update {
+                    properties: Some(values),
+                    ..
+                } => Some(SentProperties {
+                    values,
+                    merge_source: merge_source.as_ref(),
+                }),
+                _ => None,
             };
             violations.extend(
                 attribute_rules
-                    .calculate(conn, &run, &mut version, parent.as_ref(), sent_properties)
+                    .calculate(conn, &run, &mut version, parent.as_ref(), sent)
                     .await?,
             );
         }
         violations.extend(rules.check(&version));
-        if !attribute_rules.is_empty() {
+        if runs_attribute_rules {
             violations.extend(
                 attribute_rules
                     .constrain(conn, &run, &version, parent.as_ref())
@@ -171,13 +200,28 @@ pub(crate) async fn apply_operations(
         branch_id: changeset.branch_id,
         dataset_id: changeset.dataset_id,
     };
-    violations.extend(check_commit(conn, committed, &touched).await?);
+    violations.extend(check_commit(conn, committed, &touched, context.writer).await?);
     Ok(violations)
 }
 
-async fn parent_version(
+fn is_stored_content(version: &ResolvedVersion, stored: Option<&ParentVersion>) -> bool {
+    let live = stored.filter(|stored| !stored.deleted);
+    match (version.operation, live) {
+        (VersionOperation::Delete, live) => live.is_none(),
+        (_, None) => false,
+        (_, Some(live)) => {
+            version.geometry_wkb == live.geometry_wkb
+                && version.properties == live.properties
+                && version.native == live.native
+                && version.valid_from == live.valid_from
+                && version.valid_to == live.valid_to
+        }
+    }
+}
+
+async fn stored_version(
     conn: &mut PgConnection,
-    changeset: &OpenChangeset,
+    changeset_id: Uuid,
     feature_id: Uuid,
 ) -> Result<Option<ParentVersion>, StoreError> {
     // fill omitted fields from this branch's own chain, never other branches
@@ -189,14 +233,16 @@ async fn parent_version(
         )
         SELECT ST_AsBinary(fv.geometry) AS geometry, fv.properties,
                fv.valid_from, fv.valid_to, ST_AsBinary(fv.native_geometry) AS native_geometry,
-               ST_SRID(fv.native_geometry) AS native_srid, fv.native_crs_wkt
+               ST_SRID(fv.native_geometry) AS native_srid, fv.native_crs_wkt,
+               EXISTS (SELECT 1 FROM feature_versions d JOIN chain dc ON d.changeset_id = dc.id
+                       WHERE d.feature_id = $1 AND d.operation = 'delete' AND d.id > fv.id) AS deleted
         FROM feature_versions fv
         JOIN chain ch ON fv.changeset_id = ch.id
         WHERE fv.feature_id = $1 AND fv.operation != 'delete'
         ORDER BY fv.id DESC LIMIT 1",
     )
     .bind(feature_id)
-    .bind(changeset.changeset_id)
+    .bind(changeset_id)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(row.map(|row| ParentVersion {
@@ -204,6 +250,7 @@ async fn parent_version(
         properties: row.get("properties"),
         valid_from: row.get("valid_from"),
         valid_to: row.get("valid_to"),
+        deleted: row.get("deleted"),
         native: native_from_columns(
             row.get("native_geometry"),
             row.get("native_srid"),
@@ -489,15 +536,24 @@ pub(crate) async fn check_branch_features(
         .collect())
 }
 
+pub(crate) async fn lock_dataset_branches(
+    conn: &mut PgConnection,
+    dataset_id: Uuid,
+) -> Result<Vec<Uuid>, StoreError> {
+    // commits lock branches first, then the dataset row through the foreign key of feature_versions
+    Ok(
+        sqlx::query_scalar("SELECT id FROM branches WHERE dataset_id = $1 ORDER BY id FOR UPDATE")
+            .bind(dataset_id)
+            .fetch_all(&mut *conn)
+            .await?,
+    )
+}
+
 pub(crate) async fn check_stored_features(
     conn: &mut PgConnection,
     dataset_id: Uuid,
 ) -> Result<Vec<BranchViolation>, StoreError> {
-    let branch_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM branches WHERE dataset_id = $1 ORDER BY id FOR UPDATE")
-            .bind(dataset_id)
-            .fetch_all(&mut *conn)
-            .await?;
+    let branch_ids = lock_dataset_branches(conn, dataset_id).await?;
     let rules = dataset_write_rules(conn, dataset_id).await?;
     let mut violations = Vec::new();
     for branch_id in branch_ids {
@@ -612,7 +668,11 @@ impl PgStore {
         Ok(())
     }
 
-    pub async fn run_rule_check(&self, check_id: Uuid) -> Result<Vec<BranchViolation>, StoreError> {
+    pub async fn run_rule_check(
+        &self,
+        check_id: Uuid,
+        writer: &Writer,
+    ) -> Result<Vec<BranchViolation>, StoreError> {
         let mut tx = self.pool.begin().await?;
         let check = sqlx::query(
             "SELECT created_by, skip_calculation_rules FROM rule_checks WHERE id = $1 FOR UPDATE",
@@ -653,6 +713,11 @@ impl PgStore {
         .bind(&branch_ids)
         .fetch_all(&mut *tx)
         .await?;
+        let context = WriteContext {
+            writer,
+            merge_parent: None,
+            calculation_rules,
+        };
         let mut violations = Vec::new();
         for (branch_id, operations) in &edits {
             let row = locked
@@ -678,7 +743,7 @@ impl PgStore {
             )
             .await?;
             for violation in
-                apply_operations(&mut tx, self, &changeset, operations, calculation_rules).await?
+                apply_operations(&mut tx, self, &changeset, operations, context).await?
             {
                 violations.push(BranchViolation {
                     branch_id: *branch_id,
@@ -715,7 +780,9 @@ impl PgStore {
                 )));
             }
             for branch_id in branches {
-                for violation in check_rule(&mut tx, &rule, branch_id, Scope::Branch).await? {
+                for violation in
+                    check_rule(&mut tx, &rule, branch_id, Scope::Branch, writer).await?
+                {
                     violations.push(BranchViolation {
                         branch_id,
                         violation,

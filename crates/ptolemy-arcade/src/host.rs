@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::value::{Feature, FeatureSetQuery, FeatureSetSource, WhereTerm};
+use crate::value::{Feature, FeatureSetQuery, FeatureSetSource, SpatialReference};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bind {
@@ -54,15 +54,14 @@ pub enum Statistic {
     Variance,
 }
 
-#[derive(Debug, Clone)]
-pub struct RelatedRows {
-    pub source: Arc<FeatureSetSource>,
-    pub filter: WhereTerm,
-}
-
 const NO_FEATURE_SETS: &str = "FeatureSets cannot be read here";
 
 pub trait Host: Send {
+    // the CRS of planar binds
+    fn spatial_reference(&self) -> Option<SpatialReference> {
+        None
+    }
+
     fn run_geometry_query(
         &mut self,
         query: GeometryQuery,
@@ -80,7 +79,7 @@ pub trait Host: Send {
         &mut self,
         feature: &Feature,
         relationship: &str,
-    ) -> impl Future<Output = Result<RelatedRows, String>> + Send {
+    ) -> impl Future<Output = Result<Arc<FeatureSetSource>, String>> + Send {
         let _ = (feature, relationship);
         async { Err(NO_FEATURE_SETS.to_string()) }
     }

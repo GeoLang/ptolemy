@@ -214,6 +214,10 @@ async fn date_add_on_a_date_only_adds_whole_days() {
     );
     assert_eq!(
         gives("DateAdd(DateOnly(2023, 5, 4), -36, 'hours')").await,
+        "2023-06-02"
+    );
+    assert_eq!(
+        gives("DateAdd(DateOnly(2023, 5, 4), -12, 'hours')").await,
         "2023-06-03"
     );
     assert_eq!(

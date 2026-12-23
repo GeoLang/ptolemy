@@ -8,12 +8,15 @@
 //! so the encoding stays identical across stores.
 
 use crate::DataStoreError;
-use geozero::{CoordDimensions, GeomProcessor, ToJson, ToWkb};
+use geozero::error::GeozeroError;
+use geozero::{CoordDimensions, GeomProcessor, GeozeroGeometry, ToJson, ToWkb};
 use serde_json::Value;
 
 /// Convert standard WKB to a GeoJSON geometry value.
 pub fn wkb_to_geojson(wkb: &[u8]) -> Result<Value, DataStoreError> {
-    let json = geozero::wkb::Wkb(wkb)
+    let wkb = geozero::wkb::Wkb(wkb);
+    geometry_shape(&wkb)?;
+    let json = wkb
         .to_json()
         .map_err(|e| DataStoreError::Internal(format!("wkb to geojson: {e}")))?;
     serde_json::from_str(&json).map_err(|e| DataStoreError::Internal(format!("parse geojson: {e}")))
@@ -22,7 +25,9 @@ pub fn wkb_to_geojson(wkb: &[u8]) -> Result<Value, DataStoreError> {
 /// Convert a GeoJSON geometry value to standard WKB (2d).
 pub fn geojson_to_wkb(geom: &Value) -> Result<Vec<u8>, DataStoreError> {
     let s = geom.to_string();
-    geozero::geojson::GeoJson(&s)
+    let geojson = geozero::geojson::GeoJson(&s);
+    geometry_shape(&geojson)?;
+    geojson
         .to_wkb(CoordDimensions::xy())
         .map_err(|e| DataStoreError::Internal(format!("geojson to wkb: {e}")))
 }
@@ -81,9 +86,28 @@ pub struct WkbShape {
     pub bbox: Option<[f64; 4]>,
 }
 
-pub fn wkb_shape(wkb: &[u8]) -> Result<WkbShape, DataStoreError> {
-    use geozero::GeozeroGeometry;
+// geozero and copy_geometry call themselves once per nested collection, and serde_json reads 128 levels, two per collection
+const MAX_NESTED_COLLECTIONS: usize = 32;
+
+fn nested_too_deep() -> String {
+    format!("geometry collections are nested more than {MAX_NESTED_COLLECTIONS} deep")
+}
+
+pub fn geometry_shape(geometry: &impl GeozeroGeometry) -> Result<WkbShape, DataStoreError> {
     let mut processor = ShapeProcessor::default();
+    geometry
+        .process_geom(&mut processor)
+        .map_err(|e| DataStoreError::Internal(format!("read geometry: {e}")))?;
+    Ok(WkbShape {
+        kind: processor.kind,
+        vertex_count: processor.vertex_count,
+        bbox: processor
+            .min_x
+            .map(|min_x| [min_x, processor.min_y, processor.max_x, processor.max_y]),
+    })
+}
+
+pub fn wkb_shape(wkb: &[u8]) -> Result<WkbShape, DataStoreError> {
     let type_id = wkb
         .get(1..5)
         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
@@ -96,25 +120,18 @@ pub fn wkb_shape(wkb: &[u8]) -> Result<WkbShape, DataStoreError> {
         });
     // postgis reads EWKB wherever it reads WKB, and EWKB marks Z, M and SRID in the top three bits
     let ewkb = type_id.is_some_and(|type_id| type_id & 0xE000_0000 != 0);
-    let read = if ewkb {
-        geozero::wkb::Ewkb(wkb).process_geom(&mut processor)
+    if ewkb {
+        geometry_shape(&geozero::wkb::Ewkb(wkb))
     } else {
-        geozero::wkb::Wkb(wkb).process_geom(&mut processor)
-    };
-    read.map_err(|e| DataStoreError::Internal(format!("read wkb: {e}")))?;
-    Ok(WkbShape {
-        kind: processor.kind,
-        vertex_count: processor.vertex_count,
-        bbox: processor
-            .min_x
-            .map(|min_x| [min_x, processor.min_y, processor.max_x, processor.max_y]),
-    })
+        geometry_shape(&geozero::wkb::Wkb(wkb))
+    }
 }
 
 #[derive(Default)]
 struct ShapeProcessor {
     kind: Option<WkbKind>,
     kind_seen: bool,
+    open_collections: usize,
     vertex_count: usize,
     min_x: Option<f64>,
     min_y: f64,
@@ -195,6 +212,14 @@ impl GeomProcessor for ShapeProcessor {
         _idx: usize,
     ) -> geozero::error::Result<()> {
         self.begin(Some(WkbKind::GeometryCollection));
+        self.open_collections += 1;
+        if self.open_collections > MAX_NESTED_COLLECTIONS {
+            return Err(GeozeroError::Geometry(nested_too_deep()));
+        }
+        Ok(())
+    }
+    fn geometrycollection_end(&mut self, _idx: usize) -> geozero::error::Result<()> {
+        self.open_collections -= 1;
         Ok(())
     }
     fn circularstring_begin(&mut self, _size: usize, _idx: usize) -> geozero::error::Result<()> {
@@ -241,7 +266,7 @@ pub fn map_wkb_coordinates(
     map: &mut impl FnMut(f64, f64) -> Result<(f64, f64), String>,
 ) -> Result<Vec<u8>, DataStoreError> {
     let mut out = Vec::with_capacity(wkb.len());
-    let rest = copy_geometry(wkb, &mut out, map)?;
+    let rest = copy_geometry(wkb, 0, &mut out, map)?;
     if !rest.is_empty() {
         return Err(DataStoreError::Internal(format!(
             "wkb has {} bytes after its geometry",
@@ -253,9 +278,14 @@ pub fn map_wkb_coordinates(
 
 fn copy_geometry<'a>(
     wkb: &'a [u8],
+    depth: usize,
     out: &mut Vec<u8>,
     map: &mut impl FnMut(f64, f64) -> Result<(f64, f64), String>,
 ) -> Result<&'a [u8], DataStoreError> {
+    // parts of a multi geometry in the innermost collection are one level deeper than its members
+    if depth > MAX_NESTED_COLLECTIONS + 1 {
+        return Err(DataStoreError::Internal(nested_too_deep()));
+    }
     let (&byte_order, rest) = wkb.split_first().ok_or_else(short_wkb)?;
     let little_endian = match byte_order {
         0 => false,
@@ -295,7 +325,7 @@ fn copy_geometry<'a>(
             let (parts, mut rest) = read_u32(rest, little_endian)?;
             write_u32(out, parts, little_endian);
             for _ in 0..parts {
-                rest = copy_geometry(rest, out, map)?;
+                rest = copy_geometry(rest, depth + 1, out, map)?;
             }
             Ok(rest)
         }

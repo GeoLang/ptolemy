@@ -8,8 +8,8 @@ use super::{Context, feature, takes};
 use crate::ArcadeError;
 use crate::host::{Host, Statistic};
 use crate::value::{
-    Feature, FeatureSet, FeatureSetQuery, FeatureSetSource, SpatialFilter, SpatialRelation, Value,
-    WhereTerm, lock,
+    Feature, FeatureSet, FeatureSetQuery, FeatureSetSource, LimitedRows, SpatialFilter,
+    SpatialRelation, Value, WhereTerm, lock,
 };
 
 pub const FEATURE_SET: &[&str] = &[
@@ -55,7 +55,7 @@ pub fn handles(name: &str, arguments: &[Value]) -> bool {
 pub async fn call<H: Host>(
     name: &str,
     arguments: &[Value],
-    context: &Context,
+    context: &mut Context,
     host: &mut H,
 ) -> Result<Value, ArcadeError> {
     match name {
@@ -82,6 +82,7 @@ impl FeatureSetQuery {
     pub fn every_feature(source: Arc<FeatureSetSource>) -> FeatureSetQuery {
         FeatureSetQuery {
             source,
+            limited: Vec::new(),
             filters: Vec::new(),
             spatial_filters: Vec::new(),
             order: None,
@@ -111,10 +112,30 @@ fn read_query<'a>(name: &str, value: &'a Value) -> Result<&'a FeatureSetQuery, A
     }
 }
 
-fn narrowed(query: &FeatureSetQuery, change: impl FnOnce(&mut FeatureSetQuery)) -> Value {
+// postgres parses each limited query inside the next one
+const MAX_LIMITED_QUERIES: usize = 32;
+
+fn selected(
+    query: &FeatureSetQuery,
+    change: impl FnOnce(&mut FeatureSetQuery),
+) -> Result<Value, ArcadeError> {
     let mut query = query.clone();
+    if let Some(limit) = query.limit.take() {
+        if query.limited.len() == MAX_LIMITED_QUERIES {
+            return Err(ArcadeError::new(format!(
+                "a FeatureSet is filtered or ordered after Top more than {MAX_LIMITED_QUERIES} \
+                 times"
+            )));
+        }
+        query.limited.push(LimitedRows {
+            filters: std::mem::take(&mut query.filters),
+            spatial_filters: std::mem::take(&mut query.spatial_filters),
+            order: query.order.clone(),
+            limit,
+        });
+    }
     change(&mut query);
-    set_value(query)
+    Ok(set_value(query))
 }
 
 struct ReadOptions {
@@ -130,7 +151,7 @@ fn read_options(name: &str, rest: &[Value]) -> Result<ReadOptions, ArcadeError> 
             let mut names = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    Value::Text(text) => names.push(text),
+                    Value::Text(text) => names.push(text.to_string()),
                     other => {
                         return Err(ArcadeError::new(format!(
                             "{name}'s field names are Text, not a {}",
@@ -205,13 +226,11 @@ async fn by_relationship<H: Host>(arguments: &[Value], host: &mut H) -> Result<V
         return Err(takes("FeatureSetByRelationshipName", expected));
     }
     let options = read_options("FeatureSetByRelationshipName", rest)?;
-    let related = host
+    let source = host
         .related_rows(feature, name)
         .await
         .map_err(ArcadeError::new)?;
-    let mut query = opened(related.source, options);
-    query.filters.push(related.filter);
-    Ok(set_value(query))
+    Ok(set_value(opened(source, options)))
 }
 
 pub fn variable_names(clause: &str) -> Vec<String> {
@@ -235,12 +254,12 @@ pub fn filter(arguments: &[Value], variables: Vec<(String, Value)>) -> Result<Va
         return Err(takes("Filter", "a FeatureSet and an SQL-92 condition"));
     };
     let query = read_query("Filter", set)?;
-    Ok(narrowed(query, |query| {
+    selected(query, |query| {
         query.filters.push(WhereTerm::Sql {
-            clause: clause.clone(),
+            clause: clause.to_string(),
             variables,
         })
-    }))
+    })
 }
 
 fn filter_by_subtype_code(arguments: &[Value]) -> Result<Value, ArcadeError> {
@@ -255,12 +274,12 @@ fn filter_by_subtype_code(arguments: &[Value]) -> Result<Value, ArcadeError> {
         Some(subtypes) => subtypes.field.clone(),
         None => return Err(ArcadeError::new("the FeatureSet's dataset has no subtypes")),
     };
-    Ok(narrowed(query, |query| {
+    selected(query, |query| {
         query.filters.push(WhereTerm::Equals {
             field,
             value: Value::Number(*code),
         })
-    }))
+    })
 }
 
 fn order_by(arguments: &[Value]) -> Result<Value, ArcadeError> {
@@ -268,7 +287,7 @@ fn order_by(arguments: &[Value]) -> Result<Value, ArcadeError> {
         return Err(takes("OrderBy", "a FeatureSet and an order clause"));
     };
     let query = read_query("OrderBy", set)?;
-    Ok(narrowed(query, |query| query.order = Some(clause.clone())))
+    selected(query, |query| query.order = Some(clause.to_string()))
 }
 
 fn top(arguments: &[Value]) -> Result<Value, ArcadeError> {
@@ -282,8 +301,9 @@ fn top(arguments: &[Value]) -> Result<Value, ArcadeError> {
     }
     let count = *count as u64;
     Ok(match &**set {
-        FeatureSet::Query(query) => narrowed(query, |query| {
-            query.limit = Some(query.limit.map_or(count, |limit| limit.min(count)))
+        FeatureSet::Query(query) => set_value(FeatureSetQuery {
+            limit: Some(query.limit.map_or(count, |limit| limit.min(count))),
+            ..query.clone()
         }),
         FeatureSet::DistinctRows(rows) => Value::FeatureSet(Arc::new(FeatureSet::DistinctRows(
             rows.iter().take(count as usize).cloned().collect(),
@@ -347,11 +367,11 @@ async fn count<H: Host>(arguments: &[Value], host: &mut H) -> Result<Value, Arca
 
 fn field_names(name: &str, value: &Value) -> Result<Vec<String>, ArcadeError> {
     match value {
-        Value::Text(field) => Ok(vec![field.clone()]),
+        Value::Text(field) => Ok(vec![field.to_string()]),
         Value::Array(items) => lock(items)
             .iter()
             .map(|item| match item {
-                Value::Text(field) => Ok(field.clone()),
+                Value::Text(field) => Ok(field.to_string()),
                 other => Err(ArcadeError::new(format!(
                     "{name} takes field names, not a {}",
                     other.type_name()
@@ -442,17 +462,17 @@ fn spatial(name: &str, arguments: &[Value], set_at: SetAt) -> Result<Value, Arca
         }
     };
     let query = read_query(name, set)?;
-    Ok(narrowed(query, |query| {
+    selected(query, |query| {
         query
             .spatial_filters
             .push(SpatialFilter { relation, geometry })
-    }))
+    })
 }
 
 fn class_function(
     name: &str,
     arguments: &[Value],
-    context: &Context,
+    context: &mut Context,
 ) -> Result<Value, ArcadeError> {
     let Some((set, rest)) = arguments.split_first() else {
         return Err(takes(name, "a FeatureSet"));

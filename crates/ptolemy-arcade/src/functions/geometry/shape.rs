@@ -41,6 +41,19 @@ impl Shape {
         }
     }
 
+    pub fn length(&self) -> f64 {
+        let paths: Vec<&Path> = match &self.parts {
+            Parts::Point(_) | Parts::Multipoint(_) => Vec::new(),
+            Parts::Polyline(paths) => paths.iter().collect(),
+            Parts::Polygon(polygons) => polygons.iter().flatten().collect(),
+        };
+        paths
+            .iter()
+            .flat_map(|path| path.windows(2))
+            .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
+            .sum()
+    }
+
     pub fn bounds(&self) -> Option<[f64; 4]> {
         let vertices = self.vertices();
         let first = vertices.first()?;

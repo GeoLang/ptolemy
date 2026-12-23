@@ -31,16 +31,18 @@ use uuid::Uuid;
 
 use crate::{AppState, auth::Actor, workspace::require_project_role};
 
-/// A draped overlay is a screen-sized bitmap, well past axum's 2 MB default for
+/// A field photo and a draped overlay are both well past axum's 2 MB default for
 /// a JSON body, and base64 adds a third again on top of it. The same ceiling the
 /// ArcGIS facade gives an attachment upload.
-const MAX_PROJECT_UPLOAD_BODY: usize = 32 * 1024 * 1024;
+const MAX_UPLOAD_BODY: usize = 32 * 1024 * 1024;
 
 pub fn attachment_routes() -> Router<AppState> {
     Router::new()
         .route(
             "/branches/{branch_id}/features/{feature_id}/attachments",
-            get(list_attachments).post(upload_attachment),
+            get(list_attachments)
+                .post(upload_attachment)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
         )
         .route(
             "/datasets/{dataset_id}/attachments",
@@ -50,7 +52,7 @@ pub fn attachment_routes() -> Router<AppState> {
             "/projects/{project_id}/attachments",
             get(list_project_attachments)
                 .post(upload_project_attachment)
-                .layer(DefaultBodyLimit::max(MAX_PROJECT_UPLOAD_BODY)),
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
         )
         .route(
             "/projects/{project_id}/attachments/{id}",

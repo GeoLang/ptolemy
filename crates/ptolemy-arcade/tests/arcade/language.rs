@@ -246,7 +246,8 @@ async fn iif_when_and_decode_evaluate_only_the_picked_branch() {
 }
 
 #[tokio::test]
-async fn infinity_and_pi_are_constants() {
+async fn infinity_nan_and_pi_are_constants() {
+    assert_eq!(gives("IsNan(NaN)").await, "true");
     assert_eq!(gives("Infinity > 1e308").await, "true");
     assert_eq!(gives("Round(PI, 4)").await, "3.1416");
 }

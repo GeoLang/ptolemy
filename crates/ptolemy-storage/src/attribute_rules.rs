@@ -27,7 +27,8 @@ use crate::crs::Projection;
 use crate::grant::WriteGrant;
 use crate::postgres::{PgStore, StoreError, branch_features_subquery};
 use crate::write_rules::{
-    BranchViolation, dataset_write_rules, stored_features_conflict, stored_value_error,
+    BranchViolation, dataset_write_rules, lock_dataset_branches, stored_features_conflict,
+    stored_value_error,
 };
 
 mod batch;
@@ -281,6 +282,7 @@ impl PgStore {
         let dataset_id = grant.id();
         let id = Uuid::now_v7();
         let mut tx = self.pool.begin().await?;
+        lock_dataset_branches(&mut tx, dataset_id).await?;
         write_rule_row(&mut tx, id, dataset_id, definition, RowWrite::Insert).await?;
         check_constraint_if_enabled(&mut tx, self, id, dataset_id, definition, program).await?;
         tx.commit().await?;
@@ -293,7 +295,9 @@ impl PgStore {
         patch: AttributeRulePatch,
     ) -> Result<(), StoreError> {
         let id = grant.id();
+        let dataset_id = self.attribute_rule(id).await?.dataset_id;
         let mut tx = self.pool.begin().await?;
+        lock_dataset_branches(&mut tx, dataset_id).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {ATTRIBUTE_RULE_COLUMNS} FROM attribute_rules WHERE id = $1 FOR UPDATE"
         )))
@@ -498,6 +502,13 @@ pub(crate) struct ParentVersion {
     pub valid_from: Option<OffsetDateTime>,
     pub valid_to: Option<OffsetDateTime>,
     pub native: Option<NativeGeometry>,
+    pub deleted: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SentProperties<'a> {
+    pub values: &'a Value,
+    pub merge_source: Option<&'a ParentVersion>,
 }
 
 pub(crate) fn native_from_columns(
@@ -634,11 +645,44 @@ fn property<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
         .map(|(_, value)| value)
 }
 
+fn same_value(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a.unwrap_or(&Value::Null), b.unwrap_or(&Value::Null)) {
+        // serde_json compares 12 and 12.0 as different
+        (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
+            a.as_f64() == b.as_f64()
+        }
+        (a, b) => a == b,
+    }
+}
+
 pub(crate) struct FeatureState<'a> {
     pub feature_id: Uuid,
     pub properties: &'a Value,
     pub geometry_wkb: Option<&'a [u8]>,
     pub native: Option<&'a NativeGeometry>,
+}
+
+fn edited_calculated_field(
+    rule: &LoadedRule,
+    parent: Option<&ParentVersion>,
+    sent: Option<SentProperties<'_>>,
+) -> Option<String> {
+    if rule.is_editable {
+        return None;
+    }
+    let field = rule.field_name.as_deref()?;
+    let sent = sent?;
+    let value = property(sent.values, field)?;
+    let is_held = [parent, sent.merge_source]
+        .into_iter()
+        .flatten()
+        .any(|held| same_value(Some(value), property(&held.properties, field)));
+    (!is_held).then(|| {
+        format!(
+            "'{field}' is calculated by rule '{}' and cannot be edited",
+            rule.name
+        )
+    })
 }
 
 impl DatasetAttributeRules {
@@ -709,9 +753,12 @@ impl DatasetAttributeRules {
             return false;
         }
         match (&rule.triggering_fields, operation, parent) {
-            (Some(fields), VersionOperation::Update, Some(parent)) => fields
-                .iter()
-                .any(|field| property(properties, field) != property(&parent.properties, field)),
+            (Some(fields), VersionOperation::Update, Some(parent)) => fields.iter().any(|field| {
+                !same_value(
+                    property(properties, field),
+                    property(&parent.properties, field),
+                )
+            }),
             _ => true,
         }
     }
@@ -744,6 +791,7 @@ impl DatasetAttributeRules {
             class: self.class.clone(),
             branch_id: run.branch_id,
             hidden_feature: run.hidden_feature,
+            related_keys: None,
         }));
         Globals::new(run.now)
             .with("$feature", feature)
@@ -810,7 +858,7 @@ impl DatasetAttributeRules {
         run: &RuleRun<'_>,
         version: &mut ResolvedVersion,
         parent: Option<&ParentVersion>,
-        sent_properties: Option<&Value>,
+        sent: Option<SentProperties<'_>>,
     ) -> Result<Vec<ValidationError>, StoreError> {
         let mut violations = Vec::new();
         for rule in self
@@ -819,13 +867,13 @@ impl DatasetAttributeRules {
             .filter(|rule| rule.rule_type == RuleType::Calculation)
         {
             let properties = Self::scope_properties(version, parent);
-            if !self.applies(rule, version.operation, properties, parent) {
-                continue;
-            }
-            if let Some(message) =
-                self.edited_calculated_field(rule, version, parent, sent_properties)
+            if self.in_subtypes(rule, properties)
+                && let Some(message) = edited_calculated_field(rule, parent, sent)
             {
                 violations.push(rule.violation(version.feature_id, message));
+                continue;
+            }
+            if !self.applies(rule, version.operation, properties, parent) {
                 continue;
             }
             let outcome = match self.evaluate_on(conn, rule, run, version, parent).await {
@@ -857,27 +905,6 @@ impl DatasetAttributeRules {
         let original = self.parent_feature(version.feature_id, parent)?;
         let globals = self.globals(run, edit_type(version.operation), feature, original);
         self.evaluate_rule(conn, rule, run, &globals).await
-    }
-
-    fn edited_calculated_field(
-        &self,
-        rule: &LoadedRule,
-        version: &ResolvedVersion,
-        parent: Option<&ParentVersion>,
-        sent_properties: Option<&Value>,
-    ) -> Option<String> {
-        if rule.is_editable || version.operation != VersionOperation::Update {
-            return None;
-        }
-        let field = rule.field_name.as_deref()?;
-        let sent = property(sent_properties?, field)?;
-        let before = parent.and_then(|parent| property(&parent.properties, field));
-        (Some(sent) != before).then(|| {
-            format!(
-                "'{field}' is calculated by rule '{}' and cannot be edited",
-                rule.name
-            )
-        })
     }
 
     fn apply_calculation(
@@ -1009,11 +1036,7 @@ async fn check_stored_features(
         (false, true) => VersionOperation::Insert,
         (false, false) => return Ok(Vec::new()),
     };
-    let branch_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM branches WHERE dataset_id = $1 ORDER BY id FOR UPDATE")
-            .bind(dataset_id)
-            .fetch_all(&mut *conn)
-            .await?;
+    let branch_ids = lock_dataset_branches(conn, dataset_id).await?;
     let write_rules = dataset_write_rules(conn, dataset_id).await?;
     let context = rule_context(conn, dataset_id, &write_rules, vec![rule]).await?;
     let Some(rule) = context.rules.first() else {

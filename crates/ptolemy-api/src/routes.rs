@@ -874,8 +874,9 @@ struct CheckResponse {
 async fn run_check(
     State(store): State<AppState>,
     Path(check_id): Path<Uuid>,
+    actor: Actor,
 ) -> Result<Json<CheckResponse>, AppError> {
-    let violations = store.run_rule_check(check_id).await?;
+    let violations = store.run_rule_check(check_id, &actor.writer()).await?;
     Ok(Json(CheckResponse { violations }))
 }
 

@@ -15,10 +15,12 @@ pub mod text;
 use time::OffsetDateTime;
 
 use crate::ArcadeError;
+use crate::memory::Memory;
 use crate::value::Value;
 
 pub struct Context {
     pub now: OffsetDateTime,
+    pub memory: Memory,
 }
 
 pub type Outcome = Option<Result<Value, ArcadeError>>;
@@ -192,7 +194,7 @@ pub fn is_supported(name: &str) -> bool {
     .any(|family| family.contains(&name))
 }
 
-pub fn call(name: &str, arguments: &[Value], context: &Context) -> Outcome {
+pub fn call(name: &str, arguments: &[Value], context: &mut Context) -> Outcome {
     let first = arguments.first();
     match (name, first) {
         ("count", Some(Value::Text(_))) => return text::call(name, arguments, context),

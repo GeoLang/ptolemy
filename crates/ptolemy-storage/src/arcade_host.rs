@@ -4,15 +4,18 @@
 
 use std::sync::Arc;
 
+use ptolemy_arcade::memory::{MEMORY_LIMIT_BYTES, over_memory_limit, read_feature_bytes};
 use ptolemy_arcade::value::{
-    Feature, FeatureClass, FeatureSetQuery, FeatureSetSource, SpatialRelation,
-    Value as ArcadeValue, WhereTerm, date_only_text, date_text, field_value, keys_match, time_text,
+    Feature, FeatureClass, FeatureSetQuery, FeatureSetSource, SpatialFilter, SpatialReference,
+    SpatialRelation, Value as ArcadeValue, WhereTerm, date_only_text, date_text, field_value,
+    keys_match, time_text,
 };
-use ptolemy_arcade::{Answer, Bind, GeometryQuery, Host, Output, RelatedRows, Statistic};
+use ptolemy_arcade::{Answer, Bind, GeometryQuery, Host, Output, Statistic};
 use ptolemy_core::external::ExternalSource;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
 use sqlx::{Connection, PgConnection, Row};
+use tokio_stream::StreamExt;
 use uuid::Uuid;
 
 use crate::attribute_rules::{
@@ -22,6 +25,10 @@ use crate::esri_sql::column::{Cell, Column, Out, Read, placeholder};
 use crate::esri_sql::where_clause::{self, Columns, Variable};
 use crate::esri_sql::{self as esri, Field, Kind, order_by, shown};
 use crate::postgres::branch_features_subquery;
+use crate::relationships::{
+    AskedBranch, RelatedDirection, main_branch_of, related_features_subquery,
+    relationship_classes_of,
+};
 use crate::write_rules::dataset_write_rules;
 
 pub(crate) struct ArcadeHost<'a> {
@@ -56,16 +63,13 @@ impl ArcadeHost<'_> {
                 class: rule_class.clone(),
                 branch_id: self.run.branch_id,
                 hidden_feature: self.run.hidden_feature,
+                related_keys: None,
             }));
         }
-        let main: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM branches WHERE dataset_id = $1 AND name = 'main'")
-                .bind(dataset_id)
-                .fetch_optional(&mut *self.conn)
-                .await
-                .map_err(|e| e.to_string())?;
-        let branch_id =
-            main.ok_or_else(|| format!("dataset '{title}' has no main branch to read"))?;
+        let branch_id = main_branch_of(self.conn, dataset_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("dataset '{title}' has no main branch to read"))?;
         let write_rules = dataset_write_rules(self.conn, dataset_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -76,6 +80,7 @@ impl ArcadeHost<'_> {
             class: Arc::new(feature_class(dataset_id, &write_rules, &crs)),
             branch_id,
             hidden_feature: None,
+            related_keys: None,
         }))
     }
 
@@ -87,22 +92,60 @@ impl ArcadeHost<'_> {
         next: &mut i32,
         binds: &mut Vec<esri::Bind>,
     ) -> Result<String, String> {
-        let source = match external {
-            Some(external) => external.features_subquery("$1", None),
-            None => branch_features_subquery("$1"),
+        let mut source = match (external, &query.source.related_keys) {
+            (Some(external), None) => external.features_subquery("$1", None),
+            (None, None) => branch_features_subquery("$1"),
+            (None, Some(keys)) => related_features_subquery("$1", keys, next, binds),
+            (Some(_), Some(_)) => {
+                return Err("an external dataset has no relationship classes".to_string());
+            }
         };
         let columns = DatasetColumns {
             class: &query.source.class,
         };
+        if let Some(hidden) = query.source.hidden_feature {
+            let place = placeholder(next, binds, esri::Bind::Uuids(vec![hidden]));
+            source = format!("(SELECT * FROM {source} s WHERE NOT (id = ANY({place}::uuid[])))");
+        }
+        // postgres applies LIMIT last, so whatever follows Top reads the limited rows
+        for rows in &query.limited {
+            let selection = Selection {
+                filters: &rows.filters,
+                spatial_filters: &rows.spatial_filters,
+                order: rows.order.as_deref(),
+            };
+            let rest = self.selection_sql(&selection, &columns, next, binds)?;
+            source = format!("(SELECT f.* FROM {source} f {rest} LIMIT {})", rows.limit);
+        }
+        let selection = Selection {
+            filters: &query.filters,
+            spatial_filters: &query.spatial_filters,
+            order: query.order.as_deref(),
+        };
+        let rest = self.selection_sql(&selection, &columns, next, binds)?;
+        let limit = query
+            .limit
+            .map(|limit| format!(" LIMIT {limit}"))
+            .unwrap_or_default();
+        Ok(format!("SELECT {select} FROM {source} f {rest}{limit}"))
+    }
+
+    fn selection_sql(
+        &self,
+        selection: &Selection<'_>,
+        columns: &DatasetColumns<'_>,
+        next: &mut i32,
+        binds: &mut Vec<esri::Bind>,
+    ) -> Result<String, String> {
         let mut predicates = Vec::new();
-        for term in &query.filters {
+        for term in selection.filters {
             predicates.push(match term {
                 WhereTerm::Sql { clause, variables } => {
                     let variables = variables
                         .iter()
                         .map(|(name, value)| Ok((name.clone(), variable(name, value)?)))
                         .collect::<Result<Vec<_>, String>>()?;
-                    where_clause::parse(clause, &columns, &variables)?.sql(next, binds)
+                    where_clause::parse(clause, columns, &variables)?.sql(next, binds)
                 }
                 WhereTerm::Equals { field, value } => {
                     let column = columns.column(field)?;
@@ -111,11 +154,7 @@ impl ArcadeHost<'_> {
                 }
             });
         }
-        if let Some(hidden) = query.source.hidden_feature {
-            let place = placeholder(next, binds, esri::Bind::Uuids(vec![hidden]));
-            predicates.push(format!("NOT (id = ANY({place}::uuid[]))"));
-        }
-        for filter in &query.spatial_filters {
+        for filter in selection.spatial_filters {
             let wkb = self.storage_wkb(filter.geometry.wkb.clone())?;
             let place = placeholder(next, binds, esri::Bind::Wkb(wkb));
             let shape = format!("ST_GeomFromWKB({place}, 4326)");
@@ -133,19 +172,13 @@ impl ArcadeHost<'_> {
             true => "TRUE".to_string(),
             false => predicates.join(" AND "),
         };
-        let order = match &query.order {
+        let order = match selection.order {
             Some(clause) => {
-                order_by::rows_sql(&order_by::parse(clause)?, &columns, "id", next, binds)?
+                order_by::rows_sql(&order_by::parse(clause)?, columns, "id", next, binds)?
             }
             None => "id".to_string(),
         };
-        let limit = query
-            .limit
-            .map(|limit| format!(" LIMIT {limit}"))
-            .unwrap_or_default();
-        Ok(format!(
-            "SELECT {select} FROM {source} f WHERE {condition} ORDER BY {order}{limit}"
-        ))
+        Ok(format!("WHERE {condition} ORDER BY {order}"))
     }
 
     async fn external(&self, query: &FeatureSetQuery) -> Result<Option<ExternalSource>, String> {
@@ -156,13 +189,14 @@ impl ArcadeHost<'_> {
             .map_err(|e| e.to_string())
     }
 
-    async fn fetch(
+    async fn fetch<T>(
         &mut self,
         query: &FeatureSetQuery,
         external: Option<&ExternalSource>,
         sql: &str,
         binds: &[esri::Bind],
-    ) -> Result<Vec<PgRow>, String> {
+        read: impl Fn(&PgRow) -> Result<ReadRow<T>, String>,
+    ) -> Result<Vec<T>, String> {
         let statement = esri::bound(sql, query.source.branch_id, binds);
         if external.is_some() {
             let pool = self
@@ -171,14 +205,11 @@ impl ArcadeHost<'_> {
                 .external_pool()
                 .await
                 .map_err(|e| e.to_string())?;
-            return statement.fetch_all(pool).await.map_err(|e| e.to_string());
+            return read_rows(statement.fetch(pool), read).await;
         }
         // postgres aborts the whole transaction on a failed statement
         let mut savepoint = self.conn.begin().await.map_err(|e| e.to_string())?;
-        let rows = statement
-            .fetch_all(&mut *savepoint)
-            .await
-            .map_err(|e| e.to_string())?;
+        let rows = read_rows(statement.fetch(&mut *savepoint), read).await?;
         savepoint.commit().await.map_err(|e| e.to_string())?;
         Ok(rows)
     }
@@ -190,51 +221,96 @@ impl ArcadeHost<'_> {
         sql: &str,
         binds: &[esri::Bind],
     ) -> Result<Option<f64>, String> {
-        let rows = self.fetch(query, external, sql, binds).await?;
-        let row = rows
-            .first()
-            .ok_or_else(|| "the aggregate answered no row".to_string())?;
-        row.try_get::<Option<f64>, _>(0).map_err(|e| e.to_string())
-    }
-
-    fn feature_of(&self, query: &FeatureSetQuery, row: &PgRow) -> Result<Feature, String> {
-        let class = &query.source.class;
-        let feature_id: Uuid = row.get("id");
-        let properties: Value = row.get("properties");
-        let attributes = properties
-            .as_object()
-            .map(|map| {
-                map.iter()
-                    .filter(|(key, _)| match &query.fields {
-                        Some(fields) => fields.iter().any(|field| keys_match(field, key)),
-                        None => true,
-                    })
-                    .map(|(key, json)| {
-                        let field = class.fields.iter().find(|f| keys_match(&f.name, key));
-                        (key.clone(), field_value(field, json))
-                    })
-                    .collect()
+        let rows = self
+            .fetch(query, external, sql, binds, |row| {
+                row.try_get::<Option<f64>, _>(0)
+                    .map(|value| ReadRow { value, bytes: 0 })
+                    .map_err(|e| e.to_string())
             })
-            .unwrap_or_default();
-        let geometry_wkb: Option<Vec<u8>> = row.get("geometry");
-        let native = native_from_columns(
-            row.get("native_geometry"),
-            row.get("native_srid"),
-            row.get("native_crs_wkt"),
-        );
-        let geometry = self.rules.geometry(&FeatureState {
-            feature_id,
-            properties: &properties,
-            geometry_wkb: geometry_wkb.as_deref(),
-            native: native.as_ref(),
-        })?;
-        Ok(Feature {
-            id: Some(feature_id),
-            attributes,
-            geometry,
-            class: Some(class.clone()),
-        })
+            .await?;
+        rows.first()
+            .copied()
+            .ok_or_else(|| "the aggregate answered no row".to_string())
     }
+}
+
+fn feature_of(
+    rules: &DatasetAttributeRules,
+    query: &FeatureSetQuery,
+    row: &PgRow,
+) -> Result<Feature, String> {
+    let class = &query.source.class;
+    let feature_id: Uuid = row.get("id");
+    let properties: Value = row.get("properties");
+    let attributes = properties
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter(|(key, _)| match &query.fields {
+                    Some(fields) => fields.iter().any(|field| keys_match(field, key)),
+                    None => true,
+                })
+                .map(|(key, json)| {
+                    let field = class.fields.iter().find(|f| keys_match(&f.name, key));
+                    (key.clone(), field_value(field, json))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let geometry_wkb: Option<Vec<u8>> = row.get("geometry");
+    let native = native_from_columns(
+        row.get("native_geometry"),
+        row.get("native_srid"),
+        row.get("native_crs_wkt"),
+    );
+    let geometry = rules.geometry(&FeatureState {
+        feature_id,
+        properties: &properties,
+        geometry_wkb: geometry_wkb.as_deref(),
+        native: native.as_ref(),
+    })?;
+    Ok(Feature {
+        id: Some(feature_id),
+        attributes,
+        geometry,
+        class: Some(class.clone()),
+    })
+}
+
+struct Selection<'a> {
+    filters: &'a [WhereTerm],
+    spatial_filters: &'a [SpatialFilter],
+    order: Option<&'a str>,
+}
+
+struct ReadRow<T> {
+    value: T,
+    bytes: usize,
+}
+
+fn feature_row(feature: Feature) -> ReadRow<Feature> {
+    ReadRow {
+        bytes: read_feature_bytes(&feature),
+        value: feature,
+    }
+}
+
+// read one at a time, so a FeatureSet past the memory limit is refused before all of it arrives
+async fn read_rows<T>(
+    mut rows: impl tokio_stream::Stream<Item = Result<PgRow, sqlx::Error>> + Unpin,
+    read: impl Fn(&PgRow) -> Result<ReadRow<T>, String>,
+) -> Result<Vec<T>, String> {
+    let mut values = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next().await {
+        let row = read(&row.map_err(|e| e.to_string())?)?;
+        bytes += row.bytes;
+        if bytes > MEMORY_LIMIT_BYTES {
+            return Err(over_memory_limit().message);
+        }
+        values.push(row.value);
+    }
+    Ok(values)
 }
 
 struct DatasetColumns<'a> {
@@ -278,7 +354,7 @@ fn variable(name: &str, value: &ArcadeValue) -> Result<Variable, String> {
     Ok(match value {
         ArcadeValue::Null => Variable::Null,
         ArcadeValue::Number(n) => Variable::Number(*n),
-        ArcadeValue::Text(text) => Variable::Text(text.clone()),
+        ArcadeValue::Text(text) => Variable::Text(text.to_string()),
         ArcadeValue::Boolean(b) => Variable::Text(b.to_string()),
         ArcadeValue::Date(date) => Variable::Text(date_text(*date)),
         ArcadeValue::DateOnly(date) => Variable::Text(date_only_text(*date)),
@@ -313,7 +389,30 @@ const EXTERNAL_ROW_COLUMNS: &str = "f.id, f.properties, ST_AsBinary(f.geometry) 
 const NO_GEOMETRY_COLUMNS: &str = "f.id, f.properties, NULL::bytea AS geometry,
     NULL::bytea AS native_geometry, NULL::int AS native_srid, NULL::text AS native_crs_wkt";
 
+// a geometry's size is read beside it, so one past the memory limit stays in postgres
+fn limited_geometry_sql(select: &str) -> String {
+    // offset 0 stops postgres from computing the geometry once for each use of it
+    format!(
+        "SELECT CASE WHEN octet_length(answer) <= {MEMORY_LIMIT_BYTES} THEN answer END,
+                octet_length(answer) > {MEMORY_LIMIT_BYTES}
+         FROM (SELECT {select} AS answer OFFSET 0) s"
+    )
+}
+
+fn limited_geometry(row: &PgRow) -> Result<Option<Vec<u8>>, String> {
+    let unreadable = |e: sqlx::Error| e.to_string();
+    let too_large: Option<bool> = row.try_get(1).map_err(unreadable)?;
+    if too_large == Some(true) {
+        return Err(over_memory_limit().message);
+    }
+    row.try_get(0).map_err(unreadable)
+}
+
 impl Host for ArcadeHost<'_> {
+    fn spatial_reference(&self) -> Option<SpatialReference> {
+        Some(self.rules.class.spatial_reference.clone())
+    }
+
     async fn run_geometry_query(&mut self, query: GeometryQuery) -> Result<Answer, String> {
         let mut binds = Vec::with_capacity(query.binds.len());
         for bind in query.binds {
@@ -322,7 +421,12 @@ impl Host for ArcadeHost<'_> {
                 other => other,
             });
         }
-        let sql = format!("SELECT {}", query.select);
+        let sql = match query.output {
+            Output::PlanarGeometry | Output::GeodeticGeometry => {
+                limited_geometry_sql(&query.select)
+            }
+            Output::Boolean | Output::Number | Output::Text => format!("SELECT {}", query.select),
+        };
         let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql));
         for bind in binds {
             statement = match bind {
@@ -352,16 +456,13 @@ impl Host for ArcadeHost<'_> {
                 .try_get::<Option<String>, _>(0)
                 .map_err(unreadable)?
                 .map_or(Answer::Null, Answer::Text),
-            Output::PlanarGeometry => row
-                .try_get::<Option<Vec<u8>>, _>(0)
-                .map_err(unreadable)?
-                .map_or(Answer::Null, Answer::Geometry),
-            Output::GeodeticGeometry => {
-                match row.try_get::<Option<Vec<u8>>, _>(0).map_err(unreadable)? {
-                    Some(wkb) => Answer::Geometry(self.crs_wkb(wkb)?),
-                    None => Answer::Null,
-                }
+            Output::PlanarGeometry => {
+                limited_geometry(&row)?.map_or(Answer::Null, Answer::Geometry)
             }
+            Output::GeodeticGeometry => match limited_geometry(&row)? {
+                Some(wkb) => Answer::Geometry(self.crs_wkb(wkb)?),
+                None => Answer::Null,
+            },
         })
     }
 
@@ -405,74 +506,62 @@ impl Host for ArcadeHost<'_> {
         &mut self,
         feature: &Feature,
         relationship: &str,
-    ) -> Result<RelatedRows, String> {
+    ) -> Result<Arc<FeatureSetSource>, String> {
         let dataset_id = feature
             .class
             .as_ref()
             .map(|class| class.dataset_id)
             .ok_or_else(|| "the feature belongs to no dataset".to_string())?;
-        let rows = sqlx::query(
-            "SELECT origin_dataset_id, destination_dataset_id, origin_primary_key,
-                    origin_foreign_key
-             FROM relationship_classes
-             WHERE name = $1 AND $2 IN (origin_dataset_id, destination_dataset_id)",
-        )
-        .bind(relationship)
-        .bind(dataset_id)
-        .fetch_all(&mut *self.conn)
-        .await
-        .map_err(|e| e.to_string())?;
-        let row = match rows.as_slice() {
-            [row] => row,
-            [] => {
+        let classes = relationship_classes_of(self.conn, dataset_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut named = classes.iter().filter(|class| class.name == relationship);
+        let class = match (named.next(), named.next()) {
+            (Some(class), None) => class,
+            (None, _) => {
                 return Err(format!(
                     "the feature's dataset has no relationship named '{}'",
                     shown(relationship)
                 ));
             }
-            _ => {
+            (Some(_), Some(_)) => {
                 return Err(format!(
                     "the feature's dataset has more than one relationship named '{}'",
                     shown(relationship)
                 ));
             }
         };
-        let origin: Uuid = row.get("origin_dataset_id");
-        let destination: Uuid = row.get("destination_dataset_id");
-        let primary_key: String = row.get("origin_primary_key");
-        let foreign_key: String = row.get("origin_foreign_key");
-        // relationship_classes names the feature id 'id'
-        let key_field = |key: &str| match key {
-            "id" => "GlobalID".to_string(),
-            other => other.to_string(),
-        };
-        let key_value = |key: &str| -> Result<ArcadeValue, String> {
-            match (key, feature.id) {
-                ("id", Some(id)) => Ok(ArcadeValue::Text(id.to_string())),
-                _ => feature
-                    .attribute(key)
+        let path = class.key_path(match class.origin_dataset_id == dataset_id {
+            true => RelatedDirection::Forward,
+            false => RelatedDirection::Backward,
+        });
+        let key = match path.near_key {
+            None => json!(feature.id),
+            Some(field) => {
+                let value = feature
+                    .attribute(field)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("the feature has no attribute '{key}'")),
+                    .ok_or_else(|| format!("the feature has no attribute '{field}'"))?;
+                match variable(field, &value)? {
+                    Variable::Null => Value::Null,
+                    Variable::Number(number) => json!(number),
+                    Variable::Text(text) => json!(text),
+                }
             }
         };
-        let (other, filter) = match origin == dataset_id {
-            true => (
-                destination,
-                WhereTerm::Equals {
-                    field: foreign_key,
-                    value: key_value(&primary_key)?,
-                },
-            ),
-            false => (
-                origin,
-                WhereTerm::Equals {
-                    field: key_field(&primary_key),
-                    value: key_value(&foreign_key)?,
-                },
-            ),
+        let asked = AskedBranch {
+            dataset_id: self.rules.class.dataset_id,
+            branch_id: self.run.branch_id,
         };
-        let source = self.source_of(other, relationship).await?;
-        Ok(RelatedRows { source, filter })
+        let keys = path
+            .related_keys(self.conn, &key, asked)
+            .await
+            .map_err(|e| e.to_string())?;
+        let source = self.source_of(path.far_dataset_id, relationship).await?;
+        Ok(Arc::new(FeatureSetSource {
+            related_keys: Some(keys),
+            ..(*source).clone()
+        }))
     }
 
     async fn features(&mut self, query: &FeatureSetQuery) -> Result<Vec<Feature>, String> {
@@ -485,8 +574,11 @@ impl Host for ArcadeHost<'_> {
         let mut next = 2;
         let mut binds = Vec::new();
         let sql = self.rows_sql(query, external.as_ref(), select, &mut next, &mut binds)?;
-        let rows = self.fetch(query, external.as_ref(), &sql, &binds).await?;
-        rows.iter().map(|row| self.feature_of(query, row)).collect()
+        let rules = self.rules;
+        self.fetch(query, external.as_ref(), &sql, &binds, |row| {
+            feature_of(rules, query, row).map(feature_row)
+        })
+        .await
     }
 
     async fn count(&mut self, query: &FeatureSetQuery) -> Result<f64, String> {
@@ -567,10 +659,8 @@ impl Host for ArcadeHost<'_> {
             selected.join(", "),
             order.join(", ")
         );
-        let rows = self.fetch(query, external.as_ref(), &sql, &binds).await?;
-        Ok(rows
-            .iter()
-            .map(|row| Feature {
+        self.fetch(query, external.as_ref(), &sql, &binds, |row| {
+            Ok(feature_row(Feature {
                 id: None,
                 attributes: outputs
                     .iter()
@@ -588,7 +678,8 @@ impl Host for ArcadeHost<'_> {
                     .collect(),
                 geometry: None,
                 class: Some(class.clone()),
-            })
-            .collect())
+            }))
+        })
+        .await
     }
 }

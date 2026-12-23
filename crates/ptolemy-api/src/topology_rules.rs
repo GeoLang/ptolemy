@@ -54,17 +54,14 @@ async fn list_topology_rules(
     ))
 }
 
-async fn ensure_covering_readable(
+async fn writable(
     store: &AppState,
     actor: &Actor,
-    rule: &TopologyRule,
-) -> Result<(), StoreError> {
-    match rule.covering {
-        Some(covering) => {
-            crate::visibility::ensure_readable(store, actor, &[covering.dataset_id]).await
-        }
-        None => Ok(()),
-    }
+    dataset_id: Uuid,
+) -> Result<WriteGrant, StoreError> {
+    // ensure_writable answers 403 for a private dataset, which confirms its id
+    crate::visibility::ensure_readable(store, actor, &[dataset_id]).await?;
+    crate::visibility::ensure_writable(store, actor, dataset_id).await
 }
 
 async fn create_topology_rule(
@@ -76,8 +73,14 @@ async fn create_topology_rule(
     let rule = body
         .into_rule(grant.id())
         .map_err(TopologyRuleError::BadRequest)?;
-    ensure_covering_readable(&store, &actor, &rule).await?;
-    let id = store.create_topology_rule(&grant, &rule).await?;
+    // commits to the covering dataset are refused by this rule
+    let covering_grant = match rule.covering {
+        Some(covering) => Some(writable(&store, &actor, covering.dataset_id).await?),
+        None => None,
+    };
+    let id = store
+        .create_topology_rule(&grant, covering_grant.as_ref(), &rule)
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(TopologyRuleResponse {
@@ -90,9 +93,19 @@ async fn create_topology_rule(
 
 async fn delete_topology_rule(
     State(store): State<AppState>,
-    Extension(grant): Extension<WriteGrant>,
+    Path(rule_id): Path<Uuid>,
+    actor: Actor,
 ) -> Result<StatusCode, TopologyRuleError> {
-    store.delete_topology_rule(&grant).await?;
+    let rule = store.topology_rule(rule_id).await?;
+    let mut grant = writable(&store, &actor, rule.dataset_id).await;
+    if let (Err(refusal), Some(covering)) = (&grant, rule.covering) {
+        let covered_is_hidden = matches!(refusal, StoreError::NotFound(_));
+        let covering_grant = writable(&store, &actor, covering.dataset_id).await;
+        if covering_grant.is_ok() || covered_is_hidden {
+            grant = covering_grant;
+        }
+    }
+    store.delete_topology_rule(&grant?, rule_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -123,7 +136,9 @@ async fn add_check_topology_rules(
         .map_err(TopologyRuleError::BadRequest)?;
     for rule in &rules {
         crate::visibility::ensure_writable(&store, &actor, rule.dataset_id).await?;
-        ensure_covering_readable(&store, &actor, rule).await?;
+        if let Some(covering) = rule.covering {
+            crate::visibility::ensure_readable(&store, &actor, &[covering.dataset_id]).await?;
+        }
     }
     store
         .add_rule_check_topology_rules(check_id, &rules)

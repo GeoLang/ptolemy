@@ -207,8 +207,7 @@ async fn add_face(
     Path(name): Path<String>,
     Json(req): Json<AddFaceRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), TopoError> {
-    let wkb =
-        hex::decode(&req.geometry_wkb_hex).map_err(|_| TopoError::Bad("invalid hex".into()))?;
+    let wkb = crate::geometry_from_hex(&req.geometry_wkb_hex).map_err(TopoError::Bad)?;
     let row = sqlx::query("SELECT topology.AddFace($1, ST_GeomFromWKB($2, 4326)) as face_id")
         .bind(&name)
         .bind(&wkb)

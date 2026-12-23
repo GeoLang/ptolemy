@@ -6,7 +6,7 @@ use super::{Context, Outcome, wrong_arguments};
 use crate::ArcadeError;
 use crate::value::{Value, lock, strictly_equal};
 
-pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
+pub fn call(name: &str, arguments: &[Value], _context: &mut Context) -> Outcome {
     match name {
         "boolean" => {
             let [value] = arguments else {

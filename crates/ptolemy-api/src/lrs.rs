@@ -81,8 +81,7 @@ async fn create_route(
     Extension(grant): Extension<WriteGrant>,
     Json(req): Json<CreateRouteRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), LrsError> {
-    let wkb =
-        hex::decode(&req.geometry_wkb_hex).map_err(|_| LrsError::Bad("invalid hex".into()))?;
+    let wkb = crate::geometry_from_hex(&req.geometry_wkb_hex).map_err(LrsError::Bad)?;
     let id = store.create_route(&grant, &req.name, &wkb).await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id}))))
 }

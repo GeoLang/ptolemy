@@ -473,3 +473,13 @@ var f = Feature(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}), {"N
 var f = Feature(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}), {"n": 3}); HasKey(f, "N")
 ---
 Geometry(Feature(Point({"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}), {})).y
+---
+Sort([NaN, 3, 1, 20, 100, null])
+---
+Sort([1, 'a', 10, 9, '1a', '9a'])
+---
+Sort([[3], [1], [2]])
+---
+Text(DateAdd(DateOnly(2023, 5, 4), -12, 'hours'), 'Y-MM-DD')
+---
+Text(DateAdd(DateOnly(2023, 5, 4), 36, 'hours'), 'Y-MM-DD')

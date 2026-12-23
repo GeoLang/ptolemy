@@ -4,17 +4,18 @@
 
 use std::sync::Arc;
 
-use crate::ParseError;
 use crate::lexer::{TemplateChunk, Token, TokenKind, tokenize};
 use crate::syntax::{
-    BinaryOperator, Expression, FunctionDeclaration, LogicalOperator, Name, Position, Property,
-    Statement, TemplatePart, UnaryOperator,
+    Access, BinaryOperator, Expression, FunctionDeclaration, LogicalOperator, MAX_SOURCE_NESTING,
+    Name, Position, Property, Statement, TemplatePart, UnaryOperator, source_too_deep,
 };
+use crate::{ParseError, with_enough_stack};
 
 pub fn parse_statements(source: &str) -> Result<Vec<Statement>, ParseError> {
     let mut parser = Parser {
         tokens: tokenize(source)?,
         index: 0,
+        depth: 0,
     };
     let mut statements = Vec::new();
     while !parser.at_end() {
@@ -31,6 +32,7 @@ const KEYWORDS: &[&str] = &[
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    depth: usize,
 }
 
 fn binary_level(level: usize, punctuation: &str) -> Option<BinaryOperator> {
@@ -175,7 +177,24 @@ impl Parser {
         self.eat(";");
     }
 
+    fn nested<T>(
+        &mut self,
+        parse: fn(&mut Parser) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_SOURCE_NESTING {
+            return Err(self.error_at(self.position(), source_too_deep()));
+        }
+        let parsed = with_enough_stack(|| parse(self));
+        self.depth -= 1;
+        parsed
+    }
+
     fn statement(&mut self) -> Result<Statement, ParseError> {
+        self.nested(Parser::one_statement)
+    }
+
+    fn one_statement(&mut self) -> Result<Statement, ParseError> {
         if self.eat(";") {
             return Ok(Statement::Empty);
         }
@@ -260,20 +279,22 @@ impl Parser {
     }
 
     fn if_statement(&mut self) -> Result<Statement, ParseError> {
-        self.advance();
-        self.expect("(")?;
-        let condition = self.expression()?;
-        self.expect(")")?;
-        let then = Box::new(self.statement()?);
-        let otherwise = if self.eat_keyword("else") {
-            Some(Box::new(self.statement()?))
-        } else {
-            None
-        };
+        let mut branches = Vec::new();
+        while self.eat_keyword("if") {
+            self.expect("(")?;
+            let condition = self.expression()?;
+            self.expect(")")?;
+            branches.push((condition, self.statement()?));
+            if !self.eat_keyword("else") {
+                return Ok(Statement::If {
+                    branches,
+                    otherwise: None,
+                });
+            }
+        }
         Ok(Statement::If {
-            condition,
-            then,
-            otherwise,
+            branches,
+            otherwise: Some(Box::new(self.statement()?)),
         })
     }
 
@@ -369,6 +390,10 @@ impl Parser {
     }
 
     fn expression(&mut self) -> Result<Expression, ParseError> {
+        self.nested(Parser::one_expression)
+    }
+
+    fn one_expression(&mut self) -> Result<Expression, ParseError> {
         let target = self.logical_or()?;
         let operator = match &self.token().kind {
             TokenKind::Punctuation("=") => None,
@@ -395,52 +420,51 @@ impl Parser {
     }
 
     fn logical_or(&mut self) -> Result<Expression, ParseError> {
-        let mut left = self.logical_and()?;
-        while self.eat("||") {
-            let right = self.logical_and()?;
-            left = Expression::Logical {
-                operator: LogicalOperator::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.logical(LogicalOperator::Or, "||", |parser| {
+            parser.logical(LogicalOperator::And, "&&", |parser| parser.binary(0))
+        })
     }
 
-    fn logical_and(&mut self) -> Result<Expression, ParseError> {
-        let mut left = self.binary(0)?;
-        while self.eat("&&") {
-            let right = self.binary(0)?;
-            left = Expression::Logical {
-                operator: LogicalOperator::And,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+    fn logical(
+        &mut self,
+        operator: LogicalOperator,
+        punctuation: &str,
+        operand: fn(&mut Parser) -> Result<Expression, ParseError>,
+    ) -> Result<Expression, ParseError> {
+        let first = operand(self)?;
+        if !self.is(punctuation) {
+            return Ok(first);
         }
-        Ok(left)
+        let mut operands = vec![first];
+        while self.eat(punctuation) {
+            operands.push(operand(self)?);
+        }
+        Ok(Expression::Logical { operator, operands })
     }
 
-    fn binary(&mut self, level: usize) -> Result<Expression, ParseError> {
-        if level == BINARY_LEVELS {
-            return self.unary();
+    fn binary_operator(&self, level: usize) -> Option<BinaryOperator> {
+        match &self.token().kind {
+            TokenKind::Punctuation(p) => binary_level(level, p),
+            _ => None,
         }
-        let mut left = self.binary(level + 1)?;
-        loop {
-            let operator = match &self.token().kind {
-                TokenKind::Punctuation(p) => binary_level(level, p),
-                _ => None,
-            };
-            let Some(operator) = operator else {
-                return Ok(left);
-            };
-            self.advance();
-            let right = self.binary(level + 1)?;
-            left = Expression::Binary {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+    }
+
+    fn binary(&mut self, lowest_level: usize) -> Result<Expression, ParseError> {
+        let mut first = self.unary()?;
+        for level in (lowest_level..BINARY_LEVELS).rev() {
+            let mut rest = Vec::new();
+            while let Some(operator) = self.binary_operator(level) {
+                self.advance();
+                rest.push((operator, self.binary(level + 1)?));
+            }
+            if !rest.is_empty() {
+                first = Expression::Binary {
+                    first: Box::new(first),
+                    rest,
+                };
+            }
         }
+        Ok(first)
     }
 
     fn unary(&mut self) -> Result<Expression, ParseError> {
@@ -453,7 +477,7 @@ impl Parser {
         };
         if let Some(operator) = operator {
             self.advance();
-            let operand = self.unary()?;
+            let operand = self.nested(Parser::unary)?;
             return Ok(Expression::Unary {
                 operator,
                 operand: Box::new(operand),
@@ -468,7 +492,7 @@ impl Parser {
         };
         if let Some(by) = by {
             let position = self.advance().position;
-            let target = self.unary()?;
+            let target = self.nested(Parser::unary)?;
             return increment(target, by, true, position);
         }
         let expression = self.postfix()?;
@@ -484,44 +508,41 @@ impl Parser {
     }
 
     fn postfix(&mut self) -> Result<Expression, ParseError> {
-        let mut expression = self.primary()?;
+        let object = self.primary()?;
+        let mut path = Vec::new();
         loop {
             let position = self.position();
-            if self.eat(".") {
-                let property = self.property_name()?;
-                expression = Expression::Member {
-                    object: Box::new(expression),
-                    property: Property::Name(property),
-                    safe: false,
-                    position,
-                };
-            } else if self.eat("?.") {
-                let property = if self.eat("[") {
-                    let index = self.expression()?;
-                    self.expect("]")?;
-                    Property::Computed(Box::new(index))
-                } else {
-                    Property::Name(self.property_name()?)
-                };
-                expression = Expression::Member {
-                    object: Box::new(expression),
-                    property,
-                    safe: true,
-                    position,
-                };
+            let safe = self.is("?.");
+            let property = if self.eat("[") {
+                self.computed_property()?
+            } else if self.eat(".") {
+                Property::Name(self.property_name()?.into())
+            } else if !self.eat("?.") {
+                break;
             } else if self.eat("[") {
-                let index = self.expression()?;
-                self.expect("]")?;
-                expression = Expression::Member {
-                    object: Box::new(expression),
-                    property: Property::Computed(Box::new(index)),
-                    safe: false,
-                    position,
-                };
+                self.computed_property()?
             } else {
-                return Ok(expression);
-            }
+                Property::Name(self.property_name()?.into())
+            };
+            path.push(Access {
+                property,
+                safe,
+                position,
+            });
         }
+        if path.is_empty() {
+            return Ok(object);
+        }
+        Ok(Expression::Member {
+            object: Box::new(object),
+            path,
+        })
+    }
+
+    fn computed_property(&mut self) -> Result<Property, ParseError> {
+        let index = self.expression()?;
+        self.expect("]")?;
+        Ok(Property::Computed(Box::new(index)))
     }
 
     fn property_name(&mut self) -> Result<String, ParseError> {
@@ -543,7 +564,7 @@ impl Parser {
             }
             TokenKind::Text(text) => {
                 self.advance();
-                Ok(Expression::Text(text))
+                Ok(Expression::Text(text.into()))
             }
             TokenKind::Template(chunks) => {
                 self.advance();
@@ -552,7 +573,11 @@ impl Parser {
                     parts.push(match chunk {
                         TemplateChunk::Text(text) => TemplatePart::Text(text),
                         TemplateChunk::Tokens(tokens) => {
-                            let mut inner = Parser { tokens, index: 0 };
+                            let mut inner = Parser {
+                                tokens,
+                                index: 0,
+                                depth: self.depth,
+                            };
                             let expression = inner.expression()?;
                             if !inner.at_end() {
                                 return Err(inner.unexpected());

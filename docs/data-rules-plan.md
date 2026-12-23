@@ -27,8 +27,8 @@ Every write reaches `feature_versions` through `PgStore::commit_onto`, or
 `PgStore::commit_branches` for several branches, in
 `crates/ptolemy-storage/src/postgres.rs`. `PgStore::commit` calls `commit_onto` with
 `CommitParents { expected_head: ExpectedHead::Any, merge_parent: None }`.
-`sync_push`, `qgis_push`, `apply_edits`, `resolve_and_merge`, `PgStore::merge`
-and `repair_geometries` call it with an `ExpectedHead::At` head. No other
+`sync_push`, `qgis_push`, `apply_edits`, `resolve_and_merge`, `PgStore::merge`,
+`split_parcel`, `merge_parcels` and `repair_geometries` call it with an `ExpectedHead::At` head. No other
 code inserts into `feature_versions`:
 `index_branch_features_h3` and `embed_branch_features` in `writes.rs` update
 the `h3_index` and `embedding` columns only, and `compact_versions` deletes
@@ -49,6 +49,7 @@ old versions. The callers:
 | ArcGIS `applyEdits` | `apply_edits` | `arcgis.rs` |
 | `POST /api/v1/branches/{id}/repair` | `PgStore::repair_geometries` | `quality.rs` |
 | `POST /api/v1/incidents` | `create_incident` | `verticals.rs` |
+| `POST /api/v1/branches/{id}/parcels/split` and `/parcels/merge` | `split_parcel`, `merge_parcels`, through `PgStore` methods of the same names | `real_estate.rs` |
 | CLI `commit` and `import` | `Commands::Commit`, `Commands::Import` | `crates/ptolemy-cli/src/main.rs` |
 
 All checks run inside `commit_onto`, in its transaction, after the branch
@@ -281,8 +282,9 @@ commit passes the geometry type check.
   `is_default`, which sets `datasets.default_subtype_code` to its code, and
   the first subtype of a dataset must have it. It then checks the stored
   features.
-- `delete_subtype` answers 409 for the default subtype while the dataset has
-  others. Deleting the last subtype clears `default_subtype_code`.
+- `delete_subtype` answers 409 for a subtype a topology rule names on either
+  side, and for the default subtype while the dataset has others. Deleting the
+  last subtype clears `default_subtype_code`.
 - `set_dataset_schema` refuses a `FieldDef.domain` that names no domain of
   the dataset, or one whose `field_type` differs from the field's, and a
   `min` or `max` of the wrong kind for its field. It then checks the stored
@@ -439,8 +441,8 @@ Routes in a new `crates/ptolemy-api/src/topology_rules.rs`: `GET` and `POST
 /api/v1/datasets/{id}/topology-rules`, `DELETE
 /api/v1/topology-rules/{id}`. The writes go in `writes.rs` behind a
 `WriteGrant`, as `create_domain` does. `POST` refuses a rule whose dataset or
-covering dataset has the wrong geometry family, and a CRS that projicio
-cannot read, then checks the rule over every branch of the dataset, as under
+covering dataset has the wrong geometry family, a caller without a write grant
+on the covering dataset, and a CRS that projicio cannot read, then checks the rule over every branch of the dataset, as under
 "Rule creation over stored features". Every branch therefore passes every
 rule, and a commit only has to check the features it touches.
 
@@ -500,7 +502,9 @@ nothing, since no rule reads it.
 
 Both sides lock the branch rows the check reads, with `SELECT id FROM
 branches WHERE id = ANY($1) ORDER BY id FOR UPDATE`, in place of the
-single-row lock `commit_onto` takes now. A commit to a covered branch locks
+single-row lock `commit_onto` takes now. Every write that checks stored features
+or changes a subtype takes the dataset's branch rows first too, through
+`lock_dataset_branches`, before it locks or references the dataset row. A commit to a covered branch locks
 it and the covering `main`. A commit to the covering `main` locks it and
 every branch of each covered dataset. Without the lock, a commit that shrinks
 a covering polygon and a concurrent commit that adds a covered polygon can
@@ -550,6 +554,13 @@ WHERE ST_Intersects(hole, region.g) AND NOT ST_IsEmpty(ST_Buffer(hole, -$2))
 uncovered by `near` is uncovered by every feature, since any feature
 covering it intersects `R`. The message gives the point, transformed back to
 EPSG:4326.
+
+This does not see a ring that `R` closes, since the polygons on its far side
+are not near `R`. An edit closes a ring only when a connected part of the new
+geometries meets the polygons around it in two or more separate places. For
+each such part the same query runs over every polygon in a window that triples
+in size until it has a gap, covers the branch, or the commit has loaded 20,000
+polygons.
 
 Covered by one feature:
 
@@ -820,8 +831,12 @@ of its dataset that are not batch rules (stage 5), whose `trigger_event` include
 update, whose `triggering_fields` is null or names a property that changed
 from the parent version. They run by `execution_order`, then `id`. A
 calculation rule with `is_editable = false` refuses an update whose input
-sets its `field_name` to a value other than the parent's. Merges run the same
-rules on the merged operations, since they go through `commit_onto`.
+sets its `field_name` to a value other than the parent's, or, in a merge, the
+source head's. Merges run the same rules on the merged operations, since they go
+through `commit_onto`. A merge also writes the target's own changes again, since
+`PgStore::diff` orders versions by time, and `apply_operations` runs no subtype
+defaults and no attribute rules on an operation whose content the target
+already has.
 Validation rules have an empty `trigger_event` and never run on a write, only
 through the stage 5 route.
 
@@ -1019,9 +1034,10 @@ the same names also take two geometries and return a Boolean.
 
 `FeatureSetByRelationshipName($feature, name, fields, includeGeometry)` finds
 the `relationship_classes` row by `name` with the feature's dataset on either
-side, and filters the other side on `origin_foreign_key` equal to the
-feature's `origin_primary_key` value. The other side is read like any other
-dataset, from its `main`.
+side, and reads the other side's rows with the same key through
+`KeyPath::related_keys` and `related_features_subquery` in `relationships.rs`,
+which `GET /api/v1/features/{id}/related` uses too. The other side and the
+mapping dataset are read like any other dataset, from their `main`.
 
 Supported in this stage: FeatureSetByName, FeatureSetByRelationshipName,
 Filter, FilterBySubtypeCode, OrderBy, Top, First, Count, Distinct, Sum, Min,

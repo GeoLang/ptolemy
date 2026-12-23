@@ -199,8 +199,8 @@ async fn upload_tile(
     store
         .ensure_dataset_writable(dataset_id, &actor.writer())
         .await?;
-    let bounds_wkb = hex::decode(&req.bounds_wkb_hex)
-        .map_err(|_| RasterError::Bad("invalid bounds hex".into()))?;
+    let bounds_wkb = crate::geometry_from_hex(&req.bounds_wkb_hex)
+        .map_err(|e| RasterError::Bad(format!("bounds: {e}")))?;
     let rast_bytes =
         hex::decode(&req.rast_hex).map_err(|_| RasterError::Bad("invalid raster hex".into()))?;
     store

@@ -8,7 +8,7 @@ use super::{Context, Outcome, wrong_arguments};
 use crate::ArcadeError;
 use crate::value::{Value, lock, to_number};
 
-pub fn call(name: &str, arguments: &[Value], _context: &Context) -> Outcome {
+pub fn call(name: &str, arguments: &[Value], _context: &mut Context) -> Outcome {
     if let Some(operation) = unary_operation(name) {
         let [value] = arguments else {
             return wrong_arguments(name, "one number");

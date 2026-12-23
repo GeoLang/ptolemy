@@ -255,6 +255,11 @@ async fn record_findings(
     rules: &[LoadedRule],
     findings: &[Finding<'_>],
 ) -> Result<(), StoreError> {
+    // each error row locks its rule and then its branch, and update_attribute_rule locks the branches first
+    sqlx::query("SELECT id FROM branches WHERE id = $1 FOR KEY SHARE")
+        .bind(branch_id)
+        .fetch_one(&mut *conn)
+        .await?;
     for finding in findings {
         record_finding(conn, branch_id, finding).await?;
     }

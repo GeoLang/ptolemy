@@ -2,21 +2,26 @@
 // License, v. 3.0. If a copy of the AGPL was not distributed with this
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
 use time::OffsetDateTime;
 
 use crate::functions::{self, Context};
 use crate::host::Host;
+use crate::memory::{Allowance, LimitedText, Memory, TEXT_BYTES};
 use crate::syntax::{
-    BinaryOperator, Expression, FunctionDeclaration, LogicalOperator, Name, Property, Statement,
-    TemplatePart, UnaryOperator,
+    Access, BinaryOperator, Expression, FunctionDeclaration, LogicalOperator, Name, Property,
+    Statement, TemplatePart, UnaryOperator,
 };
-use crate::value::{Value, compare, keys_match, lock, strictly_equal, to_number, to_text};
-use crate::{ArcadeError, Program};
+use crate::value::{
+    ArrayRef, Value, compare, keys_match, lock, strictly_equal, to_number, to_text,
+};
+use crate::{ArcadeError, Program, with_enough_stack};
 
 pub struct Globals {
     variables: Vec<(String, Value)>,
@@ -35,13 +40,6 @@ impl Globals {
         self.variables.push((name.to_string(), value));
         self
     }
-
-    fn get(&self, name: &str) -> Option<&Value> {
-        self.variables
-            .iter()
-            .find(|(k, _)| keys_match(k, name))
-            .map(|(_, v)| v)
-    }
 }
 
 pub async fn evaluate<H: Host>(
@@ -49,25 +47,49 @@ pub async fn evaluate<H: Host>(
     globals: &Globals,
     host: &mut H,
 ) -> Result<Value, ArcadeError> {
+    let mut memory = Memory::default();
+    let mut variables = Vec::with_capacity(globals.variables.len());
+    for (name, value) in &globals.variables {
+        variables.push((name.as_str(), memory.keep(value.detached()?)?));
+    }
     let mut interpreter = Interpreter {
         host,
-        context: Context { now: globals.now },
-        globals,
+        globals: variables,
         global_scope: Scope::default(),
         frames: Vec::new(),
         last_value: Value::Null,
         loop_steps: 0,
+        depth: 0,
+        context: Context {
+            now: globals.now,
+            memory,
+        },
     };
     match interpreter.block(&program.statements).await? {
-        Flow::Return(value) => Ok(value),
-        Flow::Normal => Ok(interpreter.last_value),
+        // `Memory` empties every Array and Dictionary the script made when it is dropped
+        Flow::Return(value) => value.detached(),
+        Flow::Normal => interpreter.last_value.detached(),
         Flow::Break | Flow::Continue => Err(ArcadeError::new(
             "break and continue are only allowed inside a loop",
         )),
     }
 }
 
-type Evaluation<'a, T> = Pin<Box<dyn Future<Output = Result<T, ArcadeError>> + Send + 'a>>;
+struct Evaluation<'a, T>(Pin<Box<dyn Future<Output = Result<T, ArcadeError>> + Send + 'a>>);
+
+impl<'a, T> Evaluation<'a, T> {
+    fn new(future: impl Future<Output = Result<T, ArcadeError>> + Send + 'a) -> Evaluation<'a, T> {
+        Evaluation(Box::pin(future))
+    }
+}
+
+impl<T> Future for Evaluation<'_, T> {
+    type Output = Result<T, ArcadeError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        with_enough_stack(|| self.0.as_mut().poll(context))
+    }
+}
 
 #[derive(Default)]
 struct Scope {
@@ -87,17 +109,18 @@ const LAZY_FUNCTIONS: &[&str] = &["iif", "when", "decode"];
 
 // a rule runs inside a commit that holds branch locks, so a runaway loop must end
 const MAX_LOOP_STEPS: u64 = 10_000_000;
-// each call nests a boxed future, and polling them recurses on the stack
-const MAX_CALL_DEPTH: usize = 200;
+const MAX_DEPTH: usize = 1000;
 
 struct Interpreter<'a, H: Host> {
     host: &'a mut H,
-    context: Context,
-    globals: &'a Globals,
+    globals: Vec<(&'a str, Value)>,
     global_scope: Scope,
     frames: Vec<Scope>,
     last_value: Value,
     loop_steps: u64,
+    depth: usize,
+    // dropped last, since freeing the other fields' values nests once `Memory` is gone
+    context: Context,
 }
 
 fn require_boolean(value: Value, what: &str) -> Result<bool, ArcadeError> {
@@ -140,9 +163,23 @@ impl<H: Host> Interpreter<'_, H> {
         Ok(())
     }
 
+    fn enter(&mut self) -> Result<(), ArcadeError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(ArcadeError::new(format!(
+                "calls and expressions nest deeper than {MAX_DEPTH} levels"
+            )));
+        }
+        Ok(())
+    }
+
     fn lookup(&self, name: &Name) -> Option<Value> {
         if name.folded.starts_with('$') {
-            return self.globals.get(&name.folded).cloned();
+            return self
+                .globals
+                .iter()
+                .find(|(global, _)| keys_match(global, &name.folded))
+                .map(|(_, value)| value.clone());
         }
         let frames = self.frames.last().into_iter().chain([&self.global_scope]);
         for scope in frames {
@@ -155,6 +192,7 @@ impl<H: Host> Interpreter<'_, H> {
         }
         match name.folded.as_str() {
             "infinity" => Some(Value::Number(f64::INFINITY)),
+            "nan" => Some(Value::Number(f64::NAN)),
             "pi" => Some(Value::Number(std::f64::consts::PI)),
             folded if functions::is_supported(folded) => Some(Value::Builtin(name.written.clone())),
             _ => None,
@@ -195,7 +233,7 @@ impl<H: Host> Interpreter<'_, H> {
     }
 
     fn block<'s>(&'s mut self, statements: &'s [Statement]) -> Evaluation<'s, Flow> {
-        Box::pin(async move {
+        Evaluation::new(async move {
             for statement in statements {
                 match self.statement(statement).await? {
                     Flow::Normal => {}
@@ -207,8 +245,9 @@ impl<H: Host> Interpreter<'_, H> {
     }
 
     fn statement<'s>(&'s mut self, statement: &'s Statement) -> Evaluation<'s, Flow> {
-        Box::pin(async move {
-            match statement {
+        Evaluation::new(async move {
+            self.enter()?;
+            let flow = match statement {
                 Statement::Empty => Ok(Flow::Normal),
                 Statement::Expression(expression) => {
                     self.last_value = self.expression(expression).await?;
@@ -233,28 +272,31 @@ impl<H: Host> Interpreter<'_, H> {
                 }
                 Statement::Block(statements) => self.block(statements).await,
                 Statement::If {
-                    condition,
-                    then,
+                    branches,
                     otherwise,
                 } => {
-                    let value = self.expression(condition).await?;
-                    if require_boolean(value, "an if condition")? {
-                        self.statement(then).await
-                    } else if let Some(otherwise) = otherwise {
-                        self.statement(otherwise).await
-                    } else {
-                        Ok(Flow::Normal)
+                    let mut taken = otherwise.as_deref();
+                    for (condition, then) in branches {
+                        let value = self.expression(condition).await?;
+                        if require_boolean(value, "an if condition")? {
+                            taken = Some(then);
+                            break;
+                        }
+                    }
+                    match taken {
+                        Some(statement) => self.statement(statement).await,
+                        None => Ok(Flow::Normal),
                     }
                 }
                 Statement::While { condition, body } => loop {
                     self.count_loop_step()?;
                     let value = self.expression(condition).await?;
                     if !require_boolean(value, "a while condition")? {
-                        return Ok(Flow::Normal);
+                        break Ok(Flow::Normal);
                     }
                     match self.statement(body).await? {
-                        Flow::Break => return Ok(Flow::Normal),
-                        Flow::Return(value) => return Ok(Flow::Return(value)),
+                        Flow::Break => break Ok(Flow::Normal),
+                        Flow::Return(value) => break Ok(Flow::Return(value)),
                         Flow::Normal | Flow::Continue => {}
                     }
                 },
@@ -272,12 +314,12 @@ impl<H: Host> Interpreter<'_, H> {
                         if let Some(condition) = condition {
                             let value = self.expression(condition).await?;
                             if !require_boolean(value, "a for condition")? {
-                                return Ok(Flow::Normal);
+                                break Ok(Flow::Normal);
                             }
                         }
                         match self.statement(body).await? {
-                            Flow::Break => return Ok(Flow::Normal),
-                            Flow::Return(value) => return Ok(Flow::Return(value)),
+                            Flow::Break => break Ok(Flow::Normal),
+                            Flow::Return(value) => break Ok(Flow::Return(value)),
                             Flow::Normal | Flow::Continue => {}
                         }
                         if let Some(step) = step {
@@ -296,7 +338,7 @@ impl<H: Host> Interpreter<'_, H> {
                         Value::FeatureSet(set) => {
                             functions::feature_set::rows(set, self.host).await?
                         }
-                        other => loop_keys(other)?,
+                        other => loop_keys(other, &mut self.context.memory)?,
                     };
                     self.iterate(variable, *declared, keys, body).await
                 }
@@ -311,7 +353,7 @@ impl<H: Host> Interpreter<'_, H> {
                         Value::FeatureSet(set) => {
                             functions::feature_set::rows(set, self.host).await?
                         }
-                        other => loop_values(other)?,
+                        other => loop_values(other, &mut self.context.memory)?,
                     };
                     self.iterate(variable, *declared, values, body).await
                 }
@@ -324,7 +366,9 @@ impl<H: Host> Interpreter<'_, H> {
                     };
                     Ok(Flow::Return(value))
                 }
-            }
+            };
+            self.depth -= 1;
+            flow
         })
     }
 
@@ -340,8 +384,11 @@ impl<H: Host> Interpreter<'_, H> {
                 .variables
                 .insert(variable.folded.clone(), Value::Null);
         }
-        for item in items {
+        let items = self.context.memory.keep_array(items)?;
+        let count = lock(&items).len();
+        for index in 0..count {
             self.count_loop_step()?;
+            let item = lock(&items)[index].clone();
             self.assign_variable(variable, item)?;
             match self.statement(body).await? {
                 Flow::Break => break,
@@ -353,24 +400,25 @@ impl<H: Host> Interpreter<'_, H> {
     }
 
     fn expression<'s>(&'s mut self, expression: &'s Expression) -> Evaluation<'s, Value> {
-        Box::pin(async move {
-            match expression {
+        Evaluation::new(async move {
+            self.enter()?;
+            let value: Result<Value, ArcadeError> = match expression {
                 Expression::Null => Ok(Value::Null),
                 Expression::Boolean(b) => Ok(Value::Boolean(*b)),
                 Expression::Number(n) => Ok(Value::Number(*n)),
                 Expression::Text(text) => Ok(Value::Text(text.clone())),
                 Expression::Template(parts) => {
-                    let mut text = String::new();
+                    let mut text = LimitedText::default();
                     for part in parts {
                         match part {
-                            TemplatePart::Text(chunk) => text.push_str(chunk),
+                            TemplatePart::Text(chunk) => text.push(chunk)?,
                             TemplatePart::Expression(expression) => {
                                 let value = self.expression(expression).await?;
-                                text.push_str(&to_text(&value)?);
+                                text.push(&to_text(&value)?)?;
                             }
                         }
                     }
-                    Ok(Value::Text(text))
+                    Ok(Value::text(text.into_text()))
                 }
                 Expression::Array(items) => {
                     let mut values = Vec::with_capacity(items.len());
@@ -389,16 +437,7 @@ impl<H: Host> Interpreter<'_, H> {
                 Expression::Identifier(name, position) => self.lookup(name).ok_or_else(|| {
                     ArcadeError::new(format!("'{}' is not declared", name.written)).at(*position)
                 }),
-                Expression::Member {
-                    object,
-                    property,
-                    safe,
-                    position,
-                } => {
-                    let object = self.expression(object).await?;
-                    let key = self.property_key(property).await?;
-                    read_member(&object, &key, *safe).map_err(|e| e.at(*position))
-                }
+                Expression::Member { object, path } => self.member(object, path).await,
                 Expression::Call {
                     callee,
                     arguments,
@@ -425,33 +464,26 @@ impl<H: Host> Interpreter<'_, H> {
                     let value = self.expression(operand).await?;
                     unary(*operator, value)
                 }
-                Expression::Binary {
-                    operator,
-                    left,
-                    right,
-                } => {
-                    let left = self.expression(left).await?;
-                    let right = self.expression(right).await?;
-                    binary(*operator, &left, &right)
+                Expression::Binary { first, rest } => {
+                    let mut value = self.expression(first).await?;
+                    for (operator, operand) in rest {
+                        let operand = self.expression(operand).await?;
+                        let result = binary(*operator, &value, &operand)?;
+                        value = self.context.memory.keep(result)?;
+                    }
+                    Ok(value)
                 }
-                Expression::Logical {
-                    operator,
-                    left,
-                    right,
-                } => {
-                    let left = self.expression(left).await?;
-                    let left = require_boolean(left, "a && or || operand")?;
-                    match (operator, left) {
-                        (LogicalOperator::And, false) => Ok(Value::Boolean(false)),
-                        (LogicalOperator::Or, true) => Ok(Value::Boolean(true)),
-                        _ => {
-                            let right = self.expression(right).await?;
-                            Ok(Value::Boolean(require_boolean(
-                                right,
-                                "a && or || operand",
-                            )?))
+                Expression::Logical { operator, operands } => {
+                    let deciding = *operator == LogicalOperator::Or;
+                    let mut result = !deciding;
+                    for operand in operands {
+                        let value = self.expression(operand).await?;
+                        result = require_boolean(value, "a && or || operand")?;
+                        if result == deciding {
+                            break;
                         }
                     }
+                    Ok(Value::Boolean(result))
                 }
                 Expression::Assign {
                     target,
@@ -462,7 +494,8 @@ impl<H: Host> Interpreter<'_, H> {
                     let value = match operator {
                         Some(operator) => {
                             let current = self.expression(target).await?;
-                            binary(*operator, &current, &value)?
+                            let result = binary(*operator, &current, &value)?;
+                            self.context.memory.keep(result)?
                         }
                         None => value,
                     };
@@ -479,8 +512,20 @@ impl<H: Host> Interpreter<'_, H> {
                         Value::Number(current)
                     })
                 }
-            }
+            };
+            self.depth -= 1;
+            self.context.memory.keep(value?)
         })
+    }
+
+    async fn member(&mut self, object: &Expression, path: &[Access]) -> Result<Value, ArcadeError> {
+        let mut value = self.expression(object).await?;
+        for access in path {
+            let key = self.property_key(&access.property).await?;
+            value = read_member(&value, &key, access.safe, &mut self.context.memory)
+                .map_err(|e| e.at(access.position))?;
+        }
+        Ok(value)
     }
 
     async fn property_key(&mut self, property: &Property) -> Result<Value, ArcadeError> {
@@ -495,19 +540,16 @@ impl<H: Host> Interpreter<'_, H> {
             Expression::Identifier(name, position) => self
                 .assign_variable(name, value)
                 .map_err(|e| e.at(*position)),
-            Expression::Member {
-                object,
-                property,
-                position,
-                ..
-            } => {
-                let object = self.expression(object).await?;
-                let key = self.property_key(property).await?;
-                write_member(&object, &key, value).map_err(|e| e.at(*position))
+            Expression::Member { object, path } => {
+                let Some((last, path)) = path.split_last() else {
+                    return Err(not_assignable());
+                };
+                let object = self.member(object, path).await?;
+                let key = self.property_key(&last.property).await?;
+                write_member(&object, &key, value, &mut self.context.memory)
+                    .map_err(|e| e.at(last.position))
             }
-            _ => Err(ArcadeError::new(
-                "only a variable or a member can be assigned",
-            )),
+            _ => Err(not_assignable()),
         }
     }
 
@@ -573,15 +615,15 @@ impl<H: Host> Interpreter<'_, H> {
                 functions::feature_set::filter(&arguments, variables)
             }
             name if functions::feature_set::handles(name, &arguments) => {
-                functions::feature_set::call(name, &arguments, &self.context, self.host).await
+                functions::feature_set::call(name, &arguments, &mut self.context, self.host).await
             }
             "map" | "filter" | "reduce" | "any" | "all" | "none" | "sort" => {
                 self.higher_order(&callee.folded, arguments).await
             }
             name if functions::geometry::handles(name, &arguments) => {
-                functions::geometry::call(name, &arguments, self.host).await
+                functions::geometry::call(name, &arguments, &mut self.context, self.host).await
             }
-            name => functions::call(name, &arguments, &self.context).unwrap_or_else(|| {
+            name => functions::call(name, &arguments, &mut self.context).unwrap_or_else(|| {
                 Err(ArcadeError::new(format!(
                     "'{}' is not a function",
                     callee.written
@@ -601,11 +643,6 @@ impl<H: Host> Interpreter<'_, H> {
                 function.name.written,
                 function.parameters.len(),
                 arguments.len()
-            )));
-        }
-        if self.frames.len() >= MAX_CALL_DEPTH {
-            return Err(ArcadeError::new(format!(
-                "calls nest deeper than {MAX_CALL_DEPTH}"
             )));
         }
         let mut frame = Scope::default();
@@ -633,7 +670,10 @@ impl<H: Host> Interpreter<'_, H> {
     ) -> Result<Value, ArcadeError> {
         match function {
             Value::Function(declaration) => self.call_user(declaration, arguments).await,
-            Value::Builtin(name) => Box::pin(self.call(&Name::new(name), arguments)).await,
+            Value::Builtin(name) => {
+                let result = Box::pin(self.call(&Name::new(name), arguments)).await?;
+                self.context.memory.keep(result)
+            }
             other => Err(ArcadeError::new(format!(
                 "a {} is not a function",
                 other.type_name()
@@ -647,7 +687,10 @@ impl<H: Host> Interpreter<'_, H> {
         arguments: Vec<Value>,
     ) -> Result<Value, ArcadeError> {
         let items = match arguments.first() {
-            Some(Value::Array(items)) => lock(items).clone(),
+            Some(Value::Array(items)) => {
+                let items = lock(items).clone();
+                self.context.memory.keep_array(items)?
+            }
             Some(other) => {
                 return Err(ArcadeError::new(format!(
                     "{name} takes an Array, not a {}",
@@ -657,16 +700,18 @@ impl<H: Host> Interpreter<'_, H> {
             None => return Err(ArcadeError::new(format!("{name} takes an Array"))),
         };
         if name == "sort" {
-            return self.sort(items, arguments.get(1)).await;
+            return self.sort(&items, arguments.get(1)).await;
         }
         let function = arguments
             .get(1)
             .cloned()
             .ok_or_else(|| ArcadeError::new(format!("{name} takes a function")))?;
+        let count = lock(&items).len();
+        let item_at = |index: usize| lock(&items)[index].clone();
         match name {
             "map" => {
-                let mut mapped = Vec::with_capacity(items.len());
-                for item in items {
+                let mut mapped = Vec::with_capacity(count);
+                for item in (0..count).map(item_at) {
                     self.count_loop_step()?;
                     mapped.push(self.call_value(&function, vec![item]).await?);
                 }
@@ -674,7 +719,7 @@ impl<H: Host> Interpreter<'_, H> {
             }
             "filter" => {
                 let mut kept = Vec::new();
-                for item in items {
+                for item in (0..count).map(item_at) {
                     self.count_loop_step()?;
                     let keep = self.call_value(&function, vec![item.clone()]).await?;
                     if matches!(keep, Value::Boolean(true)) {
@@ -684,7 +729,7 @@ impl<H: Host> Interpreter<'_, H> {
                 Ok(Value::array(kept))
             }
             "reduce" => {
-                let mut items = items.into_iter();
+                let mut items = (0..count).map(item_at);
                 let mut accumulated = match arguments.get(2) {
                     Some(initial) => initial.clone(),
                     None => items.next().ok_or_else(|| {
@@ -703,7 +748,7 @@ impl<H: Host> Interpreter<'_, H> {
                     "all" => Some(false),
                     _ => None,
                 };
-                for item in items {
+                for item in (0..count).map(item_at) {
                     self.count_loop_step()?;
                     let result = self.call_value(&function, vec![item]).await?;
                     let result = matches!(result, Value::Boolean(true));
@@ -720,83 +765,105 @@ impl<H: Host> Interpreter<'_, H> {
 
     async fn sort(
         &mut self,
-        items: Vec<Value>,
+        items: &ArrayRef,
         function: Option<&Value>,
     ) -> Result<Value, ArcadeError> {
+        let mut sorted = lock(items).clone();
         let Some(function) = function.cloned() else {
-            let mut sorted = items;
-            sorted.sort_by(default_order);
-            return Ok(Value::array(sorted));
+            return default_sorted(sorted).map(Value::array);
         };
         // merge sort, since the comparison is an async call
-        let mut runs: Vec<Vec<Value>> = items.into_iter().map(|item| vec![item]).collect();
-        while runs.len() > 1 {
-            let mut merged = Vec::with_capacity(runs.len().div_ceil(2));
-            let mut pending = runs.into_iter();
-            while let Some(left) = pending.next() {
-                let Some(right) = pending.next() else {
-                    merged.push(left);
-                    break;
-                };
-                let mut run = Vec::with_capacity(left.len() + right.len());
-                let mut left = left.into_iter().peekable();
-                let mut right = right.into_iter().peekable();
+        let mut width = 1;
+        while width < sorted.len() {
+            let mut merged = Vec::with_capacity(sorted.len());
+            for pair in sorted.chunks(2 * width) {
+                let (left, right) = pair.split_at(width.min(pair.len()));
+                let mut left = left.iter().peekable();
+                let mut right = right.iter().peekable();
                 while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
                     self.count_loop_step()?;
-                    let order = self
-                        .call_value(&function, vec![a.clone(), b.clone()])
-                        .await?;
-                    if to_number(&order) > 0.0 {
-                        run.extend(right.next());
-                    } else {
-                        run.extend(left.next());
-                    }
+                    let compared = vec![Value::clone(a), Value::clone(b)];
+                    let order = self.call_value(&function, compared).await?;
+                    let next = match to_number(&order) > 0.0 {
+                        true => right.next(),
+                        false => left.next(),
+                    };
+                    merged.extend(next.cloned());
                 }
-                run.extend(left);
-                run.extend(right);
-                merged.push(run);
+                merged.extend(left.cloned());
+                merged.extend(right.cloned());
             }
-            runs = merged;
+            sorted = merged;
+            width *= 2;
         }
-        Ok(Value::array(runs.pop().unwrap_or_default()))
+        Ok(Value::array(sorted))
     }
 }
 
-// arcade sorts numbers and dates by value, nulls last, and anything else by its text
-fn default_order(a: &Value, b: &Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Greater,
-        (_, Value::Null) => Ordering::Less,
-        (Value::Number(_), Value::Number(_))
-        | (Value::Date(_), Value::Date(_))
-        | (Value::DateOnly(_), Value::DateOnly(_))
-        | (Value::Time(_), Value::Time(_)) => compare(a, b).unwrap_or(Ordering::Equal),
+fn default_sorted(items: Vec<Value>) -> Result<Vec<Value>, ArcadeError> {
+    // esri leaves an Array with a Dictionary or another container in its order
+    if items.iter().any(|item| {
+        matches!(
+            item,
+            Value::Array(_)
+                | Value::Dictionary(_)
+                | Value::Feature(_)
+                | Value::Geometry(_)
+                | Value::FeatureSet(_)
+                | Value::Datastore
+        )
+    }) {
+        return Ok(items);
+    }
+    let (nulls, mut sorted): (Vec<Value>, Vec<Value>) = items.into_iter().partition(Value::is_null);
+    let one_type = sorted
+        .windows(2)
+        .all(|pair| pair[0].type_name() == pair[1].type_name());
+    match sorted.first() {
+        Some(Value::Number(_)) if one_type => sorted.sort_by(|a, b| {
+            let (a, b) = (to_number(a), to_number(b));
+            a.partial_cmp(&b)
+                .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+        }),
+        Some(Value::Date(_) | Value::DateOnly(_) | Value::Time(_)) if one_type => {
+            sorted.sort_by(|a, b| compare(a, b).unwrap_or(Ordering::Equal))
+        }
         _ => {
-            let text = |value: &Value| to_text(value).unwrap_or_default();
-            text(a).encode_utf16().cmp(text(b).encode_utf16())
+            let mut allowance = Allowance::default();
+            let mut keyed = Vec::with_capacity(sorted.len());
+            for item in sorted {
+                let text = to_text(&item)?;
+                allowance.spend(text.len())?;
+                keyed.push((text, item));
+            }
+            keyed.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            sorted = keyed.into_iter().map(|(_, item)| item).collect();
         }
     }
+    sorted.extend(nulls);
+    Ok(sorted)
 }
 
-fn loop_keys(iterable: &Value) -> Result<Vec<Value>, ArcadeError> {
+fn index_values(count: usize, memory: &mut Memory) -> Result<Vec<Value>, ArcadeError> {
+    memory.charge_items(count)?;
+    Ok((0..count)
+        .map(|index| Value::Number(index as f64))
+        .collect())
+}
+
+fn loop_keys(iterable: &Value, memory: &mut Memory) -> Result<Vec<Value>, ArcadeError> {
     Ok(match iterable {
-        Value::Array(items) => (0..lock(items).len())
-            .map(|i| Value::Number(i as f64))
-            .collect(),
-        Value::Text(text) => (0..text.chars().count())
-            .map(|i| Value::Number(i as f64))
-            .collect(),
+        Value::Array(items) => index_values(lock(items).len(), memory)?,
+        Value::Text(text) => index_values(text.chars().count(), memory)?,
         Value::Dictionary(dictionary) => lock(dictionary)
             .entries()
             .iter()
-            .map(|(k, _)| Value::Text(k.clone()))
+            .map(|(k, _)| Value::text(k.as_str()))
             .collect(),
         Value::Feature(feature) => feature
             .attributes
             .iter()
-            .map(|(k, _)| Value::Text(k.clone()))
+            .map(|(k, _)| Value::text(k.as_str()))
             .collect(),
         other => {
             return Err(ArcadeError::new(format!(
@@ -807,10 +874,13 @@ fn loop_keys(iterable: &Value) -> Result<Vec<Value>, ArcadeError> {
     })
 }
 
-fn loop_values(iterable: &Value) -> Result<Vec<Value>, ArcadeError> {
+fn loop_values(iterable: &Value, memory: &mut Memory) -> Result<Vec<Value>, ArcadeError> {
     Ok(match iterable {
         Value::Array(items) => lock(items).clone(),
-        Value::Text(text) => text.chars().map(|c| Value::Text(c.to_string())).collect(),
+        Value::Text(text) => {
+            memory.charge(text.chars().count().saturating_mul(TEXT_BYTES))?;
+            text.chars().map(|c| Value::text(c.to_string())).collect()
+        }
         Value::Dictionary(dictionary) => lock(dictionary)
             .entries()
             .iter()
@@ -825,7 +895,12 @@ fn loop_values(iterable: &Value) -> Result<Vec<Value>, ArcadeError> {
     })
 }
 
-fn read_member(object: &Value, key: &Value, safe: bool) -> Result<Value, ArcadeError> {
+fn read_member(
+    object: &Value,
+    key: &Value,
+    safe: bool,
+    memory: &mut Memory,
+) -> Result<Value, ArcadeError> {
     let missing = |what: String| {
         if safe {
             Ok(Value::Null)
@@ -853,12 +928,12 @@ fn read_member(object: &Value, key: &Value, safe: bool) -> Result<Value, ArcadeE
         (Value::Text(text), Value::Number(index)) => {
             let chars: Vec<char> = text.chars().collect();
             match array_index(*index, chars.len()) {
-                Some(i) => Ok(Value::Text(chars[i].to_string())),
+                Some(i) => Ok(Value::text(chars[i].to_string())),
                 None => missing(format!("index {index} is outside the text")),
             }
         }
         (Value::Geometry(geometry), Value::Text(name)) => {
-            match functions::geometry::member(geometry, name)? {
+            match functions::geometry::member(geometry, name, memory)? {
                 Some(value) => Ok(value),
                 None => missing(format!("a geometry has no member '{name}'")),
             }
@@ -871,13 +946,24 @@ fn read_member(object: &Value, key: &Value, safe: bool) -> Result<Value, ArcadeE
     }
 }
 
-fn write_member(object: &Value, key: &Value, value: Value) -> Result<(), ArcadeError> {
+fn not_assignable() -> ArcadeError {
+    ArcadeError::new("only a variable or a member can be assigned")
+}
+
+fn write_member(
+    object: &Value,
+    key: &Value,
+    value: Value,
+    memory: &mut Memory,
+) -> Result<(), ArcadeError> {
     match (object, key) {
         (Value::Dictionary(dictionary), Value::Text(name)) => {
+            memory.charge_entry(name)?;
             lock(dictionary).set(name, value);
             Ok(())
         }
         (Value::Array(items), Value::Number(index)) => {
+            memory.charge_items(1)?;
             let mut items = lock(items);
             if *index == items.len() as f64 {
                 items.push(value);
@@ -924,7 +1010,7 @@ fn binary(operator: BinaryOperator, left: &Value, right: &Value) -> Result<Value
     Ok(match operator {
         Add => match (left, right) {
             (Value::Text(_), _) | (_, Value::Text(_)) => {
-                Value::Text(to_text(left)? + &to_text(right)?)
+                Value::text(to_text(left)? + &to_text(right)?)
             }
             _ => {
                 let (a, b) = numbers();

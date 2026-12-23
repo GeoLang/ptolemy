@@ -19,96 +19,15 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::grant::WriteGrant;
+use crate::permission::Writer;
 use crate::postgres::{PgStore, StoreError};
 use crate::topology::{Scope, check_rule, validate_topology_rule};
 use crate::write_rules::{
-    BranchViolation, check_stored_features, dataset_write_rules, stored_features_conflict,
+    BranchViolation, check_stored_features, dataset_write_rules, lock_dataset_branches,
+    stored_features_conflict,
 };
 use ptolemy_core::schema::{Domain, DomainConstraint, Subtype};
-use ptolemy_core::topology::{TopologyRule, TopologyRuleBody};
-
-// ─── Relationships ──────────────────────────────────────────────────
-
-/// A relationship class spans two datasets, so it takes a grant on each. The
-/// ids come from the grants, which is what makes "both sides were checked" a
-/// property of the call rather than of the handler remembering to pass the same
-/// ids twice.
-pub struct RelationshipClassInput<'a> {
-    pub name: &'a str,
-    pub origin_foreign_key: &'a str,
-    pub cardinality: &'a str,
-    pub forward_label: &'a str,
-    pub backward_label: &'a str,
-    pub is_composite: bool,
-}
-
-impl PgStore {
-    pub async fn create_relationship_class(
-        &self,
-        origin: &WriteGrant,
-        destination: &WriteGrant,
-        input: &RelationshipClassInput<'_>,
-    ) -> Result<Uuid, StoreError> {
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO relationship_classes
-                (id, name, origin_dataset_id, destination_dataset_id, origin_foreign_key, cardinality, forward_label, backward_label, is_composite)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(id)
-        .bind(input.name)
-        .bind(origin.id())
-        .bind(destination.id())
-        .bind(input.origin_foreign_key)
-        .bind(input.cardinality)
-        .bind(input.forward_label)
-        .bind(input.backward_label)
-        .bind(input.is_composite)
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
-    }
-
-    pub async fn delete_relationship_class(&self, grant: &WriteGrant) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM relationship_classes WHERE id = $1")
-            .bind(grant.id())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// `grant` is on the relationship class, which is what the route names and
-    /// what the ladder resolved to its two datasets.
-    pub async fn create_relationship_record(
-        &self,
-        grant: &WriteGrant,
-        origin_feature_id: Uuid,
-        destination_feature_id: Uuid,
-        properties: &Value,
-    ) -> Result<Uuid, StoreError> {
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO relationship_records (id, relationship_class_id, origin_feature_id, destination_feature_id, properties)
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(id)
-        .bind(grant.id())
-        .bind(origin_feature_id)
-        .bind(destination_feature_id)
-        .bind(properties)
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
-    }
-
-    pub async fn delete_relationship_record(&self, grant: &WriteGrant) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM relationship_records WHERE id = $1")
-            .bind(grant.id())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-}
+use ptolemy_core::topology::{Covering, TopologyRule, TopologyRuleBody};
 
 // ─── Cartography ────────────────────────────────────────────────────
 
@@ -371,6 +290,7 @@ impl PgStore {
     ) -> Result<Uuid, StoreError> {
         let dataset_id = grant.id();
         let mut tx = self.pool.begin().await?;
+        lock_dataset_branches(&mut tx, dataset_id).await?;
         // without this lock, concurrent create_subtype calls both see no subtypes and both skip is_default
         sqlx::query("SELECT id FROM datasets WHERE id = $1 FOR UPDATE")
             .bind(dataset_id)
@@ -411,8 +331,17 @@ impl PgStore {
 
     pub async fn delete_subtype(&self, grant: &WriteGrant) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
+        let Some(dataset_id): Option<Uuid> =
+            sqlx::query_scalar("SELECT dataset_id FROM subtypes WHERE id = $1")
+                .bind(grant.id())
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(());
+        };
+        lock_dataset_branches(&mut tx, dataset_id).await?;
         let Some(row) = sqlx::query(
-            "SELECT s.dataset_id, s.code = d.default_subtype_code AS is_default,
+            "SELECT s.code, s.code = d.default_subtype_code AS is_default,
                     (SELECT count(*) FROM subtypes o WHERE o.dataset_id = s.dataset_id) AS count
              FROM subtypes s JOIN datasets d ON d.id = s.dataset_id
              WHERE s.id = $1 FOR UPDATE OF d",
@@ -423,7 +352,23 @@ impl PgStore {
         else {
             return Ok(());
         };
-        let dataset_id: Uuid = row.get("dataset_id");
+        let rules: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM topology_rules
+             WHERE (dataset_id = $1 AND subtype_code = $2)
+                OR (covering_dataset_id = $1 AND covering_subtype_code = $2)
+             ORDER BY id",
+        )
+        .bind(dataset_id)
+        .bind(row.get::<i32, _>("code"))
+        .fetch_all(&mut *tx)
+        .await?;
+        if !rules.is_empty() {
+            let rules: Vec<String> = rules.iter().map(Uuid::to_string).collect();
+            return Err(StoreError::Conflict(format!(
+                "topology rules use this subtype: {}",
+                rules.join(", ")
+            )));
+        }
         let is_default = row.get::<Option<bool>, _>("is_default").unwrap_or(false);
         let count: i64 = row.get("count");
         if is_default && count > 1 {
@@ -1429,10 +1374,24 @@ impl PgStore {
     pub async fn create_topology_rule(
         &self,
         grant: &WriteGrant,
+        covering_grant: Option<&WriteGrant>,
         rule: &TopologyRule,
     ) -> Result<Uuid, StoreError> {
+        let covering = match (rule.covering, covering_grant) {
+            (Some(covering), Some(grant)) => Some(Covering {
+                dataset_id: grant.id(),
+                ..covering
+            }),
+            (None, _) => None,
+            (Some(_), None) => {
+                return Err(StoreError::Forbidden(
+                    "a rule needs a write grant on its covering dataset".into(),
+                ));
+            }
+        };
         let rule = TopologyRule {
             dataset_id: grant.id(),
+            covering,
             ..rule.clone()
         };
         let mut tx = self.pool.begin().await?;
@@ -1481,7 +1440,9 @@ impl PgStore {
         .await?;
         let mut violations = Vec::new();
         for branch_id in dataset_branches {
-            for violation in check_rule(&mut tx, &rule, branch_id, Scope::Branch).await? {
+            // both grants were checked, so the caller can read both datasets
+            let writer = &Writer::Unenforced;
+            for violation in check_rule(&mut tx, &rule, branch_id, Scope::Branch, writer).await? {
                 violations.push(BranchViolation {
                     branch_id,
                     violation,
@@ -1495,17 +1456,22 @@ impl PgStore {
         Ok(id)
     }
 
-    pub async fn delete_topology_rule(&self, grant: &WriteGrant) -> Result<(), StoreError> {
-        let deleted = sqlx::query("DELETE FROM topology_rules WHERE id = $1")
-            .bind(grant.id())
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
+    pub async fn delete_topology_rule(
+        &self,
+        grant: &WriteGrant,
+        rule_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let deleted = sqlx::query(
+            "DELETE FROM topology_rules
+             WHERE id = $2 AND (dataset_id = $1 OR covering_dataset_id = $1)",
+        )
+        .bind(grant.id())
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         if deleted == 0 {
-            return Err(StoreError::NotFound(format!(
-                "topology rule {}",
-                grant.id()
-            )));
+            return Err(StoreError::NotFound("not found".into()));
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
 // Comprehensive tests for ptolemy-core data types and validation logic.
 
+use ptolemy_core::geoconvert::{geojson_to_wkb, map_wkb_coordinates, wkb_shape, wkb_to_geojson};
 use ptolemy_core::schema::{
     CodedValue, DatasetWriteRules, Domain, DomainConstraint, DomainFieldType, FieldBound,
     ResolvedVersion, Subtype, Subtypes, VersionOperation, parse_date,
@@ -1519,4 +1520,52 @@ fn test_dataset_creation() {
     assert_eq!(back.name, "parcels");
     assert_eq!(back.srid, 4326);
     assert_eq!(back.geometry_type, GeometryType::Polygon);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Nested geometry collections
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn nested_collections(depth: usize) -> Vec<u8> {
+    let mut wkb = [1, 7, 0, 0, 0, 1, 0, 0, 0].repeat(depth);
+    wkb.extend([1, 1, 0, 0, 0]);
+    wkb.extend([0; 16]);
+    wkb
+}
+
+#[test]
+fn deeply_nested_wkb_is_refused_by_every_reader() {
+    let deep = nested_collections(100_000);
+    let refusals = [
+        wkb_shape(&deep).err(),
+        wkb_to_geojson(&deep).err(),
+        map_wkb_coordinates(&deep, &mut |x, y| Ok((x, y))).err(),
+    ];
+    for refusal in refusals {
+        let message = refusal.unwrap().to_string();
+        assert!(message.contains("nested"), "{message}");
+    }
+
+    let shallow = nested_collections(3);
+    assert_eq!(wkb_shape(&shallow).unwrap().vertex_count, 1);
+    assert_eq!(
+        map_wkb_coordinates(&shallow, &mut |x, y| Ok((x, y))).unwrap(),
+        shallow
+    );
+}
+
+#[test]
+fn deeply_nested_geojson_is_refused() {
+    let nested = |depth: usize| {
+        (0..depth).fold(
+            json!({"type": "Point", "coordinates": [1.0, 2.0]}),
+            |inner, _| json!({"type": "GeometryCollection", "geometries": [inner]}),
+        )
+    };
+    let message = geojson_to_wkb(&nested(50)).unwrap_err().to_string();
+    assert!(message.contains("nested"), "{message}");
+    assert_eq!(
+        wkb_to_geojson(&geojson_to_wkb(&nested(3)).unwrap()).unwrap()["type"],
+        "GeometryCollection"
+    );
 }

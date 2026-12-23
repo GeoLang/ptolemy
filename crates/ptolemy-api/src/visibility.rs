@@ -18,14 +18,14 @@
 //! changeset, a merge request, a feature, a raster or point cloud catalog and its
 //! tiles or patches, an attachment, a network, an LRS route, a symbology or label
 //! rule, a domain, a subtype, an attribute rule or its error row, a trajectory,
-//! a webhook, a relationship class or record. The store's
+//! a webhook or a relationship class. The store's
 //! `content_named_by` resolves all of them to a dataset. A request that
 //! names none of them has no dataset in scope and passes, and so does a request
 //! that names only public ones.
 //!
-//! A relationship class spans two datasets and resolves to both, which is why
-//! `allowed` requires every private dataset in scope to be granted rather than
-//! any one of them.
+//! A relationship class spans two datasets, or three with a mapping dataset, and
+//! resolves to all of them, which is why `may_read` requires every private
+//! dataset in scope to be granted rather than any one of them.
 //!
 //! Unauthorized reads answer 404, not 403, and an id that names nothing gets the
 //! same answer from this layer, so a private id cannot be confirmed by probing.
@@ -62,13 +62,14 @@ const CHECKED_QUERY_PARAMETERS: [&str; 4] =
     ["branch", "branch_id", "dataset_id", "since_changeset"];
 
 /// Routes whose ids name no dataset content, or whose handler checks access.
-const UNCHECKED_ROUTES: [&str; 7] = [
+const UNCHECKED_ROUTES: [&str; 8] = [
     "/arcgis/rest/services/",
     "/api/v1/checks/",
     "/api/v1/crs/",
     "/api/v1/projects/",
     "/api/v1/tiles/tileMatrixSets/",
     "/api/v1/topologies/",
+    "/api/v1/topology-rules/",
     "/api/v1/workspaces/",
 ];
 
@@ -202,15 +203,22 @@ pub async fn ensure_readable(
     actor: &crate::Actor,
     ids: &[Uuid],
 ) -> Result<(), StoreError> {
+    match is_readable(store, actor, ids).await? {
+        true => Ok(()),
+        false => Err(StoreError::NotFound("not found".into())),
+    }
+}
+
+pub async fn is_readable(
+    store: &AppState,
+    actor: &crate::Actor,
+    ids: &[Uuid],
+) -> Result<bool, StoreError> {
     if !actor.enforces() {
-        return Ok(());
+        return Ok(true);
     }
     let content = store.content_named_by(ids).await?;
-    if may_read(store, actor.claims(), &content.private_datasets).await? {
-        Ok(())
-    } else {
-        Err(StoreError::NotFound("not found".into()))
-    }
+    may_read(store, actor.claims(), &content.private_datasets).await
 }
 
 // ─── Writes ─────────────────────────────────────────────────────────

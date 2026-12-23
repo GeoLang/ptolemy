@@ -6,6 +6,7 @@ pub mod functions;
 pub mod host;
 mod interpreter;
 mod lexer;
+pub mod memory;
 mod parser;
 pub mod rule_result;
 pub mod syntax;
@@ -14,7 +15,7 @@ pub mod value;
 use std::collections::BTreeSet;
 use std::fmt;
 
-pub use host::{Answer, Bind, GeometryQuery, Host, Output, RelatedRows, Statistic};
+pub use host::{Answer, Bind, GeometryQuery, Host, Output, Statistic};
 pub use interpreter::{Globals, evaluate};
 pub use value::Value;
 
@@ -93,6 +94,14 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
     })
 }
 
+// a debug build uses up to 22 KiB of stack for each level, and tokio's threads have 2 MiB
+const FREE_STACK_BYTES: usize = 256 * 1024;
+const ADDED_STACK_BYTES: usize = 1024 * 1024;
+
+fn with_enough_stack<T>(run: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(FREE_STACK_BYTES, ADDED_STACK_BYTES, run)
+}
+
 const SUPPORTED_GLOBALS: &[&str] = &[
     "$feature",
     "$originalfeature",
@@ -143,7 +152,7 @@ impl Program {
                 && name.folded == "featuresetbyname"
             {
                 names.push(match arguments.get(1) {
-                    Some(Expression::Text(title)) => FeatureSetName::Literal(title.clone()),
+                    Some(Expression::Text(title)) => FeatureSetName::Literal(title.to_string()),
                     _ => FeatureSetName::NotLiteral,
                 });
             }
@@ -175,12 +184,13 @@ fn walk_statement<'a>(statement: &'a Statement, visit: &mut impl FnMut(Node<'a>)
         }
         Statement::Expression(expression) => walk_expression(expression, visit),
         Statement::If {
-            condition,
-            then,
+            branches,
             otherwise,
         } => {
-            walk_expression(condition, visit);
-            walk_statement(then, visit);
+            for (condition, then) in branches {
+                walk_expression(condition, visit);
+                walk_statement(then, visit);
+            }
             if let Some(otherwise) = otherwise {
                 walk_statement(otherwise, visit);
             }
@@ -239,12 +249,12 @@ fn walk_expression<'a>(expression: &'a Expression, visit: &mut impl FnMut(Node<'
             }
         }
         Expression::Identifier(name, _) => visit(Node::Identifier(name)),
-        Expression::Member {
-            object, property, ..
-        } => {
+        Expression::Member { object, path } => {
             walk_expression(object, visit);
-            if let Property::Computed(index) = property {
-                walk_expression(index, visit);
+            for access in path {
+                if let Property::Computed(index) = &access.property {
+                    walk_expression(index, visit);
+                }
             }
         }
         Expression::Call {
@@ -256,9 +266,16 @@ fn walk_expression<'a>(expression: &'a Expression, visit: &mut impl FnMut(Node<'
             }
         }
         Expression::Unary { operand, .. } => walk_expression(operand, visit),
-        Expression::Binary { left, right, .. } | Expression::Logical { left, right, .. } => {
-            walk_expression(left, visit);
-            walk_expression(right, visit);
+        Expression::Binary { first, rest } => {
+            walk_expression(first, visit);
+            for (_, operand) in rest {
+                walk_expression(operand, visit);
+            }
+        }
+        Expression::Logical { operands, .. } => {
+            for operand in operands {
+                walk_expression(operand, visit);
+            }
         }
         Expression::Assign { target, value, .. } => {
             walk_expression(target, visit);
