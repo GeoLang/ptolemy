@@ -144,10 +144,6 @@ needs its own copy of these parameters.
 | `DATABASE_URL` | PostgreSQL connection URL | (required) |
 | `PLATFORM_JWT_SECRET` | HS256 signing secret, 32 bytes or more, shared with the other GeoLang services | (required to serve) |
 | `PTOLEMY_AUTH_DISABLED` | `true` serves with auth off, for development only | `false` |
-| `PTOLEMY_OIDC_ISSUER_URL` | Keycloak realm URL. The authorize, token and userinfo URLs are built as `{issuer}/protocol/openid-connect/...` with no discovery document, so other providers do not work | (OIDC off) |
-| `PTOLEMY_OIDC_CLIENT_ID` | OAuth2 client ID | |
-| `PTOLEMY_OIDC_CLIENT_SECRET` | OAuth2 client secret | |
-| `PTOLEMY_OIDC_REDIRECT_URL` | Callback URL for the OIDC flow | |
 | `SMTP_URL` | SMTP relay for invitation email, e.g. `smtp://user:pass@mail.example.com:587?tls=required` | (no email) |
 | `SMTP_FROM` | Sender address on invitation email | (no email) |
 | `PUBLIC_BASE_URL` | Where the viewer is served, used to build the invitation link | (no email) |
@@ -167,9 +163,6 @@ needs its own copy of these parameters.
 | `PTOLEMY_MAX_MEMBERS_PER_PROJECT` | Direct members one project may hold | (no limit) |
 | `PTOLEMY_MAX_STATE_KEYS_PER_PROJECT` | Project state keys one project may hold | (no limit) |
 | `RUST_LOG` | Log filter | (the image sets `info,ptolemy=debug`) |
-
-The OIDC callback answers `{access_token, user}`, where `access_token` is a
-Ptolemy JWT with role `editor` for every user the provider signs in.
 
 The `PTOLEMY_MAX_*` quotas are checked in the same transaction as the insert
 they limit, under a lock per user, so parallel requests cannot pass one
@@ -1015,7 +1008,7 @@ before the layers draw.
 ## API Endpoints
 
 A key a route does not declare is refused: `422` in a JSON body, `400` in a
-query string, naming the key. Exempt are the OIDC callback,
+query string, naming the key. Exempt are
 `/api/v1/ogc/collections/{id}/items` and `/api/v1/stac/search`, whose callers
 are outside this codebase.
 
@@ -1084,9 +1077,6 @@ are outside this codebase.
 | GET | `/api/v1/reviews/{id}/comments` | List comments |
 | POST | `/api/v1/reviews/{id}/comments` | Add comment |
 | GET | `/metrics` | Prometheus metrics (admin) |
-| GET | `/auth/oidc/login` | OIDC SSO login |
-| GET | `/auth/oidc/callback` | OIDC callback |
-| GET | `/auth/oidc/config` | Whether OIDC is enabled, and the issuer URL when it is |
 | GET | `/review` | Merge request UI. Sends the token pasted into its header field. The map draws inserted and updated geometries. A delete carries no geometry in the diff, so it is only listed |
 | GET | `/conflicts` | Conflict resolution UI. Sends the token pasted into its header field |
 | GET | `/api/v1/datasets/{id}/schema` | Get dataset schema |

@@ -42,14 +42,6 @@ use uuid::Uuid;
 /// One line per route, and the reason. Nothing else may be left out.
 const SKIPPED: &[(&str, &str)] = &[
     (
-        "GET /auth/oidc/login",
-        "redirects to the configured provider, so calling it is a network call, not a query",
-    ),
-    (
-        "GET /auth/oidc/callback",
-        "exchanges a code with the provider, so calling it is a network call, not a query",
-    ),
-    (
         "POST /arcgis/rest/services/{service}/FeatureServer/{layer}/{oid}/addAttachment",
         "takes a multipart upload, which api_integration.rs covers",
     ),

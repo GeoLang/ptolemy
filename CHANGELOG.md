@@ -38,6 +38,11 @@ All notable changes to this project will be documented in this file.
 - 2026-12-23: a feature attachment upload takes a 32 MiB body, where the limit
   was 2 MB.
 
+### Removed
+
+- 2026-12-23: single sign-on, with `/auth/oidc/*` and the `PTOLEMY_OIDC_*`
+  variables. The login had no `state` check and gave every user the editor role.
+
 ### Fixed
 
 - 2026-12-23: a geometry with collections nested more than 32 deep is refused.

@@ -129,8 +129,6 @@
 <li>Project access inherited from workspace membership</li>
 <li>Direct project membership for project-only access</li>
 <li>A dataset attached to a project is reached by its members: viewer reads, editor writes, owner administers</li>
-<li>OIDC Single Sign-On against Keycloak: the three endpoint URLs are built from the issuer as <code>/protocol/openid-connect/…</code>, so a provider that spells them differently does not work</li>
-<li>The OIDC callback answers a Ptolemy JWT with role editor for every user it signs in</li>
 <li>API keys (<code>ptk_</code>) from <code>ptolemy api-key create</code>, and scoped tool tokens</li>
 <li>Per-dataset and per-branch grants: read, write, admin</li>
 </ul>

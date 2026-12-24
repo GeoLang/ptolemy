@@ -883,16 +883,6 @@ pub fn generate_token(secret: &str, sub: &str, role: Role, ttl_secs: u64) -> Str
     .unwrap()
 }
 
-/// Generate a JWT token using the configured secret (for OIDC callback).
-/// Returns Err if PLATFORM_JWT_SECRET is not set.
-pub fn generate_token_from_env(sub: &str, role: Role) -> Result<String, String> {
-    let config = AuthConfig::from_env();
-    if !config.enabled {
-        return Err("JWT secret not configured (set PLATFORM_JWT_SECRET)".into());
-    }
-    Ok(generate_token(&config.secret, sub, role, 86400))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

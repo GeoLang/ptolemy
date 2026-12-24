@@ -23,7 +23,6 @@ pub mod lrs;
 pub mod metrics;
 pub mod network;
 pub mod ogc;
-pub mod oidc;
 pub mod pointcloud;
 pub mod project_state;
 pub mod qgis;
@@ -56,14 +55,10 @@ use ptolemy_storage::PgStore;
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
 
-pub use auth::{
-    Access, Actor, AuthConfig, AuthEnabled, Claims, Role, classify, generate_token,
-    generate_token_from_env,
-};
+pub use auth::{Access, Actor, AuthConfig, AuthEnabled, Claims, Role, classify, generate_token};
 pub use delivery::{DeliveryWorker, MAX_DELIVERY_ATTEMPTS, spawn_delivery_worker};
 pub use email::EmailConfig;
 pub use metrics::{init_metrics, record_domain_event};
-pub use oidc::OidcConfig;
 
 pub type AppState = Arc<PgStore>;
 
@@ -95,10 +90,7 @@ fn traced_uri(uri: &Uri) -> String {
     let redacted = query
         .split('&')
         .map(|pair| match pair.split_once('=') {
-            // token is the arcgis credential, code the oidc authorization code
-            Some((name, _))
-                if name.eq_ignore_ascii_case("token") || name.eq_ignore_ascii_case("code") =>
-            {
+            Some((name, _)) if name.eq_ignore_ascii_case("token") => {
                 format!("{name}={REDACTED}")
             }
             _ => pair.to_string(),
@@ -178,7 +170,6 @@ pub fn app_with_config(
         // not under /api/v1: an Esri client builds every URL from
         // /arcgis/rest/services, which is where it expects to find it
         .merge(arcgis::arcgis_routes())
-        .merge(oidc::oidc_routes())
         .merge(metrics::metrics_routes(prom_handle))
         .layer(Extension(email))
         .layer(Extension(webhook_private_hosts))
@@ -240,8 +231,6 @@ mod tests {
             &format!("/arcgis/rest/services?TOKEN={secret}"),
             &format!("/arcgis/rest/services?token={secret}&token={secret}"),
             &format!("https://host/arcgis/rest/services?token={secret}"),
-            &format!("/auth/callback?code={secret}&state=xyz"),
-            &format!("/auth/callback?CODE={secret}"),
         ] {
             let out = traced(uri);
             assert!(!out.contains(secret), "{uri} traced as {out}");
