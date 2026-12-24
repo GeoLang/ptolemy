@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 ### Added
 
 - 2026-12-23: `POST /api/v1/commits` commits to several branches in one
@@ -42,6 +44,7 @@ All notable changes to this project will be documented in this file.
 
 - 2026-12-23: single sign-on, with `/auth/oidc/*` and the `PTOLEMY_OIDC_*`
   variables. The login had no `state` check and gave every user the editor role.
+  Single sign-on is in tiletopia from v0.7.0.
 
 ### Fixed
 
