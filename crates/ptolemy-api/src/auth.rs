@@ -288,7 +288,7 @@ const COMPUTE_ONLY_SEGMENTS: [&str; 2] = ["/geoprocessing/", "/3d/"];
 
 /// The rest of the endpoints that take a POST body because the request is too
 /// big for a query string but write nothing. See [`needs_write_grant`].
-const COMPUTE_ONLY_SUFFIXES: [&str; 15] = [
+const COMPUTE_ONLY_SUFFIXES: [&str; 14] = [
     // network analysis over an existing graph
     "/trace",
     "/shortest-path",
@@ -310,7 +310,6 @@ const COMPUTE_ONLY_SUFFIXES: [&str; 15] = [
     "/trajectories/nearest",
     // vertical slices that return a computed answer and tell the caller to
     // commit it themselves
-    "/surveys/compare",
     "/coverage/simulate",
 ];
 

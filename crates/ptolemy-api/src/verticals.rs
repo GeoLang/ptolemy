@@ -23,7 +23,6 @@ pub fn vertical_routes() -> Router<AppState> {
         .route("/sensors", get(list_sensors))
         .route("/sensors/readings", get(sensor_readings))
         // Construction
-        .route("/surveys/compare", post(survey_compare))
         .route("/construction/surveys", get(list_surveys))
         .route("/construction/milestones", get(list_milestones))
         // Agriculture
@@ -155,109 +154,8 @@ async fn sensor_readings(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Construction — survey comparison, milestones
+// Construction — surveys, milestones
 // ═══════════════════════════════════════════════════════════════════
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SurveyCompareRequest {
-    branch_id: Uuid,
-    /// Feature IDs of two surveys to compare
-    survey_a: Uuid,
-    survey_b: Uuid,
-}
-
-#[derive(Serialize)]
-struct SurveyCompareResponse {
-    survey_a: Uuid,
-    survey_b: Uuid,
-    point_count_a: usize,
-    point_count_b: usize,
-    elevation_diff_stats: Option<ElevationStats>,
-}
-
-#[derive(Serialize)]
-struct ElevationStats {
-    mean_diff: f64,
-    max_cut: f64,
-    max_fill: f64,
-    net_volume_m3: f64,
-}
-
-async fn named_feature(
-    store: &AppState,
-    branch_id: Uuid,
-    feature_id: Uuid,
-) -> Result<ptolemy_core::Feature, VerticalError> {
-    store
-        .feature_on_branch(branch_id, feature_id)
-        .await
-        .map_err(|error| match error {
-            StoreError::NotFound(_) => VerticalError::BadRequest(error.to_string()),
-            _ => VerticalError::Store(error),
-        })
-}
-
-async fn survey_compare(
-    State(store): State<AppState>,
-    actor: Actor,
-    Json(req): Json<SurveyCompareRequest>,
-) -> Result<Json<SurveyCompareResponse>, VerticalError> {
-    // the branch comes from the body, so the visibility layer cannot see it
-    crate::visibility::ensure_readable(&store, &actor, &[req.branch_id])
-        .await
-        .map_err(VerticalError::Store)?;
-    let survey_a = named_feature(&store, req.branch_id, req.survey_a).await?;
-    let survey_b = named_feature(&store, req.branch_id, req.survey_b).await?;
-    let point_count = |survey: &ptolemy_core::Feature| {
-        survey
-            .properties
-            .get("point_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize
-    };
-    let mean_elevation = |survey: &ptolemy_core::Feature| {
-        survey
-            .properties
-            .get("mean_elevation")
-            .and_then(|v| v.as_f64())
-            .ok_or_else(|| {
-                VerticalError::BadRequest(format!("survey {} has no mean_elevation", survey.id))
-            })
-    };
-
-    let diff = mean_elevation(&survey_b)? - mean_elevation(&survey_a)?;
-    let shared_area_m2: f64 = sqlx::query_scalar(
-        "SELECT ST_Area(ST_Intersection(
-             ST_MakeValid(ST_GeomFromWKB($1, 4326)),
-             ST_MakeValid(ST_GeomFromWKB($2, 4326))
-         )::geography)",
-    )
-    .bind(&survey_a.geometry_wkb)
-    .bind(&survey_b.geometry_wkb)
-    .fetch_one(store.read_pool())
-    .await
-    .map_err(|e| VerticalError::Store(e.into()))?;
-    if shared_area_m2 == 0.0 {
-        return Err(VerticalError::BadRequest(
-            "the surveys have no polygon area in common, so there is no volume between them".into(),
-        ));
-    }
-    let stats = ElevationStats {
-        mean_diff: diff,
-        max_cut: diff.min(0.0).abs(),
-        max_fill: diff.max(0.0),
-        net_volume_m3: diff * shared_area_m2,
-    };
-
-    Ok(Json(SurveyCompareResponse {
-        survey_a: req.survey_a,
-        survey_b: req.survey_b,
-        point_count_a: point_count(&survey_a),
-        point_count_b: point_count(&survey_b),
-        elevation_diff_stats: Some(stats),
-    }))
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -437,7 +335,13 @@ async fn field_ndvi(
     State(store): State<AppState>,
     Query(params): Query<NdviParams>,
 ) -> Result<Json<NdviResponse>, VerticalError> {
-    let field = named_feature(&store, params.branch_id, params.field_id).await?;
+    let field = store
+        .feature_on_branch(params.branch_id, params.field_id)
+        .await
+        .map_err(|error| match error {
+            StoreError::NotFound(_) => VerticalError::BadRequest(error.to_string()),
+            _ => VerticalError::Store(error),
+        })?;
 
     let p = &field.properties;
     let mean = p.get("ndvi_mean").and_then(|v| v.as_f64());

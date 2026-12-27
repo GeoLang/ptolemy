@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- 2026-12-27: `POST /api/v1/surveys/compare` is gone. Its cut and fill were both
+  the difference of two mean elevations. tiletopia computes them from two
+  surfaces, at `/v1/assets/{id}/earthworks`.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

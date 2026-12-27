@@ -2607,13 +2607,12 @@ async fn test_vertical_routes_find_a_feature_past_the_first_ten_thousand() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["mean_ndvi"], 0.7, "{body}");
 
-    let compare =
-        |survey_b: Uuid| json!({"branch_id": branch_id, "survey_a": wanted, "survey_b": survey_b});
-    let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(wanted)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["point_count_a"], 7, "{body}");
-    assert_eq!(body["elevation_diff_stats"]["mean_diff"], 0.0, "{body}");
-    let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(Uuid::now_v7())).await;
+    let missing = Uuid::now_v7();
+    let (status, body) = get_json(
+        &app,
+        &format!("/api/v1/fields/ndvi?branch_id={branch_id}&field_id={missing}"),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
@@ -8589,39 +8588,6 @@ async fn test_auth_disabled_ignores_visibility() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// `/surveys/compare` takes the branch id in the request body, where the
-/// visibility layer cannot see it, so it checks it itself.
-#[tokio::test]
-async fn test_body_scoped_reads_respect_visibility() {
-    let app = setup_app_authed().await;
-    let (_, branch_id, carol) = seed_private_dataset(&app).await;
-    let eve = token_for_user("eve", Role::Editor);
-    let feature = Uuid::now_v7();
-
-    let calls: Vec<(&str, Value)> = vec![(
-        "/api/v1/surveys/compare",
-        json!({
-            "branch_id": branch_id,
-            "survey_a": feature,
-            "survey_b": Uuid::now_v7()
-        }),
-    )];
-
-    for (uri, body) in calls {
-        let (status, resp) = request_as(&app, "POST", uri, Some(&eve), Some(body.clone())).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "non-granted editor POST {uri}: {resp}"
-        );
-
-        // the owner gets past the visibility check and into the handler, which
-        // then complains about the made-up feature ids rather than hiding the branch
-        let (status, resp) = request_as(&app, "POST", uri, Some(&carol), Some(body)).await;
-        assert_ne!(status, StatusCode::NOT_FOUND, "owner POST {uri}: {resp}");
-    }
-}
-
 /// A raster catalog with one tile inside a private dataset. The tile row goes in
 /// through the store because uploading one through the API needs real raster WKB.
 /// Returns (catalog id, tile id, carol's token).
@@ -13752,7 +13718,7 @@ fn calls(args: &str, name: &str) -> bool {
 /// entry is either a POST that only computes, or grant management, which
 /// rbac.rs gates harder. Adding a route to this list is the only way to opt out,
 /// and it cannot be done from a request.
-const UNGATED_TEMPLATES: [&str; 48] = [
+const UNGATED_TEMPLATES: [&str; 47] = [
     // the FeatureServer's two queries take a POST body only because an object id
     // list is too long for a URL, and extractChanges takes one because the
     // generations it is asked about are JSON. They are the only ungated POSTs on
@@ -13803,7 +13769,6 @@ const UNGATED_TEMPLATES: [&str; 48] = [
     "/api/v1/networks/{id}/tsp",
     "/api/v1/pointclouds/{id}/profile",
     "/api/v1/pointclouds/{id}/query",
-    "/api/v1/surveys/compare",
     "/api/v1/topologies/{name}/validate",
     "/api/v1/trajectories/{id}/simplify",
 ];
@@ -21754,69 +21719,6 @@ async fn comps_search_measures_from_the_geometry_and_returns_the_nearest() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"].as_array().unwrap().len(), 1, "{body}");
     assert_eq!(body["results"][0]["address"], "north", "{body}");
-}
-
-#[tokio::test]
-async fn survey_compare_multiplies_by_the_shared_area() {
-    let (app, _) = setup_app().await;
-    let dataset_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, dataset_id, "main").await;
-    let footprint = |west: f64, east: f64| {
-        polygon_wkb(&[vec![
-            (west, 0.0),
-            (east, 0.0),
-            (east, 0.001),
-            (west, 0.001),
-            (west, 0.0),
-        ]])
-    };
-    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
-    let (unmeasured, point) = (Uuid::now_v7(), Uuid::now_v7());
-    commit_features(
-        &app,
-        branch_id,
-        json!([
-            insert_at(
-                first,
-                footprint(0.0, 0.002),
-                json!({"mean_elevation": 10.0, "point_count": 50})
-            ),
-            insert_at(
-                second,
-                footprint(0.001, 0.003),
-                json!({"mean_elevation": 12.5, "point_count": 70})
-            ),
-            insert_at(
-                unmeasured,
-                footprint(0.0, 0.002),
-                json!({"point_count": 70})
-            ),
-            insert_at(
-                point,
-                point_wkb(0.001, 0.0005),
-                json!({"mean_elevation": 11.0})
-            ),
-        ]),
-    )
-    .await;
-    // the first two footprints have 12,309.07 square metres in common on WGS84
-    let compare =
-        |survey_b: Uuid| json!({"branch_id": branch_id, "survey_a": first, "survey_b": survey_b});
-
-    let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(second)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_near(&body["elevation_diff_stats"]["mean_diff"], 2.5, 1e-9);
-    assert_near(
-        &body["elevation_diff_stats"]["net_volume_m3"],
-        2.5 * 12_309.07,
-        1.0,
-    );
-
-    for (survey, reason) in [(unmeasured, "mean_elevation"), (point, "area")] {
-        let (status, body) = post_json(&app, "/api/v1/surveys/compare", compare(survey)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body["error"].as_str().unwrap().contains(reason), "{body}");
-    }
 }
 
 #[tokio::test]

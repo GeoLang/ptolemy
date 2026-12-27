@@ -520,10 +520,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"event_type":"sweep","from_measure":1.0}"#,
     ),
     (
-        "POST /api/v1/surveys/compare",
-        r#"{"branch_id":"{{branches}}","survey_a":"{{features}}","survey_b":"{{features}}"}"#,
-    ),
-    (
         "POST /api/v1/sync/push",
         r#"{"branch_id":"{{branches}}","message":"sweep","author":"sweep","operations":[{"type":"insert","feature_id":"{{unique}}","geometry_wkb_hex":"0101000000000000000000F03F0000000000000040","properties":{}}]}"#,
     ),

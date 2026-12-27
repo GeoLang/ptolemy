@@ -1299,7 +1299,6 @@ are outside this codebase.
 | **Industry verticals** | | |
 | GET | `/api/v1/sensors` | A branch's features read as sensors |
 | GET | `/api/v1/sensors/readings` | Features read as readings of one sensor |
-| POST | `/api/v1/surveys/compare` | Cut and fill from two features' `mean_elevation`, and net volume over the area their polygons share |
 | GET | `/api/v1/construction/surveys` | Features read as surveys |
 | GET | `/api/v1/construction/milestones` | Features read as milestones |
 | GET | `/api/v1/fields` | Features read as agricultural fields |
