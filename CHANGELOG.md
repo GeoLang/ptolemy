@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-28: a topology rule sent with a check takes `branch_id` and checks
+  that stored branch without an edit or a lock, up to 100,000 features. Two
+  checks run at once.
+
+### Fixed
+
+- 2026-12-28: a gap check of 50,000 areas takes 1.6 s, where it ran into the
+  30 s limit. It also finds a gap beside a corner that lies on the side of its
+  neighbour, when a whole branch is checked.
+- 2026-12-28: a branch with a polygon that crosses itself can be checked, where
+  the overlap check answered 500.
+- 2026-12-28: only its creator can run or delete a check.
+- 2026-12-28: `base_geometry` in the merge preview is the shape both sides
+  started from, where it was the oldest version of the feature.
+- 2026-12-28: finding rule errors on 100,000 features holds back commits for
+  0.7 s in place of 4.5.
+
 ### Removed
 
 - 2026-12-27: `POST /api/v1/surveys/compare` is gone. Its cut and fill were both
