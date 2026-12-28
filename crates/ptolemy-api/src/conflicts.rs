@@ -246,7 +246,10 @@ async fn preview_merge_visual(
         };
         let ours_geom = get_op_geojson(&store, ours).await;
         let theirs_geom = get_op_geojson(&store, theirs).await;
-        let base_geom = get_feature_base_geojson(&store, fid).await;
+        let base_geom = match sides.at_base.get(&fid).and_then(|c| c.geometry_wkb()) {
+            Some(wkb) => geojson_of(&store, wkb).await,
+            None => None,
+        };
 
         // Determine conflict type and suggestion
         let is_delete =
@@ -507,24 +510,15 @@ fn get_op_props(op: &DiffOp) -> serde_json::Value {
 }
 
 async fn get_op_geojson(store: &AppState, op: &DiffOp) -> Option<serde_json::Value> {
-    let wkb = op_wkb(op)?;
+    geojson_of(store, op_wkb(op)?).await
+}
+
+async fn geojson_of(store: &AppState, wkb: &[u8]) -> Option<serde_json::Value> {
     let row = sqlx::query("SELECT ST_AsGeoJSON(ST_GeomFromWKB($1))::jsonb as g")
         .bind(wkb)
         .fetch_optional(store.read_pool())
         .await
         .ok()??;
-    Some(row.get("g"))
-}
-
-async fn get_feature_base_geojson(store: &AppState, feature_id: Uuid) -> Option<serde_json::Value> {
-    let row = sqlx::query(
-        "SELECT ST_AsGeoJSON(geometry)::jsonb as g FROM feature_versions
-         WHERE feature_id = $1 ORDER BY created_at ASC, id ASC LIMIT 1",
-    )
-    .bind(feature_id)
-    .fetch_optional(store.read_pool())
-    .await
-    .ok()??;
     Some(row.get("g"))
 }
 

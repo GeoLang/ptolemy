@@ -3479,6 +3479,10 @@ impl VersionContent {
     pub fn properties(&self) -> &serde_json::Value {
         &self.properties
     }
+
+    pub fn geometry_wkb(&self) -> Option<&[u8]> {
+        self.geometry_wkb.as_deref()
+    }
 }
 
 /// What a three-way merge does with one feature.

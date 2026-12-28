@@ -24591,6 +24591,33 @@ async fn test_check_answers_overlaps_in_source_data_for_an_empty_dataset_and_wri
     assert_eq!(rules, json!([]));
 }
 
+#[tokio::test]
+async fn test_merge_preview_shows_the_shape_both_sides_started_from() {
+    let (app, _) = setup_app().await;
+    let dataset_id = create_dataset(&app).await;
+    let main_id = create_branch(&app, dataset_id, "main").await;
+    let feature = Uuid::now_v7();
+    let moved_to = |x: f64| json!([{"type": "update", "feature_id": feature, "geometry_wkb_hex": point_wkb(x, 0.0)}]);
+    commit_features(
+        &app,
+        main_id,
+        json!([insert_at(feature, point_wkb(1.0, 0.0), json!({}))]),
+    )
+    .await;
+    commit_features(&app, main_id, moved_to(2.0)).await;
+    let fork_id = create_fork(&app, dataset_id, "scenario", main_id).await;
+    commit_features(&app, main_id, moved_to(3.0)).await;
+    commit_features(&app, fork_id, moved_to(4.0)).await;
+
+    let uri = format!("/api/v1/branches/{main_id}/merge/{fork_id}/preview");
+    let (status, body) = get_json(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let conflict = &body["conflicts"][0];
+    let shapes = ["base_geometry", "ours_geometry", "theirs_geometry"]
+        .map(|side| conflict[side]["coordinates"][0].as_f64().unwrap());
+    assert_eq!(shapes, [2.0, 3.0, 4.0], "{body}");
+}
+
 fn row_of_rectangles(count: usize, min_y: f64) -> Vec<Value> {
     (0..count)
         .map(|index| {
