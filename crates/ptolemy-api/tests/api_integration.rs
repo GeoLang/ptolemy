@@ -24591,6 +24591,194 @@ async fn test_check_answers_overlaps_in_source_data_for_an_empty_dataset_and_wri
     assert_eq!(rules, json!([]));
 }
 
+async fn stage_rules(app: &axum::Router, token: &str, rules: Value) -> (String, StatusCode, Value) {
+    let (status, body) =
+        request_as(app, "POST", "/api/v1/checks", Some(token), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let check = format!("/api/v1/checks/{}", body["id"].as_str().unwrap());
+    let (status, body) = request_as(
+        app,
+        "POST",
+        &format!("{check}/topology-rules"),
+        Some(token),
+        Some(rules),
+    )
+    .await;
+    (check, status, body)
+}
+
+fn overlap_rule_for(dataset_id: Uuid, branch_id: Uuid) -> Value {
+    let mut rule = exact_rule("polygons_must_not_overlap");
+    rule["dataset_id"] = json!(dataset_id);
+    rule["branch_id"] = json!(branch_id);
+    rule
+}
+
+#[tokio::test]
+async fn test_check_of_a_stored_branch_runs_beside_a_commit_to_it() {
+    let (app, state) = setup_app_authed_with_state().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let (dataset_id, main_id) = polygon_dataset_as(&app, &carol, "private").await;
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    let inserts = json!([
+        polygon_at(first, rectangle(0.0, 0.0, 1.0, 1.0)),
+        polygon_at(second, rectangle(0.5, 0.5, 1.5, 1.5)),
+        polygon_at(Uuid::now_v7(), rectangle(5.0, 5.0, 6.0, 6.0)),
+    ]);
+    let (status, body) = commit_operations_as(&app, main_id, &carol, inserts).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rules = json!([overlap_rule_for(dataset_id, main_id)]);
+    let (check, status, body) = stage_rules(&app, &carol, rules).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let mut commit_in_progress = state.unguarded_pool().begin().await.unwrap();
+    sqlx::query("SELECT id FROM branches WHERE id = $1 FOR UPDATE")
+        .bind(main_id)
+        .execute(&mut *commit_in_progress)
+        .await
+        .unwrap();
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        request_as(
+            &app,
+            "POST",
+            &format!("{check}/run"),
+            Some(&carol),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .expect("the check waited for the commit");
+    commit_in_progress.rollback().await.unwrap();
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found: Vec<&str> = body["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|violation| violation["feature_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(found, vec![first.to_string(), second.to_string()], "{body}");
+}
+
+#[tokio::test]
+async fn test_check_of_a_branch_with_a_crossed_polygon_finds_its_overlap() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let (dataset_id, main_id) = polygon_dataset_as(&app, &carol, "private").await;
+    let (crossed, overlapping) = (Uuid::now_v7(), Uuid::now_v7());
+    let bowtie = polygon_wkb(&[vec![
+        (0.0, 0.0),
+        (2.0, 2.0),
+        (2.0, 0.0),
+        (0.0, 2.0),
+        (0.0, 0.0),
+    ]]);
+    let inserts = json!([
+        polygon_at(crossed, bowtie),
+        polygon_at(overlapping, rectangle(1.5, 0.5, 3.0, 1.5)),
+        polygon_at(Uuid::now_v7(), rectangle(0.9, 1.5, 1.1, 2.0)),
+    ]);
+    let (status, body) = commit_operations_as(&app, main_id, &carol, inserts).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let mut gaps = overlap_rule_for(dataset_id, main_id);
+    gaps["rule"] = json!("polygons_must_not_have_gaps");
+    let rules = json!([overlap_rule_for(dataset_id, main_id), gaps]);
+    let (check, status, body) = stage_rules(&app, &carol, rules).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let run = format!("{check}/run");
+    let (status, body) = request_as(&app, "POST", &run, Some(&carol), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found: Vec<&str> = body["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|violation| violation["feature_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        found,
+        [crossed.to_string(), overlapping.to_string()],
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn test_check_in_metres_finds_a_gap_between_corners_on_a_neighbours_side() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let (dataset_id, main_id) = polygon_dataset_as(&app, &carol, "private").await;
+    // the gap is 1.5 m wide, its corners are on the sides of the lots below and above
+    let inserts = json!([
+        polygon_at(Uuid::now_v7(), rectangle(9.5190, 47.1390, 9.5208, 47.1394)),
+        polygon_at(Uuid::now_v7(), rectangle(9.5200, 47.1394, 9.5204, 47.1398)),
+        polygon_at(Uuid::now_v7(), rectangle(9.52042, 47.1394, 9.5207, 47.1398)),
+        polygon_at(Uuid::now_v7(), rectangle(9.5190, 47.1398, 9.5208, 47.1400)),
+    ]);
+    let (status, body) = commit_operations_as(&app, main_id, &carol, inserts).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let gaps_wider_than = |half_width: f64| {
+        let app = app.clone();
+        let carol = carol.clone();
+        async move {
+            let rule = json!([{"rule": "polygons_must_not_have_gaps", "dataset_id": dataset_id,
+                "branch_id": main_id, "tolerance": half_width, "tolerance_srid": 32632}]);
+            let (check, status, body) = stage_rules(&app, &carol, rule).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            let run = format!("{check}/run");
+            let (status, body) =
+                request_as(&app, "POST", &run, Some(&carol), Some(json!({}))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["violations"].as_array().unwrap().len()
+        }
+    };
+    assert_eq!(gaps_wider_than(0.01).await, 1);
+    assert_eq!(gaps_wider_than(0.8).await, 0);
+}
+
+#[tokio::test]
+async fn test_check_answers_its_creator_only() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let eve = token_for_user("eve", Role::Editor);
+    let (parcels, parcels_main) = polygon_dataset_as(&app, &carol, "private").await;
+    let (zones, zones_main) = polygon_dataset_as(&app, &eve, "private").await;
+    let rules = json!([overlap_rule_for(parcels, parcels_main)]);
+
+    let (check, status, body) = stage_rules(&app, &carol, rules.clone()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let edits = json!({"branch_id": zones_main, "operations": []});
+    for (method, uri, body) in [
+        ("POST", format!("{check}/edits"), Some(edits)),
+        ("POST", format!("{check}/topology-rules"), Some(json!([]))),
+        ("POST", format!("{check}/run"), Some(json!({}))),
+        ("DELETE", check.clone(), None),
+    ] {
+        let (status, body) = request_as(&app, method, &uri, Some(&eve), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {body}");
+    }
+    let run = format!("{check}/run");
+    let (status, body) = request_as(&app, "POST", &run, Some(&carol), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, status, body) = stage_rules(&app, &eve, rules).await;
+    assert!(status.is_client_error(), "{body}");
+    let other_branch = json!([overlap_rule_for(zones, parcels_main)]);
+    let (_, status, body) = stage_rules(&app, &eve, other_branch).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn test_check_refuses_a_branch_of_another_dataset() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let (parcels, _) = polygon_dataset_as(&app, &carol, "private").await;
+    let (_, zones_main) = polygon_dataset_as(&app, &carol, "private").await;
+    let rules = json!([overlap_rule_for(parcels, zones_main)]);
+    let (_, status, body) = stage_rules(&app, &carol, rules).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
 #[tokio::test]
 async fn test_merge_preview_shows_the_shape_both_sides_started_from() {
     let (app, _) = setup_app().await;

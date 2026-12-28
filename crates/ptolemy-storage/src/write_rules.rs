@@ -26,9 +26,10 @@ use crate::postgres::{
     PgStore, StoreError, branch_features_subquery, op_feature_id, parse_geometry_type,
 };
 use crate::topology::{
-    CommittedBranch, Scope, Touched, check_commit, check_rule, validate_topology_rule,
+    CommittedBranch, Scope, StagedTopologyRule, Touched, check_commit, check_rule,
+    validate_topology_rule,
 };
-use ptolemy_core::topology::{TopologyRule, TopologyRuleBody};
+use ptolemy_core::topology::TopologyRuleBody;
 
 pub(crate) struct LockedBranch {
     pub branch_id: Uuid,
@@ -573,6 +574,85 @@ pub(crate) fn stored_features_conflict(violations: &[BranchViolation]) -> StoreE
 
 // ─── Check-only route ───────────────────────────────────────────────
 
+async fn lock_check(
+    conn: &mut PgConnection,
+    check_id: Uuid,
+    caller: &str,
+) -> Result<CalculationRules, StoreError> {
+    let skips_calculation_rules: bool = sqlx::query_scalar(
+        "SELECT skip_calculation_rules FROM rule_checks
+         WHERE id = $1 AND created_by = $2 FOR UPDATE",
+    )
+    .bind(check_id)
+    .bind(caller)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+    Ok(match skips_calculation_rules {
+        true => CalculationRules::Skip,
+        false => CalculationRules::Run,
+    })
+}
+
+// the overlap check of 100,000 lots takes 12 seconds, and Postgres cancels a statement after 30
+const MAX_FEATURES_OF_A_STORED_BRANCH_CHECK: i64 = 100_000;
+
+async fn refuse_large_branch(conn: &mut PgConnection, branch_id: Uuid) -> Result<(), StoreError> {
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {} f",
+        branch_features_subquery("$1")
+    )))
+    .bind(branch_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if count <= MAX_FEATURES_OF_A_STORED_BRANCH_CHECK {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(format!(
+        "the branch has {count} features, and a check takes up to \
+         {MAX_FEATURES_OF_A_STORED_BRANCH_CHECK}. Split the dataset by area and check each part"
+    )))
+}
+
+const QUERY_CANCELED: &str = "57014";
+
+fn time_limit_named(error: StoreError) -> StoreError {
+    let StoreError::Db(sqlx::Error::Database(database)) = &error else {
+        return error;
+    };
+    // PostGIS reports a statement timeout inside GEOS as XX000 with this text
+    let is_timeout = database.code().as_deref() == Some(QUERY_CANCELED)
+        || database.message().contains("InterruptedException");
+    match is_timeout {
+        true => StoreError::Conflict(
+            "the check took longer than the server allows. Split the dataset by area and check \
+             each part"
+                .into(),
+        ),
+        false => error,
+    }
+}
+
+async fn refuse_branch_of_another_dataset(
+    conn: &mut PgConnection,
+    branch_id: Uuid,
+    dataset_id: Uuid,
+) -> Result<(), StoreError> {
+    let is_of_dataset: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM branches WHERE id = $1 AND dataset_id = $2)",
+    )
+    .bind(branch_id)
+    .bind(dataset_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    match is_of_dataset {
+        true => Ok(()),
+        false => Err(StoreError::NotFound(format!(
+            "branch {branch_id} of dataset {dataset_id}"
+        ))),
+    }
+}
+
 impl PgStore {
     pub async fn create_rule_check(
         &self,
@@ -597,15 +677,12 @@ impl PgStore {
     pub async fn add_rule_check_operations(
         &self,
         check_id: Uuid,
+        caller: &str,
         branch_id: Uuid,
         operations: &[DiffOp],
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM rule_checks WHERE id = $1 FOR UPDATE")
-            .bind(check_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+        lock_check(&mut tx, check_id, caller).await?;
         let encoded = operations
             .iter()
             .map(serde_json::to_value)
@@ -628,20 +705,21 @@ impl PgStore {
     pub async fn add_rule_check_topology_rules(
         &self,
         check_id: Uuid,
-        rules: &[TopologyRule],
+        caller: &str,
+        rules: &[StagedTopologyRule],
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM rule_checks WHERE id = $1 FOR UPDATE")
-            .bind(check_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
+        lock_check(&mut tx, check_id, caller).await?;
         let mut encoded = Vec::with_capacity(rules.len());
-        for rule in rules {
+        for StagedTopologyRule { rule, branch_id } in rules {
             validate_topology_rule(&mut tx, rule).await?;
+            if let Some(branch_id) = branch_id {
+                refuse_branch_of_another_dataset(&mut tx, *branch_id, rule.dataset_id).await?;
+            }
             let mut value = serde_json::to_value(TopologyRuleBody::from(rule))
                 .map_err(|e| StoreError::Db(sqlx::Error::Encode(e.into())))?;
             value["dataset_id"] = serde_json::json!(rule.dataset_id);
+            value["branch_id"] = serde_json::json!(branch_id);
             encoded.push(value);
         }
         sqlx::query(
@@ -656,9 +734,10 @@ impl PgStore {
         Ok(())
     }
 
-    pub async fn delete_rule_check(&self, check_id: Uuid) -> Result<(), StoreError> {
-        let deleted = sqlx::query("DELETE FROM rule_checks WHERE id = $1")
+    pub async fn delete_rule_check(&self, check_id: Uuid, caller: &str) -> Result<(), StoreError> {
+        let deleted = sqlx::query("DELETE FROM rule_checks WHERE id = $1 AND created_by = $2")
             .bind(check_id)
+            .bind(caller)
             .execute(&self.pool)
             .await?
             .rows_affected();
@@ -671,21 +750,26 @@ impl PgStore {
     pub async fn run_rule_check(
         &self,
         check_id: Uuid,
+        caller: &str,
         writer: &Writer,
     ) -> Result<Vec<BranchViolation>, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let check = sqlx::query(
-            "SELECT created_by, skip_calculation_rules FROM rule_checks WHERE id = $1 FOR UPDATE",
+        let checks_a_stored_branch: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rule_check_topology_rules
+              WHERE check_id = $1 AND rule->>'branch_id' IS NOT NULL)",
         )
         .bind(check_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("check {check_id}")))?;
-        let created_by: String = check.get("created_by");
-        let calculation_rules = match check.get::<bool, _>("skip_calculation_rules") {
-            true => CalculationRules::Skip,
-            false => CalculationRules::Run,
+        .fetch_one(&self.pool)
+        .await?;
+        let _slot = match checks_a_stored_branch {
+            true => Some(self.stored_branch_checks.try_acquire().map_err(|_| {
+                StoreError::Conflict(
+                    "other dataset checks are running. Try again in a minute".into(),
+                )
+            })?),
+            false => None,
         };
+        let mut tx = self.pool.begin().await?;
+        let calculation_rules = lock_check(&mut tx, check_id, caller).await?;
         let rows = sqlx::query(
             "SELECT branch_id, operation FROM rule_check_operations
              WHERE check_id = $1 ORDER BY position",
@@ -738,7 +822,7 @@ impl PgStore {
                 },
                 None,
                 "rule check",
-                &created_by,
+                caller,
                 operations,
             )
             .await?;
@@ -761,18 +845,27 @@ impl PgStore {
                 |e: String| stored_value_error(format!("staged rule of {check_id}: {e}"));
             let dataset_id: Uuid = serde_json::from_value(value["dataset_id"].take())
                 .map_err(|e| unreadable(e.to_string()))?;
+            let branch_id: Option<Uuid> = serde_json::from_value(value["branch_id"].take())
+                .map_err(|e| unreadable(e.to_string()))?;
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("dataset_id");
+                fields.remove("branch_id");
             }
             let rule = serde_json::from_value::<TopologyRuleBody>(value)
                 .map_err(|e| unreadable(e.to_string()))?
                 .into_rule(dataset_id)
                 .map_err(unreadable)?;
-            let branches: Vec<Uuid> = locked
-                .iter()
-                .filter(|row| row.get::<Uuid, _>("dataset_id") == dataset_id)
-                .map(|row| row.get("id"))
-                .collect();
+            let branches: Vec<Uuid> = match branch_id {
+                Some(branch_id) => {
+                    refuse_large_branch(&mut tx, branch_id).await?;
+                    vec![branch_id]
+                }
+                None => locked
+                    .iter()
+                    .filter(|row| row.get::<Uuid, _>("dataset_id") == dataset_id)
+                    .map(|row| row.get("id"))
+                    .collect(),
+            };
             if branches.is_empty() {
                 return Err(StoreError::Conflict(format!(
                     "the check sends a {} rule for dataset {dataset_id} and edits no branch of it",
@@ -780,8 +873,9 @@ impl PgStore {
                 )));
             }
             for branch_id in branches {
-                for violation in
-                    check_rule(&mut tx, &rule, branch_id, Scope::Branch, writer).await?
+                for violation in check_rule(&mut tx, &rule, branch_id, Scope::Branch, writer)
+                    .await
+                    .map_err(time_limit_named)?
                 {
                     violations.push(BranchViolation {
                         branch_id,
@@ -791,7 +885,7 @@ impl PgStore {
             }
         }
         tx.rollback().await?;
-        self.delete_rule_check(check_id).await?;
+        self.delete_rule_check(check_id, caller).await?;
         Ok(violations)
     }
 }

@@ -33,6 +33,12 @@ pub(crate) fn topology_rule_from_row(row: &PgRow) -> Result<TopologyRule, StoreE
         .map_err(|e| stored_value_error(format!("topology rule {id}: {e}")))
 }
 
+pub struct StagedTopologyRule {
+    pub rule: TopologyRule,
+    /// None checks every branch the check edits
+    pub branch_id: Option<Uuid>,
+}
+
 pub struct StoredTopologyRule {
     pub id: Uuid,
     pub rule: TopologyRule,
@@ -230,6 +236,15 @@ struct CandidateQuery {
     writer_may_read: bool,
 }
 
+// GEOS raises on the intersection or union of a polygon that crosses itself
+fn valid_geometry_sql(wkb: &str) -> String {
+    let geometry = format!("ST_GeomFromWKB({wkb}, 0)");
+    format!(
+        "CASE WHEN ST_IsValid({geometry}) THEN {geometry}
+              ELSE ST_CollectionExtract(ST_MakeValid({geometry}), ST_Dimension({geometry}) + 1) END"
+    )
+}
+
 fn into_rule_crs(
     projection: &Projection,
     feature_name: &str,
@@ -348,11 +363,12 @@ async fn fill_candidates(
         ids.push(feature_id);
         geometries.push(geometry);
     }
-    sqlx::query(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO topology_candidates (feature_id, dataset_id, side, geometry)
-         SELECT c.feature_id, $2, $3, ST_GeomFromWKB(c.wkb, 0)
+         SELECT c.feature_id, $2, $3, {}
          FROM unnest($1::uuid[], $4::bytea[]) AS c(feature_id, wkb)",
-    )
+        valid_geometry_sql("c.wkb")
+    )))
     .bind(&ids)
     .bind(query.dataset_id)
     .bind(query.side.as_str())
@@ -473,9 +489,9 @@ async fn gaps(
 ) -> Result<Vec<Gap>, StoreError> {
     let (ids, geometries): (Vec<Uuid>, Vec<Vec<u8>>) = region.iter().cloned().unzip();
     // polygons inside a hole that do not touch its edge hide a thin gap unless the union is subtracted
-    let rows = sqlx::query(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "WITH region_parts AS (
-             SELECT r.feature_id, ST_GeomFromWKB(r.wkb, 0) AS geometry
+             SELECT r.feature_id, {} AS geometry
              FROM unnest($1::uuid[], $2::bytea[]) AS r(feature_id, wkb)),
          region AS (SELECT ST_Union(geometry) AS geometry FROM region_parts),
          near AS (
@@ -496,7 +512,8 @@ async fn gaps(
          WHERE NOT ST_IsEmpty(h.gap) AND ST_Intersects(h.gap, region.geometry)
            AND NOT ST_IsEmpty(ST_Buffer(h.gap, -$3))
          ORDER BY x, y",
-    )
+        valid_geometry_sql("r.wkb")
+    )))
     .bind(&ids)
     .bind(&geometries)
     .bind(rule.tolerance)
@@ -505,17 +522,57 @@ async fn gaps(
     .await?;
     Ok(rows
         .iter()
-        .map(|row| {
-            let point = projection.storage_point(row.get("x"), row.get("y"));
-            Gap {
-                violation: violation(
-                    row.get("feature_id"),
-                    rule,
-                    format!("leaves a gap at {point}"),
-                ),
-                bbox: ["min_x", "min_y", "max_x", "max_y"].map(|column| row.get(column)),
-            }
+        .map(|row| Gap {
+            violation: gap_violation(rule, projection, row),
+            bbox: ["min_x", "min_y", "max_x", "max_y"].map(|column| row.get(column)),
         })
+        .collect())
+}
+
+fn gap_violation(rule: &TopologyRule, projection: &Projection, row: &PgRow) -> ValidationError {
+    let point = projection.storage_point(row.get("x"), row.get("y"));
+    violation(
+        row.get("feature_id"),
+        rule,
+        format!("leaves a gap at {point}"),
+    )
+}
+
+async fn gaps_of_every_candidate(
+    conn: &mut PgConnection,
+    rule: &TopologyRule,
+    projection: &Projection,
+) -> Result<Vec<ValidationError>, StoreError> {
+    // subtracting the union of the whole branch from each hole takes minutes on 50,000 polygons
+    // a corner on the side of a neighbour leaves a crack in another CRS, which opens the gap unless the union is grown
+    let rows = sqlx::query(
+        "WITH merged AS (
+             SELECT ST_Buffer(ST_Union(geometry), $1, 'quad_segs=2') AS geometry
+             FROM topology_candidates WHERE side = 'checked'),
+         holes AS (
+             SELECT ST_MakePolygon(ST_InteriorRingN(p.geom, n)) AS hole
+             FROM merged, ST_Dump(merged.geometry) AS p,
+                  generate_series(1, ST_NumInteriorRings(p.geom)) AS n),
+         gaps AS (
+             SELECT ST_Difference(h.hole, (
+                 SELECT COALESCE(ST_Union(ST_Buffer(c.geometry, $1, 'quad_segs=2')),
+                                 'POLYGON EMPTY'::geometry)
+                 FROM topology_candidates c
+                 WHERE c.side = 'checked' AND ST_Intersects(c.geometry, h.hole))) AS gap
+             FROM holes h)
+         SELECT ST_X(ST_PointOnSurface(g.gap)) AS x, ST_Y(ST_PointOnSurface(g.gap)) AS y,
+                (SELECT c.feature_id FROM topology_candidates c WHERE c.side = 'checked'
+                  ORDER BY c.geometry <-> g.gap, c.feature_id LIMIT 1) AS feature_id
+         FROM gaps g
+         WHERE NOT ST_IsEmpty(g.gap)
+         ORDER BY x, y",
+    )
+    .bind(rule.tolerance)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| gap_violation(rule, projection, row))
         .collect())
 }
 
@@ -963,6 +1020,9 @@ pub(crate) async fn check_rule(
     match (rule.kind, &covering_name) {
         (TopologyRuleKind::PolygonsMustNotOverlap, _) => {
             overlaps(conn, rule, &checked.touched).await
+        }
+        (TopologyRuleKind::PolygonsMustNotHaveGaps, _) if matches!(scope, Scope::Branch) => {
+            gaps_of_every_candidate(conn, rule, &projection).await
         }
         (TopologyRuleKind::PolygonsMustNotHaveGaps, _) => {
             let near = Some(rule.tolerance);

@@ -9,7 +9,8 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get},
 };
-use ptolemy_core::topology::{TopologyRule, TopologyRuleBody};
+use ptolemy_core::topology::TopologyRuleBody;
+use ptolemy_storage::topology::StagedTopologyRule;
 use ptolemy_storage::{StoreError, WriteGrant};
 use serde::Serialize;
 use uuid::Uuid;
@@ -109,7 +110,7 @@ async fn delete_topology_rule(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn staged_rule(mut value: serde_json::Value) -> Result<TopologyRule, String> {
+fn staged_rule(mut value: serde_json::Value) -> Result<StagedTopologyRule, String> {
     let fields = value
         .as_object_mut()
         .ok_or("a topology rule is a JSON object")?;
@@ -118,9 +119,13 @@ fn staged_rule(mut value: serde_json::Value) -> Result<TopologyRule, String> {
         .ok_or("a topology rule sent with a check needs dataset_id")?;
     let dataset_id: Uuid =
         serde_json::from_value(dataset_id).map_err(|e| format!("dataset_id: {e}"))?;
-    serde_json::from_value::<TopologyRuleBody>(value)
+    let branch_id = fields.remove("branch_id").unwrap_or_default();
+    let branch_id: Option<Uuid> =
+        serde_json::from_value(branch_id).map_err(|e| format!("branch_id: {e}"))?;
+    let rule = serde_json::from_value::<TopologyRuleBody>(value)
         .map_err(|e| e.to_string())?
-        .into_rule(dataset_id)
+        .into_rule(dataset_id)?;
+    Ok(StagedTopologyRule { rule, branch_id })
 }
 
 async fn add_check_topology_rules(
@@ -134,14 +139,17 @@ async fn add_check_topology_rules(
         .map(staged_rule)
         .collect::<Result<Vec<_>, _>>()
         .map_err(TopologyRuleError::BadRequest)?;
-    for rule in &rules {
+    for StagedTopologyRule { rule, branch_id } in &rules {
         crate::visibility::ensure_writable(&store, &actor, rule.dataset_id).await?;
+        if let Some(branch_id) = branch_id {
+            crate::visibility::ensure_readable(&store, &actor, &[*branch_id]).await?;
+        }
         if let Some(covering) = rule.covering {
             crate::visibility::ensure_readable(&store, &actor, &[covering.dataset_id]).await?;
         }
     }
     store
-        .add_rule_check_topology_rules(check_id, &rules)
+        .add_rule_check_topology_rules(check_id, actor.or_body("api"), &rules)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

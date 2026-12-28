@@ -560,7 +560,12 @@ deleted when the next one is created. `POST /api/v1/checks/{id}/topology-rules`
 takes an array of topology rule bodies, each with a `dataset_id`. The run checks
 each one over every feature of its dataset on each branch the check edits, so a
 check that inserts a new dataset's source features finds the overlaps in the
-source data. A rule for a dataset the check edits no branch of answers 409.
+source data. A rule for a dataset the check edits no branch of answers 409,
+unless it has a `branch_id`. Then the run checks that stored branch, without an
+edit and without a lock, so commits to it go on meanwhile. A check answers only
+the caller who created it, anyone else gets 404.
+A stored branch is checked up to 100,000 features, and two such checks run at
+once. More answer 409, and so does a check that passes the statement timeout.
 
 ### Topology rules
 

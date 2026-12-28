@@ -861,7 +861,7 @@ async fn add_check_edits(
     crate::visibility::ensure_writable(&store, &actor, req.branch_id).await?;
     let ops = diff_ops(req.operations)?;
     store
-        .add_rule_check_operations(check_id, req.branch_id, &ops)
+        .add_rule_check_operations(check_id, actor.or_body("api"), req.branch_id, &ops)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -876,15 +876,20 @@ async fn run_check(
     Path(check_id): Path<Uuid>,
     actor: Actor,
 ) -> Result<Json<CheckResponse>, AppError> {
-    let violations = store.run_rule_check(check_id, &actor.writer()).await?;
+    let violations = store
+        .run_rule_check(check_id, actor.or_body("api"), &actor.writer())
+        .await?;
     Ok(Json(CheckResponse { violations }))
 }
 
 async fn delete_check(
     State(store): State<AppState>,
     Path(check_id): Path<Uuid>,
+    actor: Actor,
 ) -> Result<StatusCode, AppError> {
-    store.delete_rule_check(check_id).await?;
+    store
+        .delete_rule_check(check_id, actor.or_body("api"))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

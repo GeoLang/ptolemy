@@ -233,6 +233,7 @@ pub struct PgStore {
     external_statement_timeout_seconds: Option<u64>,
     analyzer: Analyzer,
     pub(crate) quotas: UserQuotas,
+    pub(crate) stored_branch_checks: tokio::sync::Semaphore,
 }
 
 fn external_database_unset() -> StoreError {
@@ -245,6 +246,9 @@ pub struct NamedContent {
     pub found: Vec<Uuid>,
     pub private_datasets: Vec<Uuid>,
 }
+
+// each one takes a connection of the pool that every other request shares
+const STORED_BRANCH_CHECKS_AT_ONCE: usize = 2;
 
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
@@ -261,6 +265,7 @@ impl PgStore {
             external_database_url: None,
             external_statement_timeout_seconds: None,
             quotas: UserQuotas::default(),
+            stored_branch_checks: tokio::sync::Semaphore::new(STORED_BRANCH_CHECKS_AT_ONCE),
         }
         .with_external_database_url(std::env::var(EXTERNAL_DATABASE_URL).ok())
     }
