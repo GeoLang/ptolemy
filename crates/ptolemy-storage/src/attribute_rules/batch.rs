@@ -207,48 +207,6 @@ struct Finding<'a> {
     message: Option<String>,
 }
 
-async fn record_finding(
-    conn: &mut PgConnection,
-    branch_id: Uuid,
-    finding: &Finding<'_>,
-) -> Result<(), StoreError> {
-    let Some(message) = &finding.message else {
-        sqlx::query(
-            "DELETE FROM attribute_rule_errors
-             WHERE rule_id = $1 AND branch_id = $2 AND feature_id = $3",
-        )
-        .bind(finding.rule.id)
-        .bind(branch_id)
-        .bind(finding.feature.id)
-        .execute(&mut *conn)
-        .await?;
-        return Ok(());
-    };
-    sqlx::query(
-        "INSERT INTO attribute_rule_errors
-             (id, rule_id, branch_id, feature_id, feature_version_id, message,
-              error_number, severity, geometry)
-         SELECT $1, r.id, $3, $4, fv.id, $6, r.error_number, r.severity, fv.geometry
-           FROM attribute_rules r, feature_versions fv
-          WHERE r.id = $2 AND fv.id = $5
-         ON CONFLICT (rule_id, branch_id, feature_id) DO UPDATE
-            SET feature_version_id = EXCLUDED.feature_version_id,
-                message = EXCLUDED.message,
-                error_number = EXCLUDED.error_number,
-                severity = EXCLUDED.severity,
-                geometry = EXCLUDED.geometry",
-    )
-    .bind(Uuid::now_v7())
-    .bind(finding.rule.id)
-    .bind(branch_id)
-    .bind(finding.feature.id)
-    .bind(finding.feature.version_id)
-    .bind(message)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
 async fn record_findings(
     conn: &mut PgConnection,
     branch_id: Uuid,
@@ -260,9 +218,54 @@ async fn record_findings(
         .bind(branch_id)
         .fetch_one(&mut *conn)
         .await?;
-    for finding in findings {
-        record_finding(conn, branch_id, finding).await?;
-    }
+    let (failed, passed): (Vec<&Finding>, Vec<&Finding>) = findings
+        .iter()
+        .partition(|finding| finding.message.is_some());
+    let rules_of = |findings: &[&Finding]| -> Vec<Uuid> {
+        findings.iter().map(|finding| finding.rule.id).collect()
+    };
+    let features_of = |findings: &[&Finding]| -> Vec<Uuid> {
+        findings.iter().map(|finding| finding.feature.id).collect()
+    };
+    sqlx::query(
+        "DELETE FROM attribute_rule_errors e
+         USING unnest($2::uuid[], $3::uuid[]) AS passed(rule_id, feature_id)
+         WHERE e.branch_id = $1 AND e.rule_id = passed.rule_id
+           AND e.feature_id = passed.feature_id",
+    )
+    .bind(branch_id)
+    .bind(rules_of(&passed))
+    .bind(features_of(&passed))
+    .execute(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = failed.iter().map(|_| Uuid::now_v7()).collect();
+    let versions: Vec<i64> = failed.iter().map(|f| f.feature.version_id).collect();
+    let messages: Vec<Option<&String>> = failed.iter().map(|f| f.message.as_ref()).collect();
+    sqlx::query(
+        "INSERT INTO attribute_rule_errors
+             (id, rule_id, branch_id, feature_id, feature_version_id, message,
+              error_number, severity, geometry)
+         SELECT failed.id, r.id, $1, failed.feature_id, fv.id, failed.message,
+                r.error_number, r.severity, fv.geometry
+           FROM unnest($2::uuid[], $3::uuid[], $4::uuid[], $5::bigint[], $6::text[])
+                    AS failed(id, rule_id, feature_id, version_id, message)
+           JOIN attribute_rules r ON r.id = failed.rule_id
+           JOIN feature_versions fv ON fv.id = failed.version_id
+         ON CONFLICT (rule_id, branch_id, feature_id) DO UPDATE
+            SET feature_version_id = EXCLUDED.feature_version_id,
+                message = EXCLUDED.message,
+                error_number = EXCLUDED.error_number,
+                severity = EXCLUDED.severity,
+                geometry = EXCLUDED.geometry",
+    )
+    .bind(branch_id)
+    .bind(&ids)
+    .bind(rules_of(&failed))
+    .bind(features_of(&failed))
+    .bind(&versions)
+    .bind(&messages)
+    .execute(&mut *conn)
+    .await?;
     let rule_ids: Vec<Uuid> = rules.iter().map(|rule| rule.id).collect();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM attribute_rule_errors e
