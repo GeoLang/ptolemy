@@ -19,6 +19,7 @@ pub mod errors;
 pub mod formats;
 pub mod geoprocessing;
 pub mod h3;
+pub mod line_datasets;
 pub mod lrs;
 pub mod metrics;
 pub mod network;
@@ -145,6 +146,7 @@ pub fn app_with_config(
         .nest("/api/v1", conflicts::conflict_routes())
         .nest("/api/v1", network::network_routes())
         .nest("/api/v1", lrs::lrs_routes())
+        .nest("/api/v1", line_datasets::line_dataset_routes())
         .nest("/api/v1", raster::raster_routes())
         .nest("/api/v1", domains::domain_routes())
         .nest("/api/v1", relationships::relationship_routes())

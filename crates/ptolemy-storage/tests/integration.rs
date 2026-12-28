@@ -70,30 +70,10 @@ async fn setup_with_analyze_threshold(rows: usize) -> PgStore {
         .expect("Failed to connect to database");
 
     // Clean slate
-    sqlx::raw_sql(
-        "DROP TABLE IF EXISTS attribute_rule_errors CASCADE;
-         DROP TABLE IF EXISTS attribute_rules CASCADE;
-         DROP TABLE IF EXISTS rule_check_topology_rules CASCADE;
-         DROP TABLE IF EXISTS topology_rules CASCADE;
-         DROP TABLE IF EXISTS rule_check_operations CASCADE;
-         DROP TABLE IF EXISTS rule_checks CASCADE;
-         DROP TABLE IF EXISTS project_state CASCADE;
-         DROP TABLE IF EXISTS project_invitations CASCADE;
-         DROP TABLE IF EXISTS project_members CASCADE;
-         DROP TABLE IF EXISTS workspace_members CASCADE;
-         DROP TABLE IF EXISTS projects CASCADE;
-         DROP TABLE IF EXISTS workspaces CASCADE;
-         DROP TABLE IF EXISTS conflicts CASCADE;
-         DROP TABLE IF EXISTS attachments CASCADE;
-         DROP TABLE IF EXISTS feature_versions CASCADE;
-         DROP TABLE IF EXISTS changesets CASCADE;
-         DROP TABLE IF EXISTS branches CASCADE;
-         DROP TABLE IF EXISTS datasets CASCADE;
-         DROP TABLE IF EXISTS _sqlx_migrations CASCADE;",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::raw_sql(include_str!("drop_tables.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let store = PgStore::with_analyze_threshold(pool, rows);
     store.migrate().await.unwrap();

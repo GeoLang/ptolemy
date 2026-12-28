@@ -615,8 +615,10 @@ async fn refuse_large_branch(conn: &mut PgConnection, branch_id: Uuid) -> Result
 }
 
 const QUERY_CANCELED: &str = "57014";
+const CHECK_TOOK_TOO_LONG: &str = "the check took longer than the server allows. Split the \
+     dataset by area and check each part";
 
-fn time_limit_named(error: StoreError) -> StoreError {
+pub(crate) fn time_limit_named(error: StoreError, refusal: &str) -> StoreError {
     let StoreError::Db(sqlx::Error::Database(database)) = &error else {
         return error;
     };
@@ -624,11 +626,7 @@ fn time_limit_named(error: StoreError) -> StoreError {
     let is_timeout = database.code().as_deref() == Some(QUERY_CANCELED)
         || database.message().contains("InterruptedException");
     match is_timeout {
-        true => StoreError::Conflict(
-            "the check took longer than the server allows. Split the dataset by area and check \
-             each part"
-                .into(),
-        ),
+        true => StoreError::Conflict(refusal.into()),
         false => error,
     }
 }
@@ -875,7 +873,7 @@ impl PgStore {
             for branch_id in branches {
                 for violation in check_rule(&mut tx, &rule, branch_id, Scope::Branch, writer)
                     .await
-                    .map_err(time_limit_named)?
+                    .map_err(|error| time_limit_named(error, CHECK_TOOK_TOO_LONG))?
                 {
                     violations.push(BranchViolation {
                         branch_id,

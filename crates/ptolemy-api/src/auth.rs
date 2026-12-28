@@ -35,6 +35,9 @@ const INVITATION_ACCEPT_PATH: &str = "/api/v1/invitations/accept";
 /// dataset, or take it away, which is the same change the `/api/v1/projects`
 /// routes refuse a tool token.
 const DATASET_PROJECT_PATH: &str = "/api/v1/datasets/{id}/project";
+// both can attach the new dataset to a project
+const LINE_DATASET_PATHS: [&str; 2] = ["/api/v1/datasets/network", "/api/v1/datasets/roads"];
+const DATASET_PATH: &str = "/api/v1/datasets/{id}";
 
 /// The ArcGIS FeatureServer frontend's root. Every route under it reads except
 /// `applyEdits` and the three attachment writes, which are gated like any other
@@ -114,6 +117,8 @@ fn tool_scope(method: &Method, route: &str, access: Access) -> Option<&'static s
         || route.starts_with(PROJECT_PREFIX)
         || route == INVITATION_ACCEPT_PATH
         || route == DATASET_PROJECT_PATH
+        || LINE_DATASET_PATHS.contains(&route)
+        || (*method == Method::DELETE && route == DATASET_PATH)
     {
         return None;
     }

@@ -15,7 +15,7 @@
 
 use ptolemy_core::event::{Event, Webhook};
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::grant::WriteGrant;
@@ -415,6 +415,29 @@ fn has_listing_credits(
         .all(|credit| credit.is_some_and(|text| !text.trim().is_empty()))
 }
 
+pub(crate) async fn upsert_dataset_metadata(
+    conn: &mut PgConnection,
+    dataset_id: Uuid,
+    input: &DatasetMetadataInput<'_>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO dataset_metadata (dataset_id, description, source, license, license_url, attribution, keywords, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+         ON CONFLICT (dataset_id) DO UPDATE SET
+            description = $2, source = $3, license = $4, license_url = $5, attribution = $6, keywords = $7, updated_at = now()",
+    )
+    .bind(dataset_id)
+    .bind(input.description)
+    .bind(input.source)
+    .bind(input.license)
+    .bind(input.license_url)
+    .bind(input.attribution)
+    .bind(input.keywords)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 impl PgStore {
     async fn ensure_dataset_exists(&self, dataset_id: Uuid) -> Result<(), StoreError> {
         sqlx::query("SELECT 1 FROM datasets WHERE id = $1")
@@ -472,21 +495,7 @@ impl PgStore {
         {
             return Err(StoreError::Conflict(LISTING_NEEDS_CREDITS.into()));
         }
-        sqlx::query(
-            "INSERT INTO dataset_metadata (dataset_id, description, source, license, license_url, attribution, keywords, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-             ON CONFLICT (dataset_id) DO UPDATE SET
-                description = $2, source = $3, license = $4, license_url = $5, attribution = $6, keywords = $7, updated_at = now()",
-        )
-        .bind(grant.id())
-        .bind(input.description)
-        .bind(input.source)
-        .bind(input.license)
-        .bind(input.license_url)
-        .bind(input.attribution)
-        .bind(input.keywords)
-        .execute(&mut *tx)
-        .await?;
+        upsert_dataset_metadata(&mut tx, grant.id(), input).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -685,6 +694,58 @@ pub struct RouteEventInput<'a> {
     pub properties: &'a Value,
 }
 
+pub(crate) async fn insert_route(
+    conn: &mut PgConnection,
+    dataset_id: Uuid,
+    name: &str,
+    geometry_wkb: &[u8],
+) -> Result<Uuid, StoreError> {
+    let id = Uuid::now_v7();
+    // ST_AddMeasure spaces measures by degrees, which are not equal lengths in metres
+    let inserted = sqlx::query(
+        "WITH steps AS (
+             SELECT path[1] AS vertex_number, geom AS vertex,
+                    ST_Distance(
+                        lag(geom::geography) OVER (ORDER BY path[1]),
+                        geom::geography
+                    ) AS step
+             FROM ST_DumpPoints(ST_GeomFromWKB($4, 4326))
+         ), measures AS (
+             SELECT vertex_number, vertex,
+                    COALESCE(SUM(step) OVER (ORDER BY vertex_number), 0) AS measure
+             FROM steps
+         ), measured AS (
+             SELECT ST_SetSRID(
+                        ST_MakeLine(
+                            ST_MakePointM(ST_X(vertex), ST_Y(vertex), measure)
+                            ORDER BY vertex_number
+                        ),
+                        4326
+                    ) AS geometry,
+                    max(measure) AS total_length
+             FROM measures
+         )
+         INSERT INTO routes (id, dataset_id, name, geometry, total_length)
+         SELECT $1, $2, $3, geometry, total_length
+         FROM measured
+         WHERE total_length > 0
+           AND ST_GeometryType(ST_GeomFromWKB($4, 4326)) = 'ST_LineString'",
+    )
+    .bind(id)
+    .bind(dataset_id)
+    .bind(name)
+    .bind(geometry_wkb)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Err(StoreError::Conflict(
+            "a route needs a LineString geometry longer than 0 m".into(),
+        ));
+    }
+    Ok(id)
+}
+
 impl PgStore {
     /// `grant` is on the dataset the route belongs to.
     pub async fn create_route(
@@ -693,50 +754,8 @@ impl PgStore {
         name: &str,
         geometry_wkb: &[u8],
     ) -> Result<Uuid, StoreError> {
-        let id = Uuid::now_v7();
-        // ST_AddMeasure spaces measures by degrees, which are not equal lengths in metres
-        let inserted = sqlx::query(
-            "WITH steps AS (
-                 SELECT path[1] AS vertex_number, geom AS vertex,
-                        ST_Distance(
-                            lag(geom::geography) OVER (ORDER BY path[1]),
-                            geom::geography
-                        ) AS step
-                 FROM ST_DumpPoints(ST_GeomFromWKB($4, 4326))
-             ), measures AS (
-                 SELECT vertex_number, vertex,
-                        COALESCE(SUM(step) OVER (ORDER BY vertex_number), 0) AS measure
-                 FROM steps
-             ), measured AS (
-                 SELECT ST_SetSRID(
-                            ST_MakeLine(
-                                ST_MakePointM(ST_X(vertex), ST_Y(vertex), measure)
-                                ORDER BY vertex_number
-                            ),
-                            4326
-                        ) AS geometry,
-                        max(measure) AS total_length
-                 FROM measures
-             )
-             INSERT INTO routes (id, dataset_id, name, geometry, total_length)
-             SELECT $1, $2, $3, geometry, total_length
-             FROM measured
-             WHERE total_length > 0
-               AND ST_GeometryType(ST_GeomFromWKB($4, 4326)) = 'ST_LineString'",
-        )
-        .bind(id)
-        .bind(grant.id())
-        .bind(name)
-        .bind(geometry_wkb)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if inserted == 0 {
-            return Err(StoreError::Conflict(
-                "a route needs a LineString geometry longer than 0 m".into(),
-            ));
-        }
-        Ok(id)
+        let mut conn = self.pool.acquire().await?;
+        insert_route(&mut conn, grant.id(), name, geometry_wkb).await
     }
 
     /// `grant` is on the route, which the ladder resolved to its dataset. The

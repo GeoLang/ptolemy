@@ -34,7 +34,7 @@ use ptolemy_core::schema::{
 use serde::Serialize;
 use sqlx::migrate::Migrate;
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -231,9 +231,10 @@ pub struct PgStore {
     external_pool: tokio::sync::OnceCell<PgPool>,
     external_database_url: Option<String>,
     external_statement_timeout_seconds: Option<u64>,
-    analyzer: Analyzer,
+    pub(crate) analyzer: Analyzer,
     pub(crate) quotas: UserQuotas,
     pub(crate) stored_branch_checks: tokio::sync::Semaphore,
+    pub(crate) whole_dataset_writes: tokio::sync::Semaphore,
 }
 
 fn external_database_unset() -> StoreError {
@@ -249,6 +250,7 @@ pub struct NamedContent {
 
 // each one takes a connection of the pool that every other request shares
 const STORED_BRANCH_CHECKS_AT_ONCE: usize = 2;
+const WHOLE_DATASET_WRITES_AT_ONCE: usize = 2;
 
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
@@ -266,6 +268,7 @@ impl PgStore {
             external_statement_timeout_seconds: None,
             quotas: UserQuotas::default(),
             stored_branch_checks: tokio::sync::Semaphore::new(STORED_BRANCH_CHECKS_AT_ONCE),
+            whole_dataset_writes: tokio::sync::Semaphore::new(WHOLE_DATASET_WRITES_AT_ONCE),
         }
         .with_external_database_url(std::env::var(EXTERNAL_DATABASE_URL).ok())
     }
@@ -376,36 +379,8 @@ impl PgStore {
         ds: &Dataset,
         grant_admin_to: Option<&str>,
     ) -> Result<(), StoreError> {
-        let geom_type = format!("{:?}", ds.geometry_type).to_lowercase();
         let mut tx = self.pool.begin().await?;
-        // `project_id` is deliberately absent: a create that wrote it would attach
-        // a dataset to a project without the editor-or-owner check the attach
-        // endpoint makes, so the column is left NULL and only attach sets it
-        sqlx::query(
-            "INSERT INTO datasets (id, name, srid, geometry_type, created_at, created_by,
-                                   external_table, external_id_column, external_geometry_column,
-                                   visibility, native_srid, native_crs_wkt, source_catalog_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-        )
-        .bind(ds.id)
-        .bind(&ds.name)
-        .bind(ds.srid)
-        .bind(&geom_type)
-        .bind(ds.created_at)
-        .bind(&ds.created_by)
-        .bind(ds.external.as_ref().map(|e| e.table()))
-        .bind(ds.external.as_ref().map(|e| e.id_column()))
-        .bind(ds.external.as_ref().map(|e| e.geometry_column()))
-        .bind(ds.visibility.as_str())
-        .bind(ds.native_srid)
-        .bind(&ds.native_crs_wkt)
-        .bind(ds.source_catalog_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| dataset_insert_error(error, ds))?;
-        if let Some(creator) = grant_admin_to {
-            insert_creator_admin_grant(&mut tx, ds.id, creator).await?;
-        }
+        insert_dataset(&mut tx, ds, grant_admin_to).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -453,16 +428,7 @@ impl PgStore {
 
         // no branch_created event: the dataset is being created here, so it has
         // no subscriptions yet and nobody could be told
-        sqlx::query(
-            "INSERT INTO branches (id, dataset_id, name, head, created_at, created_by)
-             VALUES ($1, $2, 'main', NULL, $3, $4)",
-        )
-        .bind(Uuid::now_v7())
-        .bind(ds.id)
-        .bind(ds.created_at)
-        .bind(&ds.created_by)
-        .execute(&mut *tx)
-        .await?;
+        insert_main_branch(&mut tx, &ds).await?;
 
         if let Some(creator) = grant_admin_to {
             insert_creator_admin_grant(&mut tx, ds.id, creator).await?;
@@ -843,26 +809,7 @@ impl PgStore {
                 "dataset {dataset_id} is no longer attached to project {expected}"
             )));
         }
-        // the foreign key would refuse an unknown project as a database error,
-        // and a missing project is a 404. FOR KEY SHARE is the lock the key
-        // check below takes anyway, and holding it from here means a project
-        // deleted in between cannot turn the 404 into a 500.
-        sqlx::query("SELECT id FROM projects WHERE id = $1 FOR KEY SHARE")
-            .bind(project_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("project {project_id}")))?;
-        sqlx::query(
-            "UPDATE datasets
-                SET project_id = $2,
-                    visibility = CASE WHEN project_id IS NOT DISTINCT FROM $2
-                                      THEN visibility ELSE 'private' END
-              WHERE id = $1",
-        )
-        .bind(dataset_id)
-        .bind(project_id)
-        .execute(&mut *tx)
-        .await?;
+        set_dataset_project(&mut tx, dataset_id, project_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1258,7 +1205,7 @@ impl PgStore {
         Ok(changesets)
     }
 
-    async fn commit_locked(
+    pub(crate) async fn commit_locked(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         LockedCommit {
@@ -3445,12 +3392,12 @@ pub struct CommitOptions {
     pub calculation_rules: CalculationRules,
 }
 
-struct LockedCommit<'a> {
-    branch_id: Uuid,
-    message: &'a str,
-    author: &'a str,
-    operations: &'a [DiffOp],
-    options: CommitOptions,
+pub(crate) struct LockedCommit<'a> {
+    pub branch_id: Uuid,
+    pub message: &'a str,
+    pub author: &'a str,
+    pub operations: &'a [DiffOp],
+    pub options: CommitOptions,
 }
 
 #[derive(Debug)]
@@ -3748,6 +3695,43 @@ pub(crate) async fn queue_named_event(
     Ok(event_id)
 }
 
+pub(crate) async fn insert_dataset(
+    conn: &mut PgConnection,
+    ds: &Dataset,
+    grant_admin_to: Option<&str>,
+) -> Result<(), StoreError> {
+    let geom_type = format!("{:?}", ds.geometry_type).to_lowercase();
+    // `project_id` is deliberately absent: a create that wrote it would attach
+    // a dataset to a project without the editor-or-owner check the attach
+    // endpoint makes, so the column is left NULL and only attach sets it
+    sqlx::query(
+        "INSERT INTO datasets (id, name, srid, geometry_type, created_at, created_by,
+                               external_table, external_id_column, external_geometry_column,
+                               visibility, native_srid, native_crs_wkt, source_catalog_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    )
+    .bind(ds.id)
+    .bind(&ds.name)
+    .bind(ds.srid)
+    .bind(&geom_type)
+    .bind(ds.created_at)
+    .bind(&ds.created_by)
+    .bind(ds.external.as_ref().map(|e| e.table()))
+    .bind(ds.external.as_ref().map(|e| e.id_column()))
+    .bind(ds.external.as_ref().map(|e| e.geometry_column()))
+    .bind(ds.visibility.as_str())
+    .bind(ds.native_srid)
+    .bind(&ds.native_crs_wkt)
+    .bind(ds.source_catalog_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| dataset_insert_error(error, ds))?;
+    if let Some(creator) = grant_admin_to {
+        insert_creator_admin_grant(conn, ds.id, creator).await?;
+    }
+    Ok(())
+}
+
 fn dataset_insert_error(error: sqlx::Error, dataset: &Dataset) -> StoreError {
     let constraint = match &error {
         sqlx::Error::Database(database_error) => database_error.constraint(),
@@ -3767,10 +3751,56 @@ fn dataset_insert_error(error: sqlx::Error, dataset: &Dataset) -> StoreError {
     }
 }
 
+pub(crate) async fn set_dataset_project(
+    conn: &mut PgConnection,
+    dataset_id: Uuid,
+    project_id: Uuid,
+) -> Result<(), StoreError> {
+    // the foreign key would refuse an unknown project as a database error,
+    // and a missing project is a 404. FOR KEY SHARE is the lock the key
+    // check below takes anyway, and holding it from here means a project
+    // deleted in between cannot turn the 404 into a 500.
+    sqlx::query("SELECT id FROM projects WHERE id = $1 FOR KEY SHARE")
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("project {project_id}")))?;
+    sqlx::query(
+        "UPDATE datasets
+            SET project_id = $2,
+                visibility = CASE WHEN project_id IS NOT DISTINCT FROM $2
+                                  THEN visibility ELSE 'private' END
+          WHERE id = $1",
+    )
+    .bind(dataset_id)
+    .bind(project_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn insert_main_branch(
+    conn: &mut PgConnection,
+    ds: &Dataset,
+) -> Result<Uuid, StoreError> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO branches (id, dataset_id, name, head, created_at, created_by)
+         VALUES ($1, $2, 'main', NULL, $3, $4)",
+    )
+    .bind(id)
+    .bind(ds.id)
+    .bind(ds.created_at)
+    .bind(&ds.created_by)
+    .execute(&mut *conn)
+    .await?;
+    Ok(id)
+}
+
 /// Give the creator an admin row so a dataset created with auth on always has an
 /// owner who can grant to others.
 async fn insert_creator_admin_grant(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conn: &mut PgConnection,
     dataset_id: Uuid,
     creator: &str,
 ) -> Result<(), StoreError> {
@@ -3781,7 +3811,7 @@ async fn insert_creator_admin_grant(
     .bind(Uuid::now_v7())
     .bind(dataset_id)
     .bind(creator)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }

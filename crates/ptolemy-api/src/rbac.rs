@@ -64,7 +64,7 @@ async fn require_dataset_admin(
 /// Changing what a project's members reach takes the project's own editor bar. A
 /// project viewer who administers some dataset would otherwise attach it and hand
 /// themselves the write access their viewer role withholds.
-async fn require_project_editor(
+pub(crate) async fn require_project_editor(
     store: &AppState,
     actor: &Actor,
     project_id: Uuid,
@@ -430,7 +430,7 @@ fn validate_permission(perm: &str) -> Result<(), RbacError> {
 // ─── Error type ─────────────────────────────────────────────────────
 
 #[derive(Debug)]
-enum RbacError {
+pub(crate) enum RbacError {
     Store(ptolemy_storage::StoreError),
     Db(sqlx::Error),
     BadRequest(String),

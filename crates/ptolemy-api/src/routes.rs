@@ -3,7 +3,7 @@
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -13,7 +13,9 @@ use ptolemy_core::branch::Branch;
 use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
 use ptolemy_core::external::ExternalTable;
-use ptolemy_storage::{BranchCommit, CalculationRules, CommitOptions, ExpectedHead, StoreError};
+use ptolemy_storage::{
+    BranchCommit, CalculationRules, CommitOptions, ExpectedHead, StoreError, WriteGrant,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -30,7 +32,9 @@ pub fn v1_routes() -> Router<AppState> {
         .route("/datasets", get(list_datasets).post(create_dataset))
         .route(
             "/datasets/{id}",
-            get(get_dataset).patch(update_dataset_visibility),
+            get(get_dataset)
+                .patch(update_dataset_visibility)
+                .delete(delete_dataset),
         )
         // Branches
         .route(
@@ -240,6 +244,23 @@ struct UpdateDatasetRequest {
     visibility: String,
 }
 
+async fn ensure_dataset_admin(
+    store: &AppState,
+    actor: &Actor,
+    id: Uuid,
+    action: &str,
+) -> Result<(), AppError> {
+    if let Some(user_id) = actor.enforced_id()
+        && !actor.is_instance_admin()
+        && !store.is_dataset_admin(id, user_id).await?
+    {
+        return Err(AppError::Store(StoreError::Forbidden(format!(
+            "{action} dataset {id} needs an admin grant on it"
+        ))));
+    }
+    Ok(())
+}
+
 /// Flipping a dataset between public and private is a dataset-admin operation,
 /// not an ordinary write: an editor with a write grant must not be able to
 /// publish data someone else marked private.
@@ -250,18 +271,19 @@ async fn update_dataset_visibility(
     Json(req): Json<UpdateDatasetRequest>,
 ) -> Result<Json<Dataset>, AppError> {
     let visibility = parse_visibility(Some(&req.visibility))?;
-
-    if let Some(user_id) = actor.enforced_id()
-        && !actor.is_instance_admin()
-        && !store.is_dataset_admin(id, user_id).await?
-    {
-        return Err(AppError::Store(ptolemy_storage::StoreError::Forbidden(
-            format!("changing visibility of dataset {id} needs an admin grant on it"),
-        )));
-    }
-
+    ensure_dataset_admin(&store, &actor, id, "changing visibility of").await?;
     let ds = store.set_dataset_visibility(id, visibility).await?;
     Ok(Json(ds))
+}
+
+async fn delete_dataset(
+    State(store): State<AppState>,
+    Extension(grant): Extension<WriteGrant>,
+    actor: Actor,
+) -> Result<StatusCode, AppError> {
+    ensure_dataset_admin(&store, &actor, grant.id(), "deleting").await?;
+    store.delete_dataset(&grant).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ─── Branches ───────────────────────────────────────────────────────

@@ -36,63 +36,10 @@ async fn fresh_store(rows: usize) -> PgStore {
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost/ptolemy_test".to_string());
     let pool = PgPool::connect(&url).await.expect("DB connect failed");
 
-    sqlx::query("DROP TABLE IF EXISTS project_state CASCADE")
+    sqlx::raw_sql(include_str!("../../ptolemy-storage/tests/drop_tables.sql"))
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DROP TABLE IF EXISTS project_invitations CASCADE")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DROP TABLE IF EXISTS project_members CASCADE")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DROP TABLE IF EXISTS workspace_members CASCADE")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DROP TABLE IF EXISTS projects CASCADE")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DROP TABLE IF EXISTS workspaces CASCADE")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    // Clean relevant tables (order matters for FK constraints).
-    //
-    // The webhook trio goes because the retention sweep works on the whole
-    // table, not one dataset: a settled row another test left behind would be
-    // counted by this one's sweep.
-    sqlx::raw_sql(
-        "DROP TABLE IF EXISTS attribute_rule_errors CASCADE;
-         DROP TABLE IF EXISTS attribute_rules CASCADE;
-         DROP TABLE IF EXISTS rule_check_topology_rules CASCADE;
-         DROP TABLE IF EXISTS topology_rules CASCADE;
-         DROP TABLE IF EXISTS rule_check_operations CASCADE;
-         DROP TABLE IF EXISTS rule_checks CASCADE;
-         DROP TABLE IF EXISTS webhook_deliveries CASCADE;
-         DROP TABLE IF EXISTS events CASCADE;
-         DROP TABLE IF EXISTS webhooks CASCADE;
-         DROP TABLE IF EXISTS conflicts CASCADE;
-         DROP TABLE IF EXISTS attachments CASCADE;
-         DROP TABLE IF EXISTS feature_versions CASCADE;
-         DROP TABLE IF EXISTS changesets CASCADE;
-         DROP TABLE IF EXISTS branches CASCADE;
-         DROP TABLE IF EXISTS raster_tiles CASCADE;
-         DROP TABLE IF EXISTS raster_catalogs CASCADE;
-         DROP TABLE IF EXISTS pointcloud_patches CASCADE;
-         DROP TABLE IF EXISTS pointcloud_catalogs CASCADE;
-         DROP TABLE IF EXISTS datasets CASCADE;
-         DROP TABLE IF EXISTS dataset_metadata CASCADE;
-         DROP TABLE IF EXISTS dataset_tags CASCADE;
-         DROP TABLE IF EXISTS _sqlx_migrations CASCADE;",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
 
     let external_url = std::env::var(EXTERNAL_DATABASE_URL)
         .ok()
@@ -28014,4 +27961,496 @@ async fn test_parcel_edits_need_a_write_grant() {
             assert_eq!(native["native_geometry_wkb_hex"], Value::Null, "{native}");
         }
     }
+}
+
+// ─── Saving a network or roads in one request, deleting a dataset ───
+
+fn line_wkb_hex(positions: &[[f64; 2]]) -> String {
+    let mut wkb = vec![1u8, 2, 0, 0, 0];
+    wkb.extend((positions.len() as u32).to_le_bytes());
+    for ordinate in positions.iter().flatten() {
+        wkb.extend(ordinate.to_le_bytes());
+    }
+    hex::encode(wkb)
+}
+
+fn network_edge(from: usize, to: usize, positions: &[[f64; 2]], cost: f64) -> Value {
+    json!({
+        "from": from, "to": to, "cost": cost,
+        "geometry_wkb_hex": line_wkb_hex(positions), "properties": {"name": format!("{from}-{to}")},
+    })
+}
+
+fn mains_body(name: &str) -> Value {
+    json!({
+        "dataset": {"name": name, "created_by": "ignored", "attribution": "City of Example"},
+        "junctions": [[9.0, 50.0], [9.01, 50.0], [9.01, 50.01]],
+        "edges": [
+            network_edge(0, 1, &[[9.0, 50.0], [9.01, 50.0]], 717.0),
+            network_edge(1, 2, &[[9.01, 50.0], [9.01, 50.01]], 1112.0),
+        ],
+    })
+}
+
+const SAVE_NETWORK: &str = "/api/v1/datasets/network";
+const SAVE_ROADS: &str = "/api/v1/datasets/roads";
+
+async fn get_as(app: &axum::Router, token: &str, uri: &str) -> Value {
+    let (status, body) = request_as(app, "GET", uri, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
+}
+
+async fn stored_row_counts(state: &AppState) -> std::collections::BTreeMap<String, i64> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c
+          WHERE c.relkind = 'r' AND c.relnamespace = 'public'::regnamespace
+            AND c.relname <> 'audit_log'
+            AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')",
+    )
+    .fetch_all(state.unguarded_pool())
+    .await
+    .unwrap();
+    let mut counts = std::collections::BTreeMap::new();
+    for table in tables {
+        let count =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(state.unguarded_pool())
+                .await
+                .unwrap();
+        counts.insert(table, count);
+    }
+    counts
+}
+
+#[tokio::test]
+async fn a_network_is_saved_with_its_dataset_in_one_request() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let project_id = seed_project_with_members(&app, &carol).await;
+    let mut body = mains_body("mains");
+    body["dataset"]["project_id"] = json!(project_id);
+    let (status, dataset) = request_as(&app, "POST", SAVE_NETWORK, Some(&carol), Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    assert_eq!(dataset["created_by"], "carol");
+
+    let dataset_uri = format!("/api/v1/datasets/{}", dataset["id"].as_str().unwrap());
+    let viewer = token_for_user("project-viewer", Role::Viewer);
+    let read = get_as(&app, &viewer, &dataset_uri).await;
+    assert_eq!(read["project_id"], json!(project_id), "{read}");
+    assert_eq!(read["visibility"], "private", "{read}");
+    let stranger = token_for_user("eve", Role::Editor);
+    let (status, _) = request_as(&app, "GET", &dataset_uri, Some(&stranger), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let metadata = get_as(&app, &carol, &format!("{dataset_uri}/metadata")).await;
+    assert_eq!(metadata["attribution"], "City of Example");
+
+    let networks = get_as(&app, &carol, &format!("{dataset_uri}/networks")).await;
+    let network_uri = format!("/api/v1/networks/{}", networks[0]["id"].as_str().unwrap());
+    let junctions = get_as(&app, &carol, &format!("{network_uri}/junctions")).await;
+    let position_of = |id: &Value| {
+        let junction = junctions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == *id);
+        junction.unwrap()["geometry"]["coordinates"].clone()
+    };
+    let branches = get_as(&app, &carol, &format!("{dataset_uri}/branches")).await;
+    let branch_uri = format!("/api/v1/branches/{}", branches[0]["id"].as_str().unwrap());
+    let page = get_as(&app, &carol, &format!("{branch_uri}/features")).await;
+    let name_of = |id: &Value| {
+        let features = page["features"].as_array().unwrap();
+        features.iter().find(|f| f["id"] == *id).unwrap()["properties"]["name"].clone()
+    };
+    let edges = get_as(&app, &carol, &format!("{network_uri}/edges")).await;
+    let mut read: Vec<Value> = edges
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            json!([
+                name_of(&edge["feature_id"]),
+                position_of(&edge["from_junction"]),
+                position_of(&edge["to_junction"]),
+                edge["cost"],
+            ])
+        })
+        .collect();
+    read.sort_by_key(|edge| edge[0].to_string());
+    assert_eq!(
+        json!(read),
+        json!([
+            ["0-1", [9, 50], [9.01, 50], 717.0],
+            ["1-2", [9.01, 50], [9.01, 50.01], 1112.0],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_refused_network_or_road_save_leaves_nothing_behind() {
+    let (app, state) = setup_app_authed_with_state().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let project_id = seed_project_with_members(&app, &carol).await;
+    let empty = stored_row_counts(&state).await;
+
+    let point = "0101000000000000000000F03F0000000000000040";
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut body = mains_body("mains");
+        change(&mut body);
+        body
+    };
+    let road = |name: &str, hex: &str| json!({"name": name, "geometry_wkb_hex": hex});
+    let line = line_wkb_hex(&[[9.0, 50.0], [9.01, 50.0]]);
+    let too_many = vec![network_edge(0, 1, &[[9.0, 50.0], [9.01, 50.0]], 1.0); 50_001];
+    let refused = [
+        (
+            SAVE_NETWORK,
+            "carol",
+            422,
+            with(&|b| b["edges"][1]["geometry_wkb_hex"] = json!(point)),
+        ),
+        (
+            SAVE_NETWORK,
+            "carol",
+            422,
+            with(&|b| b["edges"][1]["properties"] = json!("text")),
+        ),
+        (
+            SAVE_NETWORK,
+            "carol",
+            400,
+            with(&|b| b["edges"][1]["to"] = json!(3)),
+        ),
+        (
+            SAVE_NETWORK,
+            "carol",
+            400,
+            with(&|b| b["edges"][1]["cost"] = json!(-1.0)),
+        ),
+        (
+            SAVE_NETWORK,
+            "carol",
+            400,
+            with(&|b| b["edges"] = json!([])),
+        ),
+        (
+            SAVE_NETWORK,
+            "carol",
+            400,
+            with(&|b| b["edges"] = json!(too_many)),
+        ),
+        (
+            SAVE_NETWORK,
+            "eve",
+            404,
+            with(&|b| b["dataset"]["project_id"] = json!(project_id)),
+        ),
+        (
+            SAVE_NETWORK,
+            "project-viewer",
+            403,
+            with(&|b| b["dataset"]["project_id"] = json!(project_id)),
+        ),
+        (
+            SAVE_ROADS,
+            "carol",
+            409,
+            json!({
+                "dataset": {"name": "mains", "created_by": "x", "attribution": "x"},
+                "roads": [road("A1", &line), road("A2", point)],
+            }),
+        ),
+        (
+            SAVE_ROADS,
+            "carol",
+            400,
+            json!({
+                "dataset": {"name": "mains", "created_by": "x"},
+                "roads": vec![road("A1", &line); 501],
+            }),
+        ),
+    ];
+    for (uri, user, expected, body) in refused {
+        let token = token_for_user(user, Role::Editor);
+        let (status, answer) = request_as(&app, "POST", uri, Some(&token), Some(body)).await;
+        assert_eq!(status.as_u16(), expected, "{uri} as {user}: {answer}");
+        assert_eq!(stored_row_counts(&state).await, empty, "{uri}: {answer}");
+    }
+
+    let body = json!({"dataset": {"name": "x".repeat(61 * 1024 * 1024)}});
+    let (status, answer) = request_as(&app, "POST", SAVE_NETWORK, Some(&carol), Some(body)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        answer["error"].as_str().unwrap().contains("60 MB"),
+        "{answer}"
+    );
+
+    let viewer = token_for_user("vera", Role::Viewer);
+    for (token, expected) in [(None, 401), (Some(viewer.as_str()), 403)] {
+        let body = Some(mains_body("mains"));
+        let (status, _) = request_as(&app, "POST", SAVE_NETWORK, token, body).await;
+        assert_eq!(status.as_u16(), expected);
+    }
+
+    let body = || Some(mains_body("mains"));
+    let (status, _) = request_as(&app, "POST", SAVE_NETWORK, Some(&carol), body()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let saved = stored_row_counts(&state).await;
+    let (status, _) = request_as(&app, "POST", SAVE_NETWORK, Some(&carol), body()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored_row_counts(&state).await, saved);
+}
+
+#[tokio::test]
+async fn roads_are_saved_with_their_dataset_in_one_request() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let road = |name: &str, east: f64| json!({"name": name, "geometry_wkb_hex": line_wkb_hex(&[[0.0, 0.0], [east, 0.0]])});
+    let body = json!({
+        "dataset": {"name": "roads", "created_by": "ignored"},
+        "roads": [road("A1", 0.01), road("A2", 0.02)],
+    });
+    let (status, dataset) = request_as(&app, "POST", SAVE_ROADS, Some(&carol), Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    let uri = format!(
+        "/api/v1/datasets/{}/routes",
+        dataset["id"].as_str().unwrap()
+    );
+    let routes = get_as(&app, &carol, &uri).await;
+    let read: Vec<(String, f64)> = routes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| {
+            let length = route["total_length"].as_f64().unwrap();
+            (route["name"].as_str().unwrap().into(), length.round())
+        })
+        .collect();
+    // a hundredth of a degree of the equator is 1113.195 m
+    assert_eq!(
+        read,
+        [("A1".to_string(), 1113.0), ("A2".to_string(), 2226.0)]
+    );
+}
+
+async fn dataset_with_everything(app: &axum::Router, state: &AppState, other: Uuid) -> Uuid {
+    let owner = token_for_user("carol", Role::Editor);
+    let root = token_for_user("root", Role::Admin);
+    let body = Some(mains_body("everything"));
+    let (status, dataset) = request_as(app, "POST", SAVE_NETWORK, Some(&owner), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    let id: Uuid = dataset["id"].as_str().unwrap().parse().unwrap();
+    let uri = format!("/api/v1/datasets/{id}");
+    let branches = get_as(app, &owner, &format!("{uri}/branches")).await;
+    let main = branches[0]["id"].as_str().unwrap().to_string();
+
+    let post = async |token: &str, uri: String, body: Value| {
+        let (status, answer) = request_as(app, "POST", &uri, Some(token), Some(body)).await;
+        assert!(status.is_success(), "{uri}: {status} {answer}");
+        answer
+    };
+    let fork = json!({"name": "plan", "created_by": "x", "fork_from_branch": main});
+    let fork = post(&owner, format!("{uri}/branches"), fork).await;
+    let plan = fork["id"].as_str().unwrap().to_string();
+    for branch in [&plan, &main, &plan] {
+        let line = line_wkb_hex(&[[9.0, 50.0], [9.0, 50.1]]);
+        let insert = json!([{"type": "insert", "geometry_wkb_hex": line, "properties": {}}]);
+        let commit = json!({"message": "m", "author": "x", "operations": insert});
+        post(&owner, format!("/api/v1/branches/{branch}/commit"), commit).await;
+    }
+    let review = json!({"dataset_id": id, "source_branch_id": plan, "target_branch_id": main,
+                        "title": "plan", "author": "x"});
+    let review = post(&owner, "/api/v1/reviews".into(), review).await;
+    let review_uri = format!("/api/v1/reviews/{}", review["id"].as_str().unwrap());
+    let comment = json!({"author": "x", "body": "looks right"});
+    post(&owner, format!("{review_uri}/comments"), comment).await;
+    let merge = json!({"message": "merge", "author": "x"});
+    post(
+        &owner,
+        format!("/api/v1/branches/{main}/merge/{plan}"),
+        merge,
+    )
+    .await;
+    post(&owner, format!("{uri}/tags"), json!({"tag": "water"})).await;
+    let route = line_wkb_hex(&[[9.0, 50.0], [9.01, 50.0]]);
+    let route = json!({"name": "A1", "geometry_wkb_hex": route});
+    let route = post(&owner, format!("{uri}/routes"), route).await;
+    let event = json!({"event_type": "point", "from_measure": 5.0});
+    let route_uri = format!("/api/v1/routes/{}", route["id"].as_str().unwrap());
+    post(&owner, format!("{route_uri}/events"), event).await;
+    let attachment = json!({"name": "a", "data": "c3dlZXA=", "created_by": "x"});
+    post(&owner, format!("{uri}/attachments"), attachment).await;
+    let webhook = json!({"url": "https://example.com/hook", "events": []});
+    post(&root, format!("{uri}/webhooks"), webhook).await;
+    let emitted = json!({"event_type": "survey", "payload": {}});
+    post(&owner, format!("{uri}/events"), emitted).await;
+    let schema = json!({"fields": [], "geometry_rules": {}});
+    let (status, body) = request_as(
+        app,
+        "PUT",
+        &format!("{uri}/schema"),
+        Some(&owner),
+        Some(schema),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    grant(app, "branches", plan.parse().unwrap(), "bob", "write").await;
+
+    let class = json!({
+        "name": "pipe to other", "origin_dataset_id": id, "destination_dataset_id": other,
+        "origin_primary_key": "no", "origin_foreign_key": "pipe_no", "cardinality": "one_to_many",
+        "forward_label": "has", "backward_label": "of", "is_composite": false,
+    });
+    post(&root, format!("{uri}/relationships"), class).await;
+    let check = post(&owner, "/api/v1/checks".into(), json!({})).await;
+    let check_uri = format!("/api/v1/checks/{}", check["id"].as_str().unwrap());
+    let rule = json!([{"rule": "lines_must_not_self_intersect", "dataset_id": id, "branch_id": main,
+                       "tolerance": 0.01, "tolerance_srid": 32632}]);
+    post(&owner, format!("{check_uri}/topology-rules"), rule).await;
+
+    // these have no request that fills them without more setup
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO feature_locks (feature_id, branch_id, locked_by)
+             VALUES (gen_random_uuid(), '{main}', 'carol');
+         INSERT INTO attribute_rules (id, dataset_id, name, rule_type, trigger_event, expression, batch)
+             VALUES (gen_random_uuid(), '{id}', 'check', 'validation', '', 'true', true);
+         INSERT INTO attribute_rule_errors (id, rule_id, branch_id, feature_id, feature_version_id, message)
+             SELECT gen_random_uuid(), r.id, '{main}', v.feature_id, v.id, 'bad'
+             FROM attribute_rules r, feature_versions v
+             WHERE r.dataset_id = '{id}' AND v.dataset_id = '{id}' LIMIT 1;
+         INSERT INTO compaction_runs (id, dataset_id, branch_id)
+             VALUES (gen_random_uuid(), '{id}', '{main}');"
+    )))
+    .execute(state.unguarded_pool())
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn deleting_a_dataset_removes_every_row_it_had() {
+    let (app, state) = setup_app_authed_with_state().await;
+    let (other, _, _) = owned_dataset(&app).await;
+    let before = stored_row_counts(&state).await;
+    let id = dataset_with_everything(&app, &state, other).await;
+    let filled = stored_row_counts(&state).await;
+    for table in [
+        "merge_requests",
+        "webhook_deliveries",
+        "relationship_classes",
+        "rule_checks",
+    ] {
+        assert!(filled[table] > before[table], "{table} was not filled");
+    }
+
+    let uri = format!("/api/v1/datasets/{id}");
+    let carol = token_for_user("carol", Role::Editor);
+    let (status, body) = request_as(&app, "DELETE", &uri, Some(&carol), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(stored_row_counts(&state).await, before);
+    let (status, _) = request_as(&app, "DELETE", &uri, Some(&carol), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn only_who_administers_a_dataset_can_delete_it() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let save = async |name: &str| {
+        let body = Some(mains_body(name));
+        let (status, dataset) = request_as(&app, "POST", SAVE_NETWORK, Some(&carol), body).await;
+        assert_eq!(status, StatusCode::CREATED, "{dataset}");
+        dataset["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+    };
+    let id = save("mains").await;
+    let uri = format!("/api/v1/datasets/{id}");
+    grant(&app, "datasets", id, "reader", "read").await;
+    grant(&app, "datasets", id, "writer", "write").await;
+    for (user, expected) in [("eve", 404), ("reader", 403), ("writer", 403)] {
+        let token = token_for_user(user, Role::Editor);
+        let (status, body) = request_as(&app, "DELETE", &uri, Some(&token), None).await;
+        assert_eq!(status.as_u16(), expected, "{user}: {body}");
+    }
+    let (status, _) = request_as(&app, "DELETE", &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let tool = tool_token(&[PTOLEMY_WRITE_SCOPE]);
+    grant(&app, "datasets", id, "mcp-tool", "admin").await;
+    let (status, _) = request_as(&app, "DELETE", &uri, Some(&tool), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for save_uri in [SAVE_NETWORK, SAVE_ROADS] {
+        let body = Some(mains_body("tool"));
+        let (status, _) = request_as(&app, "POST", save_uri, Some(&tool), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    get_as(&app, &carol, &uri).await;
+
+    let project_id = seed_project_with_members(&app, &carol).await;
+    let (status, body) = attach_project(&app, &carol, id, project_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let project_editor = token_for_user("project-editor", Role::Editor);
+    let (status, _) = request_as(&app, "DELETE", &uri, Some(&project_editor), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let project_owner = token_for_user("project-owner", Role::Editor);
+    let (status, _) = request_as(&app, "DELETE", &uri, Some(&project_owner), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let uri = format!("/api/v1/datasets/{}", save("second").await);
+    let root = token_for_user("root", Role::Admin);
+    let (status, _) = request_as(&app, "DELETE", &uri, Some(&root), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_dataset_over_the_deletion_limit_is_refused_and_stays() {
+    let (app, state) = setup_app().await;
+    let id = create_dataset(&app).await;
+    // postgres checks no foreign key in this mode, which makes the insert faster
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         INSERT INTO events (id, dataset_id, event_type)
+         SELECT gen_random_uuid(), '{id}', 'commit' FROM generate_series(1, 2000001);
+         RESET session_replication_role;"
+    )))
+    .execute(state.unguarded_pool())
+    .await
+    .unwrap();
+    let uri = format!("/api/v1/datasets/{id}");
+    let (status, body) = request_as(&app, "DELETE", &uri, None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let message = body["error"].as_str().unwrap();
+    assert!(
+        message.contains("2000001") && message.contains("2000000"),
+        "{message}"
+    );
+    let (status, _) = get_json(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn every_table_of_a_dataset_is_deleted_with_it() {
+    let (_, state) = setup_app().await;
+    let kept: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE of_a_dataset AS (
+             SELECT 'datasets'::regclass::oid AS id
+           UNION
+             SELECT c.conrelid FROM pg_constraint c JOIN of_a_dataset d ON c.confrelid = d.id
+              WHERE c.contype = 'f'
+         )
+         SELECT c.conname::text FROM pg_constraint c JOIN of_a_dataset d ON c.confrelid = d.id
+          WHERE c.contype = 'f' AND c.confdeltype <> 'c' ORDER BY 1",
+    )
+    .fetch_all(state.unguarded_pool())
+    .await
+    .unwrap();
+    // both ends of the first three are in one dataset, and a compaction run is deleted with it
+    assert_eq!(
+        kept,
+        [
+            "changesets_merge_parent_id_fkey",
+            "changesets_parent_id_fkey",
+            "compaction_runs_branch_id_fkey",
+            "fk_branches_head",
+        ]
+    );
 }

@@ -340,8 +340,10 @@ or HTTP `200` with `error.code` `498` in the body under `/arcgis/rest/services`.
 A token with `token_use: "tool"` carries a `scope` array and no `role`.
 `ptolemy:read` passes a read and `ptolemy:write` a write. It is refused on every
 admin-role route, on `/api/v1/workspaces`, `/api/v1/projects`,
-`/api/v1/invitations/accept` and `/api/v1/datasets/{id}/project`, so a delegated
-agent can use its subject's grants but cannot hand a project a grant. A token
+`/api/v1/invitations/accept`, `/api/v1/datasets/{id}/project`,
+`/api/v1/datasets/network`, `/api/v1/datasets/roads` and `DELETE
+/api/v1/datasets/{id}`, so a delegated agent can use its subject's grants but
+cannot hand a project a grant or delete a dataset. A token
 with both `role` and `token_use`, or an unknown `token_use`, is refused. Missing
 scope is `403`.
 
@@ -411,6 +413,19 @@ that does not exist answers the same `404`, in the path or in the query paramete
 External datasets are covered the same way. Listings leave it out: `/api/v1/datasets`,
 `/api/v1/catalog/search`, `/api/v1/ogc/collections`, `/api/v1/stac/collections`,
 `/api/v1/stac/search`, `/arcgis/rest/services` and `/api/v1/qgis/datasets`.
+
+### Deleting a dataset
+
+`DELETE /api/v1/datasets/{id}` deletes the dataset with everything in it, in one
+transaction: branches, history, features, networks, roads, rasters, files,
+reviews, rules, checks, webhooks, events and grants, and the relationship
+classes and covering topology rules of other datasets that name it. It needs
+what changing the visibility needs. Anyone else gets `403`, or `404` for a private
+dataset they cannot read. An external dataset answers `409`. The audit log keeps
+the request.
+
+A dataset with over 2,000,000 stored rows, counting every version of its features,
+is refused with `409`.
 
 ### Published datasets
 
@@ -489,6 +504,30 @@ Attaching makes the dataset `private` unless it was already in that project.
 Detaching leaves it `private`. Project roles join the dataset scope only, so a
 branch with its own rows still decides its own writes. An external dataset
 cannot be attached. `project_id` is on every dataset read and ignored on create.
+
+## Networks and roads in one request
+
+`POST /api/v1/datasets/network` creates a private dataset, its `main` branch with
+the lines, and a network with its junctions and edges, all or nothing:
+
+```json
+{
+  "dataset": {"name": "Water mains", "created_by": "ada", "attribution": "City of Example", "project_id": null},
+  "junctions": [[-79.4, 43.65], [-79.39, 43.65]],
+  "edges": [
+    {"from": 0, "to": 1, "cost": 806.6, "geometry_wkb_hex": "0102...", "properties": {"name": "main"}}
+  ]
+}
+```
+
+`from` and `to` are positions in `junctions`, counted from 0. `POST
+/api/v1/datasets/roads` takes the same `dataset` and `"roads": [{"name",
+"geometry_wkb_hex"}]`, and measures each road from its first position. Both
+answer `201` with the dataset. `attribution` and `project_id` are optional, and a
+project needs `editor` or `owner` on it.
+
+A request takes up to 50,000 edges or 500 roads, and 60 MB. Two of these requests
+and dataset deletions run at once, and one more answers `409`.
 
 ## Dataset schema
 

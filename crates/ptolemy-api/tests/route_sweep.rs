@@ -51,6 +51,8 @@ const SKIPPED: &[(&str, &str)] = &[
     ),
 ];
 
+const DATASET_PATH: &str = "/api/v1/datasets/{id}";
+
 // ═══════════════════════════════════════════════════════════════════════
 // Fixture data
 // ═══════════════════════════════════════════════════════════════════════
@@ -376,6 +378,14 @@ const BODY: &[(&str, &str)] = &[
         r#"{"version":"sweep"}"#,
     ),
     ("POST /api/v1/datasets/{id}/networks", r#"{"name":"sweep"}"#),
+    (
+        "POST /api/v1/datasets/network",
+        r#"{"dataset":{"name":"sweep_{{unique}}","created_by":"sweep"},"junctions":[[1,2],[1,3]],"edges":[{"from":0,"to":1,"cost":1.0,"geometry_wkb_hex":"010200000002000000000000000000F03F0000000000000040000000000000F03F0000000000000840","properties":{}}]}"#,
+    ),
+    (
+        "POST /api/v1/datasets/roads",
+        r#"{"dataset":{"name":"sweep_{{unique}}","created_by":"sweep"},"roads":[{"name":"sweep","geometry_wkb_hex":"010200000002000000000000000000F03F0000000000000040000000000000F03F0000000000000840"}]}"#,
+    ),
     (
         "POST /api/v1/datasets/{id}/permissions",
         r#"{"user_id":"sweep","permission":"read","granted_by":"sweep"}"#,
@@ -719,29 +729,12 @@ async fn setup() -> (axum::Router, AppState, PgPool) {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost/ptolemy_test".to_string());
     let pool = PgPool::connect(&url).await.expect("DB connect failed");
+    sqlx::raw_sql(include_str!("../../ptolemy-storage/tests/drop_tables.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS attribute_rule_errors CASCADE;
-         DROP TABLE IF EXISTS attribute_rules CASCADE;
-         DROP TABLE IF EXISTS project_state CASCADE;
-         DROP TABLE IF EXISTS project_invitations CASCADE;
-         DROP TABLE IF EXISTS project_members CASCADE;
-         DROP TABLE IF EXISTS workspace_members CASCADE;
-         DROP TABLE IF EXISTS projects CASCADE;
-         DROP TABLE IF EXISTS workspaces CASCADE;
-         DROP TABLE IF EXISTS conflicts CASCADE;
-         DROP TABLE IF EXISTS attachments CASCADE;
-         DROP TABLE IF EXISTS feature_versions CASCADE;
-         DROP TABLE IF EXISTS changesets CASCADE;
-         DROP TABLE IF EXISTS branches CASCADE;
-         DROP TABLE IF EXISTS raster_tiles CASCADE;
-         DROP TABLE IF EXISTS raster_catalogs CASCADE;
-         DROP TABLE IF EXISTS pointcloud_patches CASCADE;
-         DROP TABLE IF EXISTS pointcloud_catalogs CASCADE;
-         DROP TABLE IF EXISTS datasets CASCADE;
-         DROP TABLE IF EXISTS dataset_metadata CASCADE;
-         DROP TABLE IF EXISTS dataset_tags CASCADE;
-         DROP TABLE IF EXISTS _sqlx_migrations CASCADE;
-         DO $$
+        "DO $$
          DECLARE t text;
          BEGIN
              FOR t IN SELECT name FROM topology.topology WHERE name LIKE 'sweep%' LOOP
@@ -997,6 +990,7 @@ async fn every_mounted_route_runs_against_the_schema() {
     let mut ordered: Vec<(String, String)> = routes
         .iter()
         .filter(|(m, p)| lookup(SKIPPED, &format!("{m} {p}")).is_none())
+        .filter(|(m, p)| (m.as_str(), p.as_str()) != ("DELETE", DATASET_PATH))
         .cloned()
         .collect();
     ordered.sort_by_key(|(m, p)| {
@@ -1013,6 +1007,7 @@ async fn every_mounted_route_runs_against_the_schema() {
             sweep.call(method, path).await;
         }
     }
+    sweep.call("DELETE", DATASET_PATH).await;
 
     report(&sweep, &routes);
 
