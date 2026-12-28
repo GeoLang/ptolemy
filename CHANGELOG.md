@@ -10,6 +10,13 @@ All notable changes to this project will be documented in this file.
   that stored branch without an edit or a lock, up to 100,000 features. Two
   checks run at once.
 
+- 2026-12-28: `POST /api/v1/datasets/network` and `/datasets/roads` save a new
+  private dataset with its network or roads in one request, all or nothing, up
+  to 50,000 lines or 500 roads and 60 MB.
+- 2026-12-28: `DELETE /api/v1/datasets/{id}` deletes a dataset with everything
+  in it, up to 2,000,000 stored rows, for whoever administers it. A tool token
+  is refused.
+
 ### Fixed
 
 - 2026-12-28: a gap check of 50,000 areas takes 1.6 s, where it ran into the
@@ -25,6 +32,7 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
+- 2026-12-28: the unused table `conflicts`, by migration 055.
 - 2026-12-27: `POST /api/v1/surveys/compare` is gone. Its cut and fill were both
   the difference of two mean elevations. tiletopia computes them from two
   surfaces, at `/v1/assets/{id}/earthworks`.
