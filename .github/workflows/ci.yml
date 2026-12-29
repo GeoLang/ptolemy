@@ -66,8 +66,6 @@ jobs:
       - name: Install PostGIS extensions
         run: |
           PGPASSWORD=postgres psql -h localhost -U postgres -d ptolemy_test -c "CREATE EXTENSION IF NOT EXISTS postgis;"
-          PGPASSWORD=postgres psql -h localhost -U postgres -d ptolemy_test -c "CREATE EXTENSION IF NOT EXISTS postgis_topology;"
-          PGPASSWORD=postgres psql -h localhost -U postgres -d ptolemy_test -c "CREATE EXTENSION IF NOT EXISTS h3;"
         continue-on-error: true
       # ahead of the rest, and with the output shown: the sweep prints what it
       # covered and every 500 it saw, which is the part worth reading
@@ -115,7 +113,6 @@ jobs:
       - name: Install PostGIS extensions
         run: |
           PGPASSWORD=postgres psql -h localhost -U postgres -d ptolemy_test -c "CREATE EXTENSION IF NOT EXISTS postgis;"
-          PGPASSWORD=postgres psql -h localhost -U postgres -d ptolemy_test -c "CREATE EXTENSION IF NOT EXISTS postgis_topology;"
         continue-on-error: true
       - name: Generate coverage
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info -- --test-threads=1

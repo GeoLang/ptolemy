@@ -14,11 +14,6 @@
 #   - `unguarded_pool`, the CLI and test-fixture handle
 #   - `WriteGrant::unenforced`, the dev-mode constructor that skips the ladder
 #   - `Writer::Unenforced`, the writer value that makes the ladder pass
-#
-# What it cannot cover: a mutating Postgres function called through SELECT.
-# `SELECT topology.CreateTopology(...)` and `SELECT topology.AddFace(...)` in
-# topology.rs both write and read as ordinary queries here. Those routes are
-# instance-admin-only in auth.rs, which is their gate; see the note there.
 
 set -uo pipefail
 

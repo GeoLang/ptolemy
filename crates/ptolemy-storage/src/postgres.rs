@@ -192,7 +192,7 @@ pub const EXTERNAL_READ_ONLY: &str =
     "dataset is external (read-only): it is a view over a PostGIS relation ptolemy does not own";
 
 const EXTERNAL_HAS_NO_VERSIONS: &str =
-    "dataset is external: ptolemy stores no versions or embeddings of its features";
+    "dataset is external: ptolemy stores no versions of its features";
 
 /// Database external datasets are registered and read on. Unset or empty
 /// refuses both. Point it at a read-only role so the guarantee holds at the
@@ -845,10 +845,8 @@ impl PgStore {
 
     /// Which of `ids` exist, and the private datasets they refer to. Every kind of id a route can
     /// name resolves here: a dataset, a branch, a changeset, a merge request, a
-    /// feature, a raster catalog or tile, a point cloud catalog or patch, an
-    /// attachment, a network, an LRS route, a symbology or label rule, a domain,
-    /// a subtype, an attribute rule, a trajectory, a webhook or a relationship
-    /// class.
+    /// feature, an attachment, a network, an LRS route, a symbology or label rule,
+    /// a domain, a subtype, an attribute rule, a webhook or a relationship class.
     ///
     /// An id kind missing from this query answers 404 on every route that names it,
     /// so a new dataset-owned table belongs here at the same time as its route.
@@ -871,14 +869,6 @@ impl PgStore {
                  UNION ALL SELECT id, dataset_id FROM merge_requests WHERE id = ANY($1)
                  UNION ALL SELECT feature_id, dataset_id FROM feature_versions
                             WHERE feature_id = ANY($1)
-                 UNION ALL SELECT id, dataset_id FROM raster_catalogs WHERE id = ANY($1)
-                 UNION ALL SELECT rt.id, rc.dataset_id FROM raster_tiles rt
-                             JOIN raster_catalogs rc ON rc.id = rt.catalog_id
-                            WHERE rt.id = ANY($1)
-                 UNION ALL SELECT id, dataset_id FROM pointcloud_catalogs WHERE id = ANY($1)
-                 UNION ALL SELECT pp.id, pc.dataset_id FROM pointcloud_patches pp
-                             JOIN pointcloud_catalogs pc ON pc.id = pp.catalog_id
-                            WHERE pp.id = ANY($1)
                  -- an attachment belongs to a dataset directly, to a feature on a
                  -- branch, or to a project, and the CHECK makes it exactly one.
                  -- A project one names no dataset and is read through routes
@@ -897,7 +887,6 @@ impl PgStore {
                  UNION ALL SELECT e.id, b.dataset_id FROM attribute_rule_errors e
                              JOIN branches b ON b.id = e.branch_id
                             WHERE e.id = ANY($1)
-                 UNION ALL SELECT id, dataset_id FROM trajectories WHERE id = ANY($1)
                  UNION ALL SELECT id, dataset_id FROM webhooks WHERE id = ANY($1)
                  -- a relationship class spans two or three datasets, and all of them
                  -- have to be readable, so all go in the result
@@ -971,12 +960,6 @@ impl PgStore {
                  -- branch it would land on, so a branch grantee keeps working
                  UNION ALL SELECT target_branch_id, dataset_id FROM merge_requests WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM feature_versions WHERE feature_id = $1
-                 UNION ALL SELECT NULL::uuid, dataset_id FROM raster_catalogs WHERE id = $1
-                 UNION ALL SELECT NULL::uuid, rc.dataset_id FROM raster_tiles rt
-                             JOIN raster_catalogs rc ON rc.id = rt.catalog_id WHERE rt.id = $1
-                 UNION ALL SELECT NULL::uuid, dataset_id FROM pointcloud_catalogs WHERE id = $1
-                 UNION ALL SELECT NULL::uuid, pc.dataset_id FROM pointcloud_patches pp
-                             JOIN pointcloud_catalogs pc ON pc.id = pp.catalog_id WHERE pp.id = $1
                  -- a project attachment resolves to neither, and is guarded by
                  -- the project role its own routes check instead
                  UNION ALL SELECT a.branch_id, COALESCE(a.dataset_id, ab.dataset_id) FROM attachments a
@@ -992,7 +975,6 @@ impl PgStore {
                  UNION ALL SELECT NULL::uuid, dataset_id FROM attribute_rules WHERE id = $1
                  UNION ALL SELECT e.branch_id, b.dataset_id FROM attribute_rule_errors e
                              JOIN branches b ON b.id = e.branch_id WHERE e.id = $1
-                 UNION ALL SELECT NULL::uuid, dataset_id FROM trajectories WHERE id = $1
                  UNION ALL SELECT NULL::uuid, dataset_id FROM webhooks WHERE id = $1
                  UNION ALL SELECT o.branch_id, b.dataset_id FROM rule_check_operations o
                              JOIN branches b ON b.id = o.branch_id WHERE o.check_id = $1

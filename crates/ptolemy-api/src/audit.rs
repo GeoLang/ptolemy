@@ -18,7 +18,7 @@
 //! Reads are not recorded at all. A row per GET would bury the writes. What is
 //! recorded is every request with a mutating method, which is a little wider
 //! than every write: the POSTs that only compute, such as
-//! `/branches/{id}/geoprocessing/clip`, get a row too. Over-recording is the
+//! `/branches/{id}/transform`, get a row too. Over-recording is the
 //! safe direction, and the two lists that separate them
 //! ([`crate::auth::needs_write_grant`] exempts the compute-only ones and the
 //! permission routes alike) cannot tell them apart on their own.
@@ -54,8 +54,7 @@ struct Pending {
     resource_type: String,
     resource_id: Option<Uuid>,
     /// The request path, no query. Not every target is a uuid: the ArcGIS facade
-    /// names its layer by service name and a topology route by topology name, and
-    /// `resource_id` is `None` for both. Without this such a row says an edit
+    /// names its layer by service name, and `resource_id` is `None` for it. Without this such a row says an edit
     /// happened without saying to what.
     path: String,
 }

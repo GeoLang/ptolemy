@@ -15,10 +15,9 @@
 //! parameter listed in `CHECKED_QUERY_PARAMETERS`.
 //!
 //! An id may name a dataset or any of the things that belong to one: a branch, a
-//! changeset, a merge request, a feature, a raster or point cloud catalog and its
-//! tiles or patches, an attachment, a network, an LRS route, a symbology or label
-//! rule, a domain, a subtype, an attribute rule or its error row, a trajectory,
-//! a webhook or a relationship class. The store's
+//! changeset, a merge request, a feature, an attachment, a network, an LRS route,
+//! a symbology or label rule, a domain, a subtype, an attribute rule or its error
+//! row, a webhook or a relationship class. The store's
 //! `content_named_by` resolves all of them to a dataset. A request that
 //! names none of them has no dataset in scope and passes, and so does a request
 //! that names only public ones.
@@ -62,23 +61,21 @@ const CHECKED_QUERY_PARAMETERS: [&str; 4] =
     ["branch", "branch_id", "dataset_id", "since_changeset"];
 
 /// Routes whose ids name no dataset content, or whose handler checks access.
-const UNCHECKED_ROUTES: [&str; 8] = [
+const UNCHECKED_ROUTES: [&str; 7] = [
     "/arcgis/rest/services/",
     "/api/v1/checks/",
     "/api/v1/crs/",
     "/api/v1/projects/",
     "/api/v1/tiles/tileMatrixSets/",
-    "/api/v1/topologies/",
     "/api/v1/topology-rules/",
     "/api/v1/workspaces/",
 ];
 
 /// Path parameters that are free text or a number, or an id the handler looks up
 /// inside the dataset, branch or catalog named before it.
-const UNCHECKED_PATH_PARAMETERS: [&str; 9] = [
+const UNCHECKED_PATH_PARAMETERS: [&str; 8] = [
     "{feature_id}",
     "{fid}",
-    "{item_id}",
     "{tag}",
     "{tms}",
     "{user_id}",
@@ -498,9 +495,6 @@ mod tests {
             ("PUT", "/api/v1/attribute-rules/{id}"),
             ("POST", "/api/v1/routes/{id}/events"),
             ("POST", "/api/v1/datasets/{id}/events"),
-            ("POST", "/api/v1/branches/{id}/h3/index"),
-            ("POST", "/api/v1/branches/{id}/similarity/embed"),
-            ("POST", "/api/v1/datasets/{id}/trajectories"),
         ] {
             assert!(gated(method, route), "{method} {route} should be gated");
         }
@@ -509,22 +503,10 @@ mod tests {
     #[test]
     fn compute_only_posts_are_exempt() {
         for route in [
-            "/api/v1/branches/{id}/geoprocessing/clip",
-            "/api/v1/branches/{id}/geoprocessing/voronoi",
-            "/api/v1/branches/{id}/3d/extrude",
-            "/api/v1/branches/{id}/3d/minkowski-sum",
-            "/api/v1/pointclouds/{id}/query",
-            "/api/v1/pointclouds/{id}/profile",
-            "/api/v1/topologies/{name}/validate",
-            "/api/v1/branches/{id}/similarity/search",
-            "/api/v1/branches/{id}/similarity/cluster",
-            "/api/v1/branches/{id}/h3/compact",
             "/api/v1/branches/{id}/transform",
             "/api/v1/branches/{id}/features/intersects",
             "/api/v1/branches/{id}/features/within",
             "/api/v1/branches/{id}/features/filter",
-            "/api/v1/trajectories/{id}/simplify",
-            "/api/v1/datasets/{id}/trajectories/nearest",
             "/api/v1/coverage/simulate",
             "/api/v1/incidents/evacuate",
         ] {

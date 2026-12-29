@@ -155,12 +155,7 @@
 <div class="card">
 <h3>Spatial Analytics</h3>
 <ul>
-<li>Buffer one feature by a distance in meters</li>
-<li>Union of a branch's features and its area</li>
 <li>Coverage: the area a branch's features reach when buffered, counted once where they overlap</li>
-<li>DBSCAN spatial clustering</li>
-<li>Anomalies: features over 3 standard deviations from the centroid, and non-simple geometries</li>
-<li>Branch statistics: count, total area and length, extent, centroid</li>
 </ul>
 </div>
 <div class="card">
@@ -227,7 +222,7 @@
 <h3>Access</h3>
 <ul>
 <li>Dataset visibility: a dataset is private unless created public, and a private one answers 404 and is left out of listings for a caller with no grant</li>
-<li>Webhooks, audit, metrics and PostGIS Topology need an admin token</li>
+<li>Webhooks, audit and metrics need an admin token</li>
 <li>No multi-tenancy. One instance is one tenant</li>
 <li>No rate limiting. Put a proxy in front</li>
 </ul>
@@ -259,17 +254,6 @@
 </ul>
 </div>
 <div class="card">
-<h3>Raster and Imagery</h3>
-<ul>
-<li>Raster catalogs per dataset</li>
-<li>Tiles are uploaded as WKB hex, each carrying the zoom level the uploader gives it</li>
-<li>Point value extraction (ST_Value)</li>
-<li>Band statistics over a catalog's tiles</li>
-<li>Configurable pixel type and SRID</li>
-<li>Nothing builds an overview pyramid: every level is uploaded</li>
-</ul>
-</div>
-<div class="card">
 <h3>Domains and attribute rules</h3>
 <ul>
 <li>Coded-value and range domains are stored and served</li>
@@ -297,79 +281,12 @@
 </ul>
 </div>
 <div class="card">
-<h3>PostGIS Topology</h3>
-<ul>
-<li>Create a topology, validate it, list its faces, edges and nodes, add a face</li>
-<li>Every route but validate needs an admin token</li>
-<li>Simplify answers <code>simplified</code> and changes nothing</li>
-</ul>
-</div>
-<div class="card">
-<h3>SFCGAL 3D</h3>
-<ul>
-<li>3D extrusion, volume computation</li>
-<li>3D intersection and Minkowski sum</li>
-<li>Straight skeleton, tesselation</li>
-<li>Line of sight from an observer point to a feature's centroid</li>
-<li>Without SFCGAL installed these routes answer 501</li>
-</ul>
-</div>
-<div class="card">
-<h3>H3 Hexagonal Indexing</h3>
-<ul>
-<li>Uber H3 spatial index per feature</li>
-<li>Hex-based spatial aggregation</li>
-<li>K-ring neighbors and compaction</li>
-<li>Multi-resolution analysis (0-15)</li>
-<li>Without h3-pg installed these routes answer 501</li>
-</ul>
-</div>
-<div class="card">
-<h3>pgvector Similarity</h3>
-<ul>
-<li>Feature embedding and similarity search</li>
-<li>The embedding is a SHA-256 hash spread over 256 floats, so identical text matches and near-identical text does not</li>
-<li>Duplicate detection on that basis</li>
-<li>Equal-size buckets by distance to the mean vector, not k-means</li>
-<li>IVFFlat index, created when pgvector is installed</li>
-<li>Without pgvector these routes answer 501</li>
-</ul>
-</div>
-<div class="card">
-<h3>Point Cloud / LiDAR</h3>
-<ul>
-<li>pointcloud extension (pcpatch)</li>
-<li>Spatial patch queries and elevation profiles</li>
-<li>Catalog management</li>
-<li>Points arrive in patches, one row each</li>
-<li>Without the pointcloud extension, adding a patch and a profile answer 501</li>
-</ul>
-</div>
-<div class="card">
-<h3>MobilityDB Trajectories</h3>
-<ul>
-<li>Temporal geometry (tgeompoint)</li>
-<li>Speed, distance, nearest approach</li>
-<li>Position at any timestamp</li>
-<li>Trajectory simplification</li>
-<li>Without MobilityDB a trajectory is stored as JSONB and these routes answer 501</li>
-</ul>
-</div>
-<div class="card">
 <h3>CQL2 + OGC Tiles</h3>
 <ul>
 <li>CQL2-JSON: comparisons, and, or, not, like, between, in, isNull</li>
 <li>Spatial operators: s_intersects, s_within, s_contains</li>
 <li>OGC TileMatrixSet API</li>
 <li>Vector tiles (MVT) per dataset</li>
-</ul>
-</div>
-<div class="card">
-<h3>STAC Catalog</h3>
-<ul>
-<li>Catalog, collection and item routes declaring STAC 1.0.0</li>
-<li>A collection per raster catalog, an item per raster tile</li>
-<li>Spatial and temporal search</li>
 </ul>
 </div>
 <div class="card">

@@ -17,30 +17,21 @@ pub mod domains;
 pub mod email;
 pub mod errors;
 pub mod formats;
-pub mod geoprocessing;
-pub mod h3;
 pub mod line_datasets;
 pub mod lrs;
 pub mod metrics;
 pub mod network;
 pub mod ogc;
-pub mod pointcloud;
 pub mod project_state;
 pub mod qgis;
 pub mod quality;
-pub mod raster;
 pub mod rbac;
 pub mod real_estate;
 pub mod relationships;
 pub mod review;
 pub mod routes;
-pub mod sfcgal;
-pub mod stac;
 pub mod sync;
-pub mod topology;
 pub mod topology_rules;
-pub mod trajectory;
-pub mod vector_search;
 pub mod verticals;
 pub mod visibility;
 pub mod webhook;
@@ -140,26 +131,17 @@ pub fn app_with_config(
         .nest("/api/v1", quality::quality_routes())
         .nest("/api/v1", webhook::webhook_routes())
         .nest("/api/v1", analytics::analytics_routes())
-        .nest("/api/v1", geoprocessing::geoprocessing_routes())
         .nest("/api/v1", ogc::ogc_routes())
         .nest("/api/v1", catalog::catalog_routes())
         .nest("/api/v1", conflicts::conflict_routes())
         .nest("/api/v1", network::network_routes())
         .nest("/api/v1", lrs::lrs_routes())
         .nest("/api/v1", line_datasets::line_dataset_routes())
-        .nest("/api/v1", raster::raster_routes())
         .nest("/api/v1", domains::domain_routes())
         .nest("/api/v1", relationships::relationship_routes())
         .nest("/api/v1", cartography::cartography_routes())
-        .nest("/api/v1", topology::topology_routes())
         .nest("/api/v1", topology_rules::topology_rule_routes())
-        .nest("/api/v1", sfcgal::sfcgal_routes())
-        .nest("/api/v1", h3::h3_routes())
-        .nest("/api/v1", vector_search::vector_routes())
-        .nest("/api/v1", pointcloud::pointcloud_routes())
-        .nest("/api/v1", trajectory::trajectory_routes())
         .nest("/api/v1", cql2::cql2_routes())
-        .nest("/api/v1", stac::stac_routes())
         .nest("/api/v1", formats::format_routes())
         .nest("/api/v1", qgis::qgis_routes())
         .nest("/api/v1", attachments::attachment_routes())

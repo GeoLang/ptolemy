@@ -287,27 +287,12 @@ const PUBLIC_QUERY_SUFFIXES: [&str; 3] = [
     "/features/filter",
 ];
 
-/// Whole subtrees whose mutating methods only compute. Every route under them
-/// reads features and returns a derived geometry without persisting anything.
-const COMPUTE_ONLY_SEGMENTS: [&str; 2] = ["/geoprocessing/", "/3d/"];
-
-/// The rest of the endpoints that take a POST body because the request is too
+/// Endpoints that take a POST body because the request is too
 /// big for a query string but write nothing. See [`needs_write_grant`].
-const COMPUTE_ONLY_SUFFIXES: [&str; 9] = [
-    // point cloud
-    "/query",
-    "/profile",
-    // rule and topology checks
-    "/topologies/{name}/validate",
-    // similarity
-    "/similarity/search",
-    "/similarity/cluster",
-    // hex and projection maths that touch no branch
-    "/h3/compact",
+const COMPUTE_ONLY_SUFFIXES: [&str; 2] = [
+    // projection maths that touches no branch
     "/transform",
-    // trajectory pair maths
-    "/trajectories/nearest",
-    // vertical slices that return a computed answer and tell the caller to
+    // a vertical slice that returns a computed answer and tells the caller to
     // commit it themselves
     "/coverage/simulate",
 ];
@@ -343,9 +328,6 @@ pub fn needs_write_grant(method: &Method, route: &str) -> bool {
         return false;
     }
 
-    if COMPUTE_ONLY_SEGMENTS.iter().any(|s| route.contains(s)) {
-        return false;
-    }
     if PUBLIC_QUERY_SUFFIXES.iter().any(|s| route.ends_with(s)) {
         return false;
     }
@@ -356,18 +338,14 @@ pub fn needs_write_grant(method: &Method, route: &str) -> bool {
     if route.ends_with("/incidents/evacuate") {
         return false;
     }
-    // simplifying a trajectory reports what the simplification would do without
-    // storing it, while simplifying a topology edits the topology in place
-    if route.contains("/trajectories/") && route.ends_with("/simplify") {
-        return false;
-    }
-    // the FeatureServer's attachment query lists attachments and takes a POST
-    // body for the same reason its feature query does: an object id list is too
-    // long for a URL. extractChanges takes one because the generations it is
+    // the FeatureServer's feature query and attachment query take a POST body
+    // because an object id list is too long for a URL. extractChanges takes one because the generations it is
     // asked about are JSON, and it only reads the branch's changesets. Uploading,
     // replacing and deleting an attachment all fall through and are gated.
     if route.starts_with(ARCGIS_PREFIX)
-        && (route.ends_with("/queryAttachments") || route.ends_with("/extractChanges"))
+        && (route.ends_with("/query")
+            || route.ends_with("/queryAttachments")
+            || route.ends_with("/extractChanges"))
     {
         return false;
     }
@@ -413,9 +391,6 @@ pub fn classify(method: &Method, route: &str) -> Access {
     }
 
     if *method == Method::GET || *method == Method::HEAD || *method == Method::OPTIONS {
-        // Reads that are diagnostics or unbound topology geometry, not map
-        // data, so the anonymous-viewer decision does not cover them.
-
         // dataset event history is webhook delivery diagnostics: it carries the
         // payloads that were sent and the traffic shape. lrs has
         // /routes/{id}/events, map data with the same suffix, so the dataset
@@ -423,26 +398,7 @@ pub fn classify(method: &Method, route: &str) -> Access {
         if route.starts_with("/api/v1/datasets/") && route.ends_with("/events") {
             return Access::Admin;
         }
-        // topology geometry is keyed by name, not a dataset id, so visibility
-        // cannot see it. admin until a topology is bound to a dataset.
-        if route.ends_with("/topologies")
-            || (route.starts_with("/api/v1/topologies/")
-                && (route.ends_with("/faces")
-                    || route.ends_with("/edges")
-                    || route.ends_with("/nodes")))
-        {
-            return Access::Admin;
-        }
         return Access::Public;
-    }
-
-    // A PostGIS topology is a Postgres schema, not rows inside a dataset:
-    // CreateTopology issues DDL and the route's `{id}` is discarded. There is no
-    // owner for the write ladder to check, so these stay admin-only until a
-    // topology is bound to a dataset. Name-keyed reads are gated in the GET
-    // branch for the same reason.
-    if route.ends_with("/topologies") || route.ends_with("/add-face") {
-        return Access::Admin;
     }
 
     if PUBLIC_QUERY_SUFFIXES.iter().any(|s| route.ends_with(s)) {
@@ -460,15 +416,6 @@ pub fn classify(method: &Method, route: &str) -> Access {
         && (route.ends_with("/query")
             || route.ends_with("/queryAttachments")
             || route.ends_with("/extractChanges"))
-    {
-        return Access::Public;
-    }
-
-    // the point cloud spatial query and elevation profile only SELECT, so they
-    // are reads that happen to take a POST body. The prefix is part of the match
-    // because /query and /profile are generic enough to catch a future write.
-    if route.starts_with("/api/v1/pointclouds/")
-        && (route.ends_with("/query") || route.ends_with("/profile"))
     {
         return Access::Public;
     }
@@ -1160,27 +1107,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_pointcloud_queries_are_public() {
-        assert_eq!(
-            classify(&Method::POST, "/api/v1/pointclouds/x/query"),
-            Access::Public
-        );
-        assert_eq!(
-            classify(&Method::POST, "/api/v1/pointclouds/x/profile"),
-            Access::Public
-        );
-        // adding a patch is still a write, and the suffixes do not travel
-        assert_eq!(
-            classify(&Method::POST, "/api/v1/pointclouds/x/patches"),
-            Access::Write
-        );
-        assert_eq!(
-            classify(&Method::POST, "/api/v1/branches/x/query"),
-            Access::Write
-        );
-    }
-
-    #[test]
     fn classify_writes_need_write_access() {
         for (method, path) in [
             (Method::POST, "/api/v1/branches/x/commit"),
@@ -1188,7 +1114,7 @@ mod tests {
             (Method::POST, "/api/v1/qgis/branches/x/sync"),
             (Method::POST, "/api/v1/branches/x/merge/y"),
             (Method::POST, "/api/v1/branches/x/merge/y/resolve"),
-            (Method::POST, "/api/v1/branches/x/geoprocessing/split"),
+            (Method::POST, "/api/v1/branches/x/parcels/split"),
             (Method::DELETE, "/api/v1/attachments/x"),
             (Method::PUT, "/api/v1/reviews/x/approve"),
         ] {
@@ -1512,29 +1438,6 @@ mod tests {
             "/api/v1/branches/x/export/geojson",
         ] {
             assert_eq!(classify(&Method::GET, path), Access::Public, "GET {path}");
-        }
-    }
-
-    /// Topology reads are keyed by name, so visibility cannot bind them to a
-    /// dataset. Gate the GETs the same way the writes already were.
-    #[test]
-    fn classify_topology_reads_are_admin() {
-        for path in [
-            "/api/v1/datasets/{id}/topologies",
-            "/api/v1/datasets/x/topologies",
-            "/api/v1/topologies/{name}/faces",
-            "/api/v1/topologies/{name}/edges",
-            "/api/v1/topologies/{name}/nodes",
-        ] {
-            for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
-                assert_eq!(classify(&method, path), Access::Admin, "{method} {path}");
-            }
-        }
-        for path in [
-            "/api/v1/datasets/{id}/topologies",
-            "/api/v1/topologies/{name}/add-face",
-        ] {
-            assert_eq!(classify(&Method::POST, path), Access::Admin, "POST {path}");
         }
     }
 

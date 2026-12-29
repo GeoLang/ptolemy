@@ -107,17 +107,6 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     (status, value)
 }
 
-/// Whether the test database carries an optional extension. The routes that
-/// need one answer 501 where it is missing, so a test has to know which case it
-/// is looking at.
-async fn has_extension(state: &AppState, name: &str) -> bool {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = $1)")
-        .bind(name)
-        .fetch_one(state.read_pool())
-        .await
-        .unwrap()
-}
-
 /// Helper: create a dataset via API, return its ID.
 async fn create_dataset(app: &axum::Router) -> Uuid {
     create_dataset_of(app, "point").await
@@ -983,173 +972,6 @@ async fn test_route_creation_adds_distance_measures() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "create route event: {body}");
-}
-
-#[tokio::test]
-async fn test_raster_catalog_and_tiles() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-
-    // Create raster catalog
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/rasters"),
-        json!({"name": "imagery", "srid": 4326, "pixel_type": "uint8", "num_bands": 3}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create catalog: {body}");
-    let catalog_id = body["id"].as_str().unwrap();
-
-    // List catalogs
-    let (status, body) = get_json(&app, &format!("/api/v1/datasets/{ds_id}/rasters")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_array().unwrap().len(), 1);
-
-    // Get catalog
-    let (status, body) = get_json(&app, &format!("/api/v1/rasters/{catalog_id}")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["name"], "imagery");
-
-    // Get stats (empty)
-    let (status, body) = get_json(&app, &format!("/api/v1/rasters/{catalog_id}/stats")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["tile_count"], 0);
-
-    let raster_wkb = sqlx::query_scalar::<_, Vec<u8>>(
-        "SELECT ST_AsWKB(ST_MakeEmptyRaster(1, 1, 0, 1, 1, -1, 0, 0, 4326))",
-    )
-    .fetch_one(state.read_pool())
-    .await
-    .unwrap();
-    let bounds_wkb = "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000";
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/rasters/{catalog_id}/tiles"),
-        json!({
-            "zoom_level": 0,
-            "bounds_wkb_hex": bounds_wkb,
-            "rast_hex": hex::encode(raster_wkb)
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "upload tile: {body}");
-
-    let row = sqlx::query(
-        "SELECT ST_Width(rast) AS width, ST_Height(rast) AS height, ST_SRID(rast) AS srid
-         FROM raster_tiles WHERE catalog_id = $1",
-    )
-    .bind(Uuid::parse_str(catalog_id).unwrap())
-    .fetch_one(state.read_pool())
-    .await
-    .unwrap();
-    assert_eq!(row.get::<i32, _>("width"), 1);
-    assert_eq!(row.get::<i32, _>("height"), 1);
-    assert_eq!(row.get::<i32, _>("srid"), 4326);
-
-    // too short to be a raster header, and a well-formed header the decoder
-    // rejects on version: both are the client's bytes, not a server fault
-    for rast_hex in ["00", &"ff".repeat(70)] {
-        let (status, body) = post_json(
-            &app,
-            &format!("/api/v1/rasters/{catalog_id}/tiles"),
-            json!({
-                "zoom_level": 0,
-                "bounds_wkb_hex": bounds_wkb,
-                "rast_hex": rast_hex
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "upload {rast_hex}: {body}");
-        assert!(
-            body["error"].as_str().unwrap().contains("not valid WKB"),
-            "upload {rast_hex}: {body}"
-        );
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Point Cloud Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_pointcloud_catalog() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-
-    // Create point cloud catalog
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/pointclouds"),
-        json!({"name": "lidar_scan", "srid": 4326}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create pc catalog: {body}");
-    let catalog_id = body["id"].as_str().unwrap();
-
-    // List catalogs
-    let (status, body) = get_json(&app, &format!("/api/v1/datasets/{ds_id}/pointclouds")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_array().unwrap().len(), 1);
-
-    // Get catalog
-    let (status, body) = get_json(&app, &format!("/api/v1/pointclouds/{catalog_id}")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["name"], "lidar_scan");
-
-    // Stats (empty)
-    let (status, body) = get_json(&app, &format!("/api/v1/pointclouds/{catalog_id}/stats")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["patch_count"], 0);
-}
-
-/// Migration 015 only gives `pointcloud_patches.pa` the `pcpatch` type where
-/// the pointcloud extension is installed. Without it the two routes that read
-/// or write a patch answer 501 naming it, never a 500 over a missing type. The
-/// catalog routes touch neither and keep working.
-#[tokio::test]
-async fn test_pointcloud_patch_routes_report_missing_pointcloud() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/pointclouds"),
-        json!({"name": "lidar_scan", "srid": 4326}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create pc catalog: {body}");
-    let catalog_id = body["id"].as_str().unwrap().to_string();
-    let installed = has_extension(&state, "pointcloud").await;
-
-    let posts = [
-        (
-            format!("/api/v1/pointclouds/{catalog_id}/patches"),
-            json!({
-                "bounds_wkb_hex": "0101000000000000000000F03F0000000000000040",
-                "num_points": 1,
-                "patch_hex": "00",
-            }),
-        ),
-        (
-            format!("/api/v1/pointclouds/{catalog_id}/profile"),
-            json!({"line_wkb_hex": "01020000000200000000000000000000000000000000000000000000000000f03f000000000000f03f"}),
-        ),
-    ];
-    for (uri, request) in &posts {
-        let (status, body) = post_json(&app, uri, request.clone()).await;
-        if installed {
-            assert_ne!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-        } else {
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-            assert!(
-                body["error"].as_str().unwrap().contains("pointcloud"),
-                "{uri}: {body}"
-            );
-        }
-    }
-
-    // the catalog side needs no extension and must not have picked up a 501
-    let (status, body) = get_json(&app, &format!("/api/v1/pointclouds/{catalog_id}/stats")).await;
-    assert_eq!(status, StatusCode::OK, "pc stats: {body}");
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2518,29 +2340,6 @@ async fn test_metrics_label_a_request_with_its_route() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// STAC API Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_stac_catalog() {
-    let (app, _) = setup_app().await;
-
-    let (status, body) = get_json(&app, "/api/v1/stac").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["type"], "Catalog");
-    assert_eq!(body["stac_version"], "1.0.0");
-}
-
-#[tokio::test]
-async fn test_stac_collections() {
-    let (app, _) = setup_app().await;
-
-    let (status, body) = get_json(&app, "/api/v1/stac/collections").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body["collections"].as_array().is_some());
-}
-
-// ═══════════════════════════════════════════════════════════════════════
 // Analytics Tests
 // ═══════════════════════════════════════════════════════════════════════
 
@@ -2576,266 +2375,6 @@ async fn test_parcel_search_finds_match_beyond_limit_window() {
 }
 
 #[tokio::test]
-async fn test_geoprocessing_merge() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let (f1, f2) = (Uuid::now_v7(), Uuid::now_v7());
-
-    // two adjacent unit squares: (0..1, 0..1) and (1..2, 0..1)
-    let sq1 = "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000";
-    let sq2 = "01030000000100000005000000000000000000F03F0000000000000000000000000000004000000000000000000000000000000040000000000000F03F000000000000F03F000000000000F03F000000000000F03F0000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": sq1, "properties": {}},
-        {"type": "insert", "feature_id": f2.to_string(), "geometry_wkb_hex": sq2, "properties": {}}
-    ])).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/geoprocessing/merge"),
-        json!({"feature_ids": [f1.to_string(), f2.to_string()]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "merge: {body}");
-    assert!(body["geometry"].is_object(), "merge geometry: {body}");
-    // union of two 1x1 degree squares near the equator is ~2.45e10 m^2
-    let area = body["area_sq_meters"].as_f64().unwrap();
-    assert!(area > 1.0e10 && area < 1.0e11, "merge area: {area}");
-}
-
-/// `ST_Union` over no rows at all is NULL rather than an empty geometry, so a
-/// merge whose ids match nothing has to answer the same shape the convex hull
-/// answers for a branch with no features: a 200 carrying a null geometry.
-#[tokio::test]
-async fn test_geoprocessing_merge_of_no_features_is_a_null_geometry() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-
-    let sq1 = "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": sq1, "properties": {}}
-    ])).await;
-
-    // a live branch, but an id that is not on it
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/geoprocessing/merge"),
-        json!({"feature_ids": [Uuid::now_v7().to_string()]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "merge of nothing: {body}");
-    assert!(body["geometry"].is_null(), "merge of nothing: {body}");
-    assert_eq!(body["area_sq_meters"], 0.0, "merge of nothing: {body}");
-}
-
-#[tokio::test]
-async fn test_voronoi_envelope_with_a_quote_is_data() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let point_count = 3;
-    seed_points(&app, branch_id, point_count).await;
-    let envelope_half_width = 50.0;
-    let (low, high) = (-envelope_half_width, envelope_half_width);
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/geoprocessing/voronoi"),
-        json!({
-            "envelope": {
-                "type": "Polygon",
-                "coordinates": [[[low, low], [high, low], [high, high], [low, high], [low, low]]],
-                "note": "x'); DROP TABLE datasets; --"
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "voronoi: {body}");
-    let cells = body["features"].as_array().expect("a feature array");
-    assert_eq!(cells.len(), point_count, "voronoi: {body}");
-    let widest = cells
-        .iter()
-        .flat_map(|cell| cell["geometry"]["coordinates"][0].as_array().unwrap())
-        .flat_map(|vertex| vertex.as_array().unwrap())
-        .map(|coordinate| coordinate.as_f64().unwrap().abs())
-        .fold(0.0, f64::max);
-    assert_eq!(
-        widest, envelope_half_width,
-        "cells reach the envelope: {body}"
-    );
-}
-
-#[tokio::test]
-async fn test_convex_hull_of_no_listed_features_is_a_null_geometry() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let (f1, f2) = (Uuid::now_v7(), Uuid::now_v7());
-
-    let sq1 = "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000";
-    let sq2 = "01030000000100000005000000000000000000F03F0000000000000000000000000000004000000000000000000000000000000040000000000000F03F000000000000F03F000000000000F03F000000000000F03F0000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": sq1, "properties": {}},
-        {"type": "insert", "feature_id": f2.to_string(), "geometry_wkb_hex": sq2, "properties": {}}
-    ])).await;
-    let uri = format!("/api/v1/branches/{branch_id}/geoprocessing/convex-hull");
-
-    let (status, body) = post_json(&app, &uri, json!({"feature_ids": []})).await;
-    assert_eq!(status, StatusCode::OK, "hull of nothing: {body}");
-    assert!(body["geometry"].is_null(), "hull of nothing: {body}");
-    assert_eq!(body["area_sq_meters"], 0.0, "hull of nothing: {body}");
-
-    let (status, one) = post_json(&app, &uri, json!({"feature_ids": [f1.to_string()]})).await;
-    assert_eq!(status, StatusCode::OK, "hull of one: {one}");
-    let (status, both) = post_json(&app, &uri, json!({})).await;
-    assert_eq!(status, StatusCode::OK, "hull of both: {both}");
-    let one_area = one["area_sq_meters"].as_f64().unwrap();
-    let both_area = both["area_sq_meters"].as_f64().unwrap();
-    assert!(
-        one_area > 0.0 && one_area < both_area * 0.6,
-        "one square {one_area} against two {both_area}"
-    );
-}
-
-/// `ST_Simplify` drops a geometry it cannot keep at the given tolerance, and
-/// returns NULL where it did, so a tolerance wider than the feature answers a
-/// feature with no geometry rather than failing the whole request.
-#[tokio::test]
-async fn test_geoprocessing_simplify_past_collapse_is_a_null_geometry() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-
-    // the unit square, against a tolerance ten times wider than it is
-    let sq1 = "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": sq1, "properties": {}}
-    ])).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/geoprocessing/simplify"),
-        json!({"tolerance": 10.0}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "simplify: {body}");
-    let features = body["features"].as_array().expect("a feature array");
-    assert_eq!(features.len(), 1, "simplify: {body}");
-    assert!(features[0]["geometry"].is_null(), "simplify: {body}");
-    assert_eq!(
-        features[0]["properties"]["points_after"], 0,
-        "simplify: {body}"
-    );
-    assert_eq!(
-        features[0]["properties"]["points_before"], 5,
-        "simplify: {body}"
-    );
-}
-
-#[tokio::test]
-async fn test_buffer_analysis() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-
-    let point_hex = "0101000000000000000000F03F0000000000000040";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": point_hex, "properties": {}}
-    ])).await;
-
-    let (status, body) = get_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/analytics/buffer?feature_id={f1}&distance=0.01"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "buffer: {body}");
-    assert_eq!(body["feature_id"], f1.to_string(), "buffer: {body}");
-    let geometry = &body["buffer_geojson"];
-    assert_eq!(geometry["type"], "Polygon", "buffer: {body}");
-    let ring = geometry["coordinates"][0].as_array().unwrap();
-    assert!(ring.len() > 4, "buffer ring is a circle, not a box: {body}");
-    // the point sits at (1, 2)
-    for vertex in ring {
-        let x = vertex[0].as_f64().unwrap();
-        let y = vertex[1].as_f64().unwrap();
-        assert!(
-            (x - 1.0).abs() < 1e-3 && (y - 2.0).abs() < 1e-3,
-            "vertex {vertex} is not around the point: {body}"
-        );
-    }
-    let area = body["area_sq_meters"].as_f64().unwrap();
-    assert!(
-        area > 0.0 && area < 0.001,
-        "a 0.01 m buffer covers about 0.0003 square metres: {area}"
-    );
-}
-
-#[tokio::test]
-async fn test_buffer_analysis_reads_the_feature_on_the_named_branch() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let main_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-
-    let point_hex = "0101000000000000000000F03F0000000000000040";
-    commit_features(&app, main_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": point_hex, "properties": {}}
-    ])).await;
-
-    // a newer write on another branch turns the point into a unit square
-    let dev_id = create_fork(&app, ds_id, "dev", main_id).await;
-    let unit_square_hex = "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000";
-    commit_features(
-        &app,
-        dev_id,
-        json!([
-            {"type": "update", "feature_id": f1.to_string(), "geometry_wkb_hex": unit_square_hex}
-        ]),
-    )
-    .await;
-
-    let (status, body) = get_json(
-        &app,
-        &format!("/api/v1/branches/{main_id}/analytics/buffer?feature_id={f1}&distance=10"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "buffer on main: {body}");
-    let main_area = body["area_sq_meters"].as_f64().unwrap();
-    assert!(
-        main_area < 1_000.0,
-        "main still holds the point: {main_area}"
-    );
-
-    let (status, body) = get_json(
-        &app,
-        &format!("/api/v1/branches/{dev_id}/analytics/buffer?feature_id={f1}&distance=10"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "buffer on dev: {body}");
-    let dev_area = body["area_sq_meters"].as_f64().unwrap();
-    assert!(dev_area > 1.0e10, "dev holds the square: {dev_area}");
-
-    commit_features(
-        &app,
-        dev_id,
-        json!([
-            {"type": "delete", "feature_id": f1.to_string()}
-        ]),
-    )
-    .await;
-    let (status, body) = get_json(
-        &app,
-        &format!("/api/v1/branches/{dev_id}/analytics/buffer?feature_id={f1}&distance=10"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "deleted on dev: {body}");
-}
-
-#[tokio::test]
 async fn test_repair_counts_the_features_it_fixed() {
     let (app, _) = setup_app().await;
     let ds_id = create_dataset_of(&app, "geometry").await;
@@ -2860,63 +2399,6 @@ async fn test_repair_counts_the_features_it_fixed() {
     let (status, body) = post_json(&app, &repair_uri, json!({})).await;
     assert_eq!(status, StatusCode::OK, "second repair: {body}");
     assert_eq!(body["features_fixed"], 0, "second repair: {body}");
-}
-
-/// `ST_Union` and `ST_Collect` have no geography form, so both of these routes
-/// used to be a 500 for every request. The union is taken on geometry and only
-/// the result cast, which is what makes the area come back in square meters.
-#[tokio::test]
-async fn a_union_of_no_features_has_no_geometry() {
-    let (app, _) = setup_app().await;
-    let dataset_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, dataset_id, "main").await;
-
-    let uri = format!("/api/v1/branches/{branch_id}/analytics/union");
-    let (status, body) = get_json(&app, &uri).await;
-
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body,
-        json!({"feature_count": 0, "union_geojson": null, "total_area_sq_meters": 0.0})
-    );
-}
-
-#[tokio::test]
-async fn test_union_and_convex_hull_report_area_in_square_meters() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let (f1, f2) = (Uuid::now_v7(), Uuid::now_v7());
-
-    // the same two adjacent unit squares the merge test uses
-    let sq1 = "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000";
-    let sq2 = "01030000000100000005000000000000000000F03F0000000000000000000000000000004000000000000000000000000000000040000000000000F03F000000000000F03F000000000000F03F000000000000F03F0000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": sq1, "properties": {}},
-        {"type": "insert", "feature_id": f2.to_string(), "geometry_wkb_hex": sq2, "properties": {}}
-    ])).await;
-
-    let (status, body) = get_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/analytics/union"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "union: {body}");
-    assert_eq!(body["feature_count"], 2, "union: {body}");
-    assert!(body["union_geojson"].is_object(), "union: {body}");
-    let area = body["total_area_sq_meters"].as_f64().unwrap();
-    assert!(area > 1.0e10 && area < 1.0e11, "union area: {area}");
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/geoprocessing/convex-hull"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "convex hull: {body}");
-    assert!(body["geometry"].is_object(), "convex hull: {body}");
-    let area = body["area_sq_meters"].as_f64().unwrap();
-    assert!(area > 1.0e10 && area < 1.0e11, "convex hull area: {area}");
 }
 
 /// Two sensors 100 m apart. Buffered by 30 m their circles do not touch, so the
@@ -3053,474 +2535,6 @@ async fn test_coverage_needs_a_distance_within_the_bound() {
     }
 }
 
-#[tokio::test]
-async fn test_anomaly_detection_flags_only_the_far_feature() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let uri = format!("/api/v1/branches/{branch_id}/analytics/anomalies");
-
-    let circle: Vec<Value> = (0..20)
-        .map(|i| {
-            let angle = 2.0 * std::f64::consts::PI * f64::from(i) / 20.0;
-            let (x, y) = (10.0 + 0.01 * angle.cos(), 50.0 + 0.01 * angle.sin());
-            insert_at(Uuid::now_v7(), point_wkb(x, y), json!({}))
-        })
-        .collect();
-    commit_features(&app, branch_id, json!(circle)).await;
-    let (status, body) = get_json(&app, &uri).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!([]));
-
-    let far = Uuid::now_v7();
-    commit_features(
-        &app,
-        branch_id,
-        json!([insert_at(far, point_wkb(12.0, 50.0), json!({}))]),
-    )
-    .await;
-    let (status, body) = get_json(&app, &uri).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let found = body.as_array().unwrap();
-    assert_eq!(found.len(), 1, "{body}");
-    assert_eq!(found[0]["anomaly_type"], "spatial_outlier", "{body}");
-    assert_eq!(found[0]["feature_id"], far.to_string(), "{body}");
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Topology Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_topology_validate() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-
-    // List topologies for dataset
-    let (status, _body) = get_json(&app, &format!("/api/v1/datasets/{ds_id}/topologies")).await;
-    assert!(status == StatusCode::OK || status == StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-/// A face the topology's edges do not bound, and a geometry that is not a face
-/// at all, are both the client's to fix. A topology whose edges contradict each
-/// other is not, and stays a 500 the client never sees the detail of.
-#[tokio::test]
-async fn test_add_face_rejects_unusable_geometry() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let name = format!("addface_{}", Uuid::now_v7().simple());
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/topologies"),
-        json!({"name": name, "srid": 4326}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create topology: {body}");
-
-    // AddFace only registers a face the existing edges already bound, and no
-    // route adds an edge, so the ring the success case needs is seeded here
-    let ring = "0102000000050000000000000000000000000000000000000000000000000008400000000000000000000000000000084000000000000008400000000000000000000000000000084000000000000000000000000000000000";
-    sqlx::query("SELECT topology.TopoGeo_AddLineString($1, ST_GeomFromWKB($2, 4326), 0)")
-        .bind(&name)
-        .bind(hex::decode(ring).unwrap())
-        .fetch_all(state.unguarded_pool())
-        .await
-        .unwrap();
-
-    let square = "010300000001000000050000000000000000000000000000000000000000000000000008400000000000000000000000000000084000000000000008400000000000000000000000000000084000000000000000000000000000000000";
-    let uri = format!("/api/v1/topologies/{name}/add-face");
-    let (status, body) = post_json(&app, &uri, json!({"geometry_wkb_hex": square})).await;
-    assert_eq!(status, StatusCode::CREATED, "bounded face: {body}");
-
-    let point = "0101000000000000000000F03F0000000000000040";
-    let (status, body) = post_json(&app, &uri, json!({"geometry_wkb_hex": point})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "point face: {body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("must be a polygon"),
-        "point face: {body}"
-    );
-
-    let elsewhere = "01030000000100000005000000000000000000244000000000000024400000000000002a4000000000000024400000000000002a400000000000002a4000000000000024400000000000002a4000000000000024400000000000002440";
-    let (status, body) = post_json(&app, &uri, json!({"geometry_wkb_hex": elsewhere})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "unbounded face: {body}");
-    assert!(
-        body["error"].as_str().unwrap().contains("Found no edges"),
-        "unbounded face: {body}"
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// SFCGAL 3D Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_sfcgal_extrude() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-
-    // Insert a polygon feature first
-    let polygon_hex = "01030000000100000005000000000000000000000000000000000000000000000000002440000000000000000000000000000024400000000000002440000000000000000000000000000024400000000000000000000000000000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": polygon_hex, "properties": {}}
-    ])).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/3d/extrude"),
-        json!({"feature_id": f1.to_string(), "height": 10.0}),
-    )
-    .await;
-    // SFCGAL might not be installed, or feature might not be in view yet — accept 404/500
-    assert!(
-        status == StatusCode::OK
-            || status == StatusCode::INTERNAL_SERVER_ERROR
-            || status == StatusCode::NOT_FOUND,
-        "sfcgal extrude: {status} {body}"
-    );
-}
-
-/// Every 3d route calls an SFCGAL function, which a PostGIS build without
-/// `postgis_sfcgal` does not define. Migration 015 installs it where the build
-/// carries it, so on the image CI runs this asserts the other side: the guard
-/// lets the call through.
-#[tokio::test]
-async fn test_sfcgal_routes_report_missing_sfcgal() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-    let polygon_hex = "01030000000100000005000000000000000000000000000000000000000000000000002440000000000000000000000000000024400000000000002440000000000000000000000000000024400000000000000000000000000000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": polygon_hex, "properties": {}}
-    ])).await;
-    let installed = has_extension(&state, "postgis_sfcgal").await;
-
-    let posts = [
-        (
-            format!("/api/v1/branches/{branch_id}/3d/extrude"),
-            json!({"feature_id": f1.to_string(), "height": 10.0}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/3d/volume"),
-            json!({"feature_id": f1.to_string()}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/3d/intersection"),
-            json!({"feature_a": f1.to_string(), "feature_b": f1.to_string()}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/3d/straight-skeleton"),
-            json!({"feature_id": f1.to_string()}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/3d/minkowski-sum"),
-            json!({"feature_id": f1.to_string(), "buffer_geometry_wkb_hex": polygon_hex}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/3d/tesselate"),
-            json!({"feature_id": f1.to_string()}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/3d/visibility"),
-            json!({"observer_x": 1.0, "observer_y": 1.0, "observer_z": 1.0, "feature_id": f1.to_string()}),
-        ),
-    ];
-    for (uri, request) in &posts {
-        let (status, body) = post_json(&app, uri, request.clone()).await;
-        if installed {
-            assert_ne!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-        } else {
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-            assert!(
-                body["error"].as_str().unwrap().contains("postgis_sfcgal"),
-                "{uri}: {body}"
-            );
-        }
-    }
-}
-
-/// The buffer geometry is the client's, so a shape SFCGAL will not sweep is a
-/// bad request. Skipped where the extension is missing: the guard answers 501
-/// before the query runs, which `test_sfcgal_routes_report_missing_sfcgal` owns.
-#[tokio::test]
-async fn test_minkowski_sum_rejects_non_polygon_buffer() {
-    let (app, state) = setup_app().await;
-    if !has_extension(&state, "postgis_sfcgal").await {
-        return;
-    }
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let feature_id = Uuid::now_v7();
-    let polygon_hex = "01030000000100000005000000000000000000000000000000000000000000000000002440000000000000000000000000000024400000000000002440000000000000000000000000000024400000000000000000000000000000000000000000";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": feature_id.to_string(), "geometry_wkb_hex": polygon_hex, "properties": {}}
-    ])).await;
-    let uri = format!("/api/v1/branches/{branch_id}/3d/minkowski-sum");
-
-    let (status, body) = post_json(
-        &app,
-        &uri,
-        json!({"feature_id": feature_id.to_string(), "buffer_geometry_wkb_hex": polygon_hex}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "polygon buffer: {body}");
-
-    let line_hex =
-        "01020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F";
-    let (status, body) = post_json(
-        &app,
-        &uri,
-        json!({"feature_id": feature_id.to_string(), "buffer_geometry_wkb_hex": line_hex}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "line buffer: {body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("must be a polygon"),
-        "line buffer: {body}"
-    );
-}
-
-/// PostGIS cuts a polygon but refuses a point, and which one is being cut is
-/// the client's choice.
-#[tokio::test]
-async fn test_split_rejects_unsplittable_geometry() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset_of(&app, "geometry").await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let polygon_id = Uuid::now_v7();
-    let point_id = Uuid::now_v7();
-    let polygon_hex = "01030000000100000005000000000000000000000000000000000000000000000000002440000000000000000000000000000024400000000000002440000000000000000000000000000024400000000000000000000000000000000000000000";
-    let point_hex = "0101000000000000000000F03F0000000000000040";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": polygon_id.to_string(), "geometry_wkb_hex": polygon_hex, "properties": {}},
-        {"type": "insert", "feature_id": point_id.to_string(), "geometry_wkb_hex": point_hex, "properties": {}}
-    ])).await;
-    let uri = format!("/api/v1/branches/{branch_id}/geoprocessing/split");
-    let split_line = json!({"type": "LineString", "coordinates": [[-1.0, 5.0], [11.0, 5.0]]});
-
-    let (status, body) = post_json(
-        &app,
-        &uri,
-        json!({"feature_id": polygon_id.to_string(), "split_line": split_line}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "split polygon: {body}");
-
-    let (status, body) = post_json(
-        &app,
-        &uri,
-        json!({"feature_id": point_id.to_string(), "split_line": split_line}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "split point: {body}");
-    assert!(
-        body["error"].as_str().unwrap().starts_with("Splitting"),
-        "split point: {body}"
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// H3 Hexagonal Index Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_h3_index_features() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-
-    let point_hex = "0101000000000000000000F03F0000000000000040";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": point_hex, "properties": {}}
-    ])).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/h3/index"),
-        json!({"resolution": 7}),
-    )
-    .await;
-    // h3-pg might not be installed in test env, and then the route says so
-    assert!(
-        status == StatusCode::OK || status == StatusCode::NOT_IMPLEMENTED,
-        "h3 index: {status} {body}"
-    );
-}
-
-#[tokio::test]
-async fn test_h3_hexagons() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-
-    let (status, _body) = get_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/h3/hexagons?resolution=7"),
-    )
-    .await;
-    // h3-pg might not be installed, and then the route says so
-    assert!(status == StatusCode::OK || status == StatusCode::NOT_IMPLEMENTED);
-}
-
-/// Every h3 route names an `h3_*` function or the `h3index` type, neither of
-/// which exists without the extension. On the stock PostGIS that CI and the
-/// compose stack run they answer 501 naming it, never a 500 over a missing name.
-#[tokio::test]
-async fn test_h3_routes_report_missing_h3() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let installed = has_extension(&state, "h3").await;
-
-    let gets = [
-        format!("/api/v1/branches/{branch_id}/h3/hexagons?resolution=7"),
-        format!("/api/v1/branches/{branch_id}/h3/aggregate?resolution=7"),
-        format!("/api/v1/branches/{branch_id}/h3/neighbors?cell=8928308280fffff"),
-        "/api/v1/h3/cell?lat=0&lng=0&resolution=7".to_string(),
-        "/api/v1/h3/boundary?cell=8928308280fffff".to_string(),
-    ];
-    let posts = [
-        (
-            format!("/api/v1/branches/{branch_id}/h3/index"),
-            json!({"resolution": 7}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/h3/compact"),
-            json!({"cells": ["8928308280fffff"]}),
-        ),
-    ];
-
-    for uri in &gets {
-        let (status, body) = get_json(&app, uri).await;
-        assert_h3_answer(installed, status, &body, uri);
-    }
-    for (uri, request) in &posts {
-        let (status, body) = post_json(&app, uri, request.clone()).await;
-        assert_h3_answer(installed, status, &body, uri);
-    }
-}
-
-fn assert_h3_answer(installed: bool, status: StatusCode, body: &Value, uri: &str) {
-    if installed {
-        assert_ne!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-    } else {
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-        assert!(
-            body["error"].as_str().unwrap().contains("h3 extension"),
-            "{uri}: {body}"
-        );
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Vector Search Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_vector_generate_embeddings() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let f1 = Uuid::now_v7();
-
-    let point_hex = "0101000000000000000000F03F0000000000000040";
-    commit_features(&app, branch_id, json!([
-        {"type": "insert", "feature_id": f1.to_string(), "geometry_wkb_hex": point_hex, "properties": {"name": "test"}}
-    ])).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/similarity/embed"),
-        json!({"fields": ["name"]}),
-    )
-    .await;
-    if has_extension(&state, "vector").await {
-        assert_eq!(status, StatusCode::OK, "embed: {body}");
-        assert!(body["embedded"].as_i64().unwrap() >= 1);
-    } else {
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "embed: {body}");
-    }
-}
-
-#[tokio::test]
-async fn test_vector_similarity_search() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-
-    // Search with a random embedding (should return empty if no embeddings exist)
-    let embedding: Vec<f64> = (0..256).map(|i| (i as f64) / 256.0).collect();
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/similarity/search"),
-        json!({"embedding": embedding, "limit": 5}),
-    )
-    .await;
-    let expected = if has_extension(&state, "vector").await {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
-    };
-    assert_eq!(status, expected, "similarity: {body}");
-}
-
-/// Every route that reads `feature_versions.embedding`, which migration 016
-/// only adds where pgvector is installed. Without it the answer is 501 naming
-/// the extension, never a 500 over the missing column.
-#[tokio::test]
-async fn test_vector_routes_report_missing_pgvector() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, ds_id, "main").await;
-    let installed = has_extension(&state, "vector").await;
-
-    // each route takes its own body, and a key another one of them declares is
-    // refused here rather than dropped
-    let reads = [
-        (
-            format!("/api/v1/branches/{branch_id}/similarity/duplicates"),
-            None,
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/similarity/search"),
-            Some(json!({"embedding": [0.0]})),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/similarity/embed"),
-            Some(json!({"fields": ["name"]})),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/similarity/cluster"),
-            Some(json!({})),
-        ),
-    ];
-    for (uri, request) in reads.iter() {
-        let (status, body) = match request {
-            None => get_json(&app, uri).await,
-            Some(request) => post_json(&app, uri, request.clone()).await,
-        };
-        if installed {
-            assert_ne!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-        } else {
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-            assert!(
-                body["error"].as_str().unwrap().contains("pgvector"),
-                "{uri}: {body}"
-            );
-        }
-    }
-}
-
 // ═══════════════════════════════════════════════════════════════════════
 // Industry Vertical Tests
 // ═══════════════════════════════════════════════════════════════════════
@@ -3547,125 +2561,6 @@ async fn test_create_incident_on_missing_branch_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "create incident: {body}");
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Trajectory / MobilityDB Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_trajectory_list() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let _branch_id = create_branch(&app, ds_id, "main").await;
-
-    let (status, body) = get_json(&app, &format!("/api/v1/datasets/{ds_id}/trajectories")).await;
-    assert_eq!(status, StatusCode::OK, "trajectory list: {body}");
-    assert_eq!(body, json!([]), "{body}");
-}
-
-/// Create and read back a trajectory. The path and instant count come out of
-/// MobilityDB where it is installed and out of the JSONB fallback where it is
-/// not, so this holds either way.
-#[tokio::test]
-async fn test_trajectory_create_and_read_back() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/trajectories"),
-        json!({
-            "name": "bus 12",
-            "points": [
-                {"lng": 1.0, "lat": 2.0, "timestamp": "2024-01-01T00:00:00Z"},
-                {"lng": 3.0, "lat": 4.0, "timestamp": "2024-01-01T01:00:00Z"},
-            ],
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create trajectory: {body}");
-    let traj_id = body["id"].as_str().unwrap().to_string();
-
-    let (status, body) = get_json(&app, &format!("/api/v1/trajectories/{traj_id}")).await;
-    assert_eq!(status, StatusCode::OK, "get trajectory: {body}");
-    assert_eq!(body["name"], "bus 12", "{body}");
-    assert_eq!(body["num_points"], 2, "{body}");
-    assert_eq!(body["path"]["type"], "LineString", "{body}");
-    assert!(
-        body["start_time"]
-            .as_str()
-            .unwrap()
-            .starts_with("2024-01-01"),
-        "{body}"
-    );
-
-    let (status, body) = get_json(&app, &format!("/api/v1/datasets/{ds_id}/trajectories")).await;
-    assert_eq!(status, StatusCode::OK, "list trajectories: {body}");
-    assert_eq!(body[0]["id"], traj_id, "{body}");
-    assert_eq!(body[0]["name"], "bus 12", "{body}");
-}
-
-/// The five analytics routes call MobilityDB functions on `trip` and have no
-/// other form, so on stock PostGIS they answer 501 naming the extension rather
-/// than 500 on a function nothing defines.
-#[tokio::test]
-async fn test_trajectory_analytics_report_missing_mobilitydb() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/trajectories"),
-        json!({
-            "name": "bus 12",
-            "points": [
-                {"lng": 1.0, "lat": 2.0, "timestamp": "2024-01-01T00:00:00Z"},
-                {"lng": 3.0, "lat": 4.0, "timestamp": "2024-01-01T01:00:00Z"},
-            ],
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create trajectory: {body}");
-    let traj_id = body["id"].as_str().unwrap().to_string();
-    let installed = has_extension(&state, "mobilitydb").await;
-
-    let gets = [
-        format!("/api/v1/trajectories/{traj_id}/at?timestamp=2024-01-01T00:30:00Z"),
-        format!("/api/v1/trajectories/{traj_id}/speed"),
-        format!("/api/v1/trajectories/{traj_id}/distance"),
-    ];
-    let posts = [
-        (
-            format!("/api/v1/trajectories/{traj_id}/simplify"),
-            json!({"tolerance": 0.001}),
-        ),
-        (
-            format!("/api/v1/datasets/{ds_id}/trajectories/nearest"),
-            json!({"trajectory_a": traj_id, "trajectory_b": traj_id}),
-        ),
-    ];
-
-    for uri in &gets {
-        let (status, body) = get_json(&app, uri).await;
-        assert_mobilitydb_answer(installed, status, &body, uri);
-    }
-    for (uri, request) in &posts {
-        let (status, body) = post_json(&app, uri, request.clone()).await;
-        assert_mobilitydb_answer(installed, status, &body, uri);
-    }
-}
-
-fn assert_mobilitydb_answer(installed: bool, status: StatusCode, body: &Value, uri: &str) {
-    if installed {
-        assert_ne!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-    } else {
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-        assert!(
-            body["error"].as_str().unwrap().contains("MobilityDB"),
-            "{uri}: {body}"
-        );
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -7798,14 +6693,6 @@ async fn seed_private_dataset(app: &axum::Router) -> (Uuid, Uuid, String) {
     (dataset_id, branch_id, carol)
 }
 
-/// Reads whose handler needs an optional postgres extension the test database
-/// may not have (h3-pg, pgvector). Visibility still has to gate them, so they
-/// stay in the list, but an authorized caller may legitimately get a 500 from
-/// h3 or a 501 from the pgvector routes.
-fn needs_optional_extension(uri: &str) -> bool {
-    uri.contains("/h3/") || uri.contains("/similarity/")
-}
-
 /// Every read path that serves content of a private dataset, so one test covers
 /// the handlers that resolve a dataset in their own way.
 fn content_read_uris(dataset_id: Uuid, branch_id: Uuid) -> Vec<String> {
@@ -7824,8 +6711,6 @@ fn content_read_uris(dataset_id: Uuid, branch_id: Uuid) -> Vec<String> {
         format!("/api/v1/branches/{branch_id}/export/geojson"),
         format!("/api/v1/branches/{branch_id}/export/csv"),
         format!("/api/v1/branches/{branch_id}/export/flatgeobuf"),
-        format!("/api/v1/branches/{branch_id}/h3/hexagons?resolution=7"),
-        format!("/api/v1/branches/{branch_id}/similarity/duplicates"),
         format!("/api/v1/branches/{branch_id}/quality"),
         format!("/api/v1/qgis/branches/{branch_id}/layer"),
         format!("/api/v1/ogc/collections/{dataset_id}"),
@@ -7851,10 +6736,6 @@ async fn test_private_dataset_content_is_404_for_outsiders() {
             StatusCode::NOT_FOUND,
             "non-granted editor GET {uri}: {body}"
         );
-
-        if needs_optional_extension(&uri) {
-            continue;
-        }
 
         // the owner and the instance admin both get real answers
         let (status, body) = request_as(&app, "GET", &uri, Some(&carol), None).await;
@@ -7950,7 +6831,6 @@ async fn a_private_id_in_a_query_answers_like_an_unknown_one() {
         "/arcgis/rest/services?f=json&x=".to_string(),
         "/api/v1/crs/search?q=".to_string(),
         "/api/v1/catalog/search?q=".to_string(),
-        "/api/v1/stac/search?collections=".to_string(),
         "/api/v1/reviews?dataset_id=".to_string(),
         "/api/v1/sensors?branch_id=".to_string(),
         "/api/v1/sync/pull?branch_id=".to_string(),
@@ -7961,7 +6841,6 @@ async fn a_private_id_in_a_query_answers_like_an_unknown_one() {
         format!("/api/v1/fields/ndvi?branch_id={open_branch}&field_id="),
         format!("/api/v1/branches/{open_branch}/features?x="),
         format!("/api/v1/branches/{open_branch}/features?cursor="),
-        format!("/api/v1/branches/{open_branch}/analytics/buffer?distance=1&feature_id="),
         format!("/api/v1/branches/{open_branch}/rule-errors?rule_id="),
         format!("/api/v1/qgis/branches/{open_branch}/sync?since="),
         format!("/api/v1/ogc/collections/{open_dataset}/items?branch="),
@@ -8093,9 +6972,6 @@ async fn test_public_dataset_reads_stay_anonymous() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
     for uri in content_read_uris(dataset_id, branch_id) {
-        if needs_optional_extension(&uri) {
-            continue;
-        }
         let (status, body) = request_as(&app, "GET", &uri, None, None).await;
         assert_eq!(status, StatusCode::OK, "anonymous GET {uri}: {body}");
     }
@@ -8252,431 +7128,6 @@ async fn test_auth_disabled_ignores_visibility() {
 
     let (status, body) = get_json(&app, &format!("/api/v1/branches/{branch_id}/features")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-}
-
-/// A raster catalog with one tile inside a private dataset. The tile row goes in
-/// through the store because uploading one through the API needs real raster WKB.
-/// Returns (catalog id, tile id, carol's token).
-async fn seed_private_raster(app: &axum::Router, state: &AppState) -> (Uuid, Uuid, Uuid, String) {
-    let (dataset_id, _, carol) = seed_private_dataset(app).await;
-
-    let (status, body) = request_as(
-        app,
-        "POST",
-        &format!("/api/v1/datasets/{dataset_id}/rasters"),
-        Some(&carol),
-        Some(json!({"name": "imagery", "srid": 4326, "num_bands": 1})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let catalog_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
-
-    let tile_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO raster_tiles (id, catalog_id, bounds, zoom_level)
-         VALUES ($1, $2, ST_MakeEnvelope(0, 0, 1, 1, 4326), 0)",
-    )
-    .bind(tile_id)
-    .bind(catalog_id)
-    .execute(state.unguarded_pool())
-    .await
-    .unwrap();
-
-    (dataset_id, catalog_id, tile_id, carol)
-}
-
-/// Raster and STAC reads name a catalog or a tile, never the dataset, so they
-/// rely on the layer resolving those ids back to the owning dataset.
-#[tokio::test]
-async fn test_private_dataset_rasters_are_404_for_outsiders() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let (dataset_id, catalog_id, tile_id, carol) = seed_private_raster(&app, &state).await;
-    let eve = token_for_user("eve", Role::Editor);
-
-    let uris = [
-        format!("/api/v1/datasets/{dataset_id}/rasters"),
-        format!("/api/v1/rasters/{catalog_id}"),
-        format!("/api/v1/rasters/{catalog_id}/tiles"),
-        format!("/api/v1/rasters/{catalog_id}/value?lng=0.5&lat=0.5"),
-        format!("/api/v1/rasters/{catalog_id}/stats"),
-        format!("/api/v1/stac/collections/{catalog_id}"),
-        format!("/api/v1/stac/collections/{catalog_id}/items"),
-        format!("/api/v1/stac/collections/{catalog_id}/items/{tile_id}"),
-    ];
-
-    for uri in uris {
-        let (status, body) = request_as(&app, "GET", &uri, None, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "anonymous GET {uri}: {body}");
-
-        let (status, body) = request_as(&app, "GET", &uri, Some(&eve), None).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "non-granted editor GET {uri}: {body}"
-        );
-
-        let (status, body) = request_as(&app, "GET", &uri, Some(&carol), None).await;
-        assert_eq!(status, StatusCode::OK, "owner GET {uri}: {body}");
-
-        let (status, body) = request_as(
-            &app,
-            "GET",
-            &uri,
-            Some(&token_for_user("root", Role::Admin)),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "admin GET {uri}: {body}");
-    }
-}
-
-/// A read grant opens the raster reads exactly as it opens the feature reads.
-#[tokio::test]
-async fn test_read_grant_opens_a_private_raster() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let (dataset_id, catalog_id, _, _) = seed_private_raster(&app, &state).await;
-    let vic = token_for_user("vic", Role::Viewer);
-    let uri = format!("/api/v1/rasters/{catalog_id}");
-
-    let (status, body) = request_as(&app, "GET", &uri, Some(&vic), None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-
-    grant(&app, "datasets", dataset_id, "vic", "read").await;
-
-    let (status, body) = request_as(&app, "GET", &uri, Some(&vic), None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-}
-
-/// STAC search names no id, so it filters its own results.
-#[tokio::test]
-async fn test_stac_search_hides_private_tiles() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let (dataset_id, _, tile_id, carol) = seed_private_raster(&app, &state).await;
-    let tile = tile_id.to_string();
-    let eve = token_for_user("eve", Role::Editor);
-    let vic = token_for_user("vic", Role::Viewer);
-
-    for (who, token) in [("anonymous", None), ("non-granted editor", Some(&eve))] {
-        assert!(
-            !listing_mentions(
-                &app,
-                "/api/v1/stac/search",
-                token.map(String::as_str),
-                &tile
-            )
-            .await,
-            "{who} STAC search leaked a private tile"
-        );
-    }
-
-    for (who, token) in [
-        ("owner", carol.clone()),
-        ("instance admin", token_for_user("root", Role::Admin)),
-    ] {
-        assert!(
-            listing_mentions(&app, "/api/v1/stac/search", Some(&token), &tile).await,
-            "{who} STAC search hid the tile"
-        );
-    }
-
-    assert!(!listing_mentions(&app, "/api/v1/stac/search", Some(&vic), &tile).await);
-    grant(&app, "datasets", dataset_id, "vic", "read").await;
-    assert!(
-        listing_mentions(&app, "/api/v1/stac/search", Some(&vic), &tile).await,
-        "a read grant did not surface the tile in STAC search"
-    );
-}
-
-/// Public rasters keep serving anonymous reads.
-#[tokio::test]
-async fn test_public_raster_reads_stay_anonymous() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let carol = token_for_user("carol", Role::Editor);
-    let (status, dataset) = request_as(
-        &app,
-        "POST",
-        "/api/v1/datasets",
-        Some(&carol),
-        Some(new_public_dataset_body()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{dataset}");
-    let dataset_id = Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap();
-
-    let (status, body) = request_as(
-        &app,
-        "POST",
-        &format!("/api/v1/datasets/{dataset_id}/rasters"),
-        Some(&carol),
-        Some(json!({"name": "imagery"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let catalog_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
-
-    let tile_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO raster_tiles (id, catalog_id, bounds, zoom_level)
-         VALUES ($1, $2, ST_MakeEnvelope(0, 0, 1, 1, 4326), 0)",
-    )
-    .bind(tile_id)
-    .bind(catalog_id)
-    .execute(state.unguarded_pool())
-    .await
-    .unwrap();
-
-    for uri in [
-        format!("/api/v1/rasters/{catalog_id}"),
-        format!("/api/v1/rasters/{catalog_id}/tiles"),
-        format!("/api/v1/stac/collections/{catalog_id}"),
-        format!("/api/v1/stac/collections/{catalog_id}/items/{tile_id}"),
-    ] {
-        let (status, body) = request_as(&app, "GET", &uri, None, None).await;
-        assert_eq!(status, StatusCode::OK, "anonymous GET {uri}: {body}");
-    }
-
-    assert!(
-        listing_mentions(&app, "/api/v1/stac/search", None, &tile_id.to_string()).await,
-        "anonymous STAC search hid a public tile"
-    );
-}
-
-/// STAC search takes its collection filter as a query value, so the layer sees
-/// the catalog id too. What this pins is the filter itself: a public tile the
-/// caller asked for comes back, one they did not does not.
-#[tokio::test]
-async fn test_stac_search_collections_filter() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let carol = token_for_user("carol", Role::Editor);
-
-    let mut tiles = Vec::new();
-    for _ in 0..2 {
-        let (status, dataset) = request_as(
-            &app,
-            "POST",
-            "/api/v1/datasets",
-            Some(&carol),
-            Some(new_public_dataset_body()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{dataset}");
-        let dataset_id = Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap();
-
-        let (status, body) = request_as(
-            &app,
-            "POST",
-            &format!("/api/v1/datasets/{dataset_id}/rasters"),
-            Some(&carol),
-            Some(json!({"name": "imagery"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let catalog_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
-
-        let tile_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO raster_tiles (id, catalog_id, bounds, zoom_level)
-             VALUES ($1, $2, ST_MakeEnvelope(0, 0, 1, 1, 4326), 0)",
-        )
-        .bind(tile_id)
-        .bind(catalog_id)
-        .execute(state.unguarded_pool())
-        .await
-        .unwrap();
-        tiles.push((catalog_id, tile_id));
-    }
-
-    let (wanted_catalog, wanted_tile) = tiles[0];
-    let (_, other_tile) = tiles[1];
-    let uri = format!("/api/v1/stac/search?collections={wanted_catalog}");
-    assert!(
-        listing_mentions(&app, &uri, None, &wanted_tile.to_string()).await,
-        "the filtered collection's tile was missing"
-    );
-    assert!(
-        !listing_mentions(&app, &uri, None, &other_tile.to_string()).await,
-        "the filter let another collection's tile through"
-    );
-
-    // a collection id that is not a uuid matches nothing rather than everything
-    assert!(
-        !listing_mentions(
-            &app,
-            "/api/v1/stac/search?collections=not-a-uuid",
-            None,
-            &wanted_tile.to_string()
-        )
-        .await,
-        "an unparseable collection id disabled the filter"
-    );
-}
-
-/// A point cloud catalog with one patch inside a private dataset. The patch row
-/// goes in through the store: adding one through the API needs real PC binary.
-/// Returns (dataset id, catalog id, patch id, carol's token).
-async fn seed_private_pointcloud(
-    app: &axum::Router,
-    state: &AppState,
-) -> (Uuid, Uuid, Uuid, String) {
-    let (dataset_id, _, carol) = seed_private_dataset(app).await;
-
-    let (status, body) = request_as(
-        app,
-        "POST",
-        &format!("/api/v1/datasets/{dataset_id}/pointclouds"),
-        Some(&carol),
-        Some(json!({"name": "lidar", "srid": 4326})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let catalog_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
-
-    let patch_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO pointcloud_patches (id, catalog_id, bounds, num_points)
-         VALUES ($1, $2, ST_MakeEnvelope(0, 0, 1, 1, 4326), 3)",
-    )
-    .bind(patch_id)
-    .bind(catalog_id)
-    .execute(state.unguarded_pool())
-    .await
-    .unwrap();
-
-    (dataset_id, catalog_id, patch_id, carol)
-}
-
-/// Point cloud reads name a catalog, never the dataset, so they rely on the
-/// layer resolving that id back to the owning dataset.
-#[tokio::test]
-async fn test_private_dataset_pointclouds_are_404_for_outsiders() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let (dataset_id, catalog_id, _, carol) = seed_private_pointcloud(&app, &state).await;
-    let eve = token_for_user("eve", Role::Editor);
-    let root = token_for_user("root", Role::Admin);
-
-    for uri in [
-        format!("/api/v1/datasets/{dataset_id}/pointclouds"),
-        format!("/api/v1/pointclouds/{catalog_id}"),
-        format!("/api/v1/pointclouds/{catalog_id}/patches"),
-        format!("/api/v1/pointclouds/{catalog_id}/stats"),
-    ] {
-        let (status, body) = request_as(&app, "GET", &uri, None, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "anonymous GET {uri}: {body}");
-
-        let (status, body) = request_as(&app, "GET", &uri, Some(&eve), None).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "non-granted editor GET {uri}: {body}"
-        );
-
-        let (status, body) = request_as(&app, "GET", &uri, Some(&carol), None).await;
-        assert_eq!(status, StatusCode::OK, "owner GET {uri}: {body}");
-
-        let (status, body) = request_as(&app, "GET", &uri, Some(&root), None).await;
-        assert_eq!(status, StatusCode::OK, "admin GET {uri}: {body}");
-    }
-
-    // the spatial query and the profile are POST reads, so the visibility layer
-    // is their only gate: an outsider gets the same 404 as on a GET
-    let bbox = json!({"min_x": -1.0, "min_y": -1.0, "max_x": 2.0, "max_y": 2.0});
-    let query_uri = format!("/api/v1/pointclouds/{catalog_id}/query");
-    let profile_uri = format!("/api/v1/pointclouds/{catalog_id}/profile");
-    let profile_body = json!({"line_wkb_hex": "00"});
-
-    for (uri, body) in [(&query_uri, bbox.clone()), (&profile_uri, profile_body)] {
-        let (status, resp) = request_as(&app, "POST", uri, None, Some(body.clone())).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "anonymous POST {uri}: {resp}"
-        );
-
-        let (status, resp) = request_as(&app, "POST", uri, Some(&eve), Some(body)).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "non-granted editor POST {uri}: {resp}"
-        );
-    }
-
-    let (status, resp) = request_as(&app, "POST", &query_uri, Some(&carol), Some(bbox)).await;
-    assert_eq!(status, StatusCode::OK, "owner POST {query_uri}: {resp}");
-    assert_eq!(resp["patch_count"], 1, "{resp}");
-}
-
-/// A read grant opens the point cloud reads exactly as it opens the feature reads.
-#[tokio::test]
-async fn test_read_grant_opens_a_private_pointcloud() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let (dataset_id, catalog_id, _, _) = seed_private_pointcloud(&app, &state).await;
-    let vic = token_for_user("vic", Role::Viewer);
-    let uri = format!("/api/v1/pointclouds/{catalog_id}");
-
-    let (status, body) = request_as(&app, "GET", &uri, Some(&vic), None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-
-    grant(&app, "datasets", dataset_id, "vic", "read").await;
-
-    let (status, body) = request_as(&app, "GET", &uri, Some(&vic), None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-}
-
-/// The point cloud query and profile are reads, so a public dataset serves them
-/// to an anonymous caller like any other read.
-#[tokio::test]
-async fn test_public_pointcloud_queries_stay_anonymous() {
-    let (app, state) = setup_app_authed_with_state().await;
-    let carol = token_for_user("carol", Role::Editor);
-    let (dataset_id, _) = seed_owned_public_dataset(&app).await;
-
-    let (status, body) = request_as(
-        &app,
-        "POST",
-        &format!("/api/v1/datasets/{dataset_id}/pointclouds"),
-        Some(&carol),
-        Some(json!({"name": "lidar"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let catalog_id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
-    sqlx::query(
-        "INSERT INTO pointcloud_patches (id, catalog_id, bounds, num_points)
-         VALUES ($1, $2, ST_MakeEnvelope(0, 0, 1, 1, 4326), 3)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(catalog_id)
-    .execute(state.unguarded_pool())
-    .await
-    .unwrap();
-
-    let (status, resp) = request_as(
-        &app,
-        "POST",
-        &format!("/api/v1/pointclouds/{catalog_id}/query"),
-        None,
-        Some(json!({"min_x": -1.0, "min_y": -1.0, "max_x": 2.0, "max_y": 2.0})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "anonymous query: {resp}");
-    assert_eq!(resp["patch_count"], 1, "{resp}");
-
-    // the profile handler needs the pointcloud extension the test database may
-    // not have, so what is pinned is that it is not turned away
-    let (status, resp) = request_as(
-        &app,
-        "POST",
-        &format!("/api/v1/pointclouds/{catalog_id}/profile"),
-        None,
-        Some(json!({"line_wkb_hex": "00"})),
-    )
-    .await;
-    assert_ne!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "anonymous profile: {resp}"
-    );
-    assert_ne!(status, StatusCode::NOT_FOUND, "anonymous profile: {resp}");
 }
 
 /// Both attachment shapes inside a private dataset: one owned by the dataset,
@@ -9824,11 +8275,6 @@ const CHILD_ID_KINDS: &[ChildIdKind] = &[
         paths: &["/attribute-rules/{id}"],
     },
     ChildIdKind {
-        name: "trajectory",
-        insert: "INSERT INTO trajectories (id, dataset_id, name) VALUES ($1, $2, 'traj')",
-        paths: &["/trajectories/{id}"],
-    },
-    ChildIdKind {
         name: "relationship class",
         insert: "INSERT INTO relationship_classes
                      (id, name, origin_dataset_id, destination_dataset_id, origin_foreign_key)
@@ -9856,7 +8302,7 @@ fn child_uris(kind: &ChildIdKind, id: Uuid) -> Vec<String> {
 }
 
 /// Reads that name a network, an LRS route, a symbology or label rule, a domain,
-/// a subtype, an attribute rule, a trajectory or a relationship class never name
+/// a subtype, an attribute rule or a relationship class never name
 /// the dataset, so the layer has to resolve each of those ids to it.
 #[tokio::test]
 async fn test_private_dataset_children_are_404_for_outsiders() {
@@ -9974,46 +8420,6 @@ async fn test_relationship_class_needs_every_dataset_granted() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// A catalog can only hang off a dataset that exists, and saying so is a 404
-/// rather than the foreign key failing as a 500.
-#[tokio::test]
-async fn test_catalog_writes_on_a_missing_dataset_are_404() {
-    let missing = Uuid::now_v7();
-    let bodies = [
-        ("rasters", json!({"name": "imagery"})),
-        ("pointclouds", json!({"name": "lidar"})),
-    ];
-
-    let app = setup_app_authed().await;
-    for (kind, body) in &bodies {
-        let (status, resp) = request_as(
-            &app,
-            "POST",
-            &format!("/api/v1/datasets/{missing}/{kind}"),
-            Some(&token_for_user("root", Role::Admin)),
-            Some(body.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "admin POST {kind}: {resp}");
-    }
-
-    // dev mode skips the ladder, so the existence check is what answers there
-    let (app, _) = setup_app().await;
-    for (kind, body) in &bodies {
-        let (status, resp) = post_json(
-            &app,
-            &format!("/api/v1/datasets/{missing}/{kind}"),
-            body.clone(),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "dev mode POST {kind}: {resp}"
-        );
-    }
-}
-
 /// A public dataset owned by carol, so a write denial is the ladder talking and
 /// not the visibility layer. Returns (dataset id, carol's token).
 async fn seed_owned_public_dataset(app: &axum::Router) -> (Uuid, String) {
@@ -10031,125 +8437,6 @@ async fn seed_owned_public_dataset(app: &axum::Router) -> (Uuid, String) {
         Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap(),
         carol,
     )
-}
-
-/// Attaching a raster to a dataset is a dataset write, so it runs the same
-/// permission ladder as a commit.
-#[tokio::test]
-async fn test_raster_writes_need_a_dataset_write_grant() {
-    let app = setup_app_authed().await;
-    let (dataset_id, carol) = seed_owned_public_dataset(&app).await;
-    let eve = token_for_user("eve", Role::Editor);
-    let catalogs_uri = format!("/api/v1/datasets/{dataset_id}/rasters");
-    let body = json!({"name": "imagery"});
-
-    let (status, resp) =
-        request_as(&app, "POST", &catalogs_uri, Some(&eve), Some(body.clone())).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "non-granted editor: {resp}");
-
-    // the role gate answers the anonymous write before the ladder sees it
-    let (status, resp) = request_as(&app, "POST", &catalogs_uri, None, Some(body.clone())).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous: {resp}");
-
-    let (status, resp) = request_as(
-        &app,
-        "POST",
-        &catalogs_uri,
-        Some(&carol),
-        Some(body.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "owner: {resp}");
-    let catalog_id = Uuid::parse_str(resp["id"].as_str().unwrap()).unwrap();
-
-    // the instance admin bypasses per-dataset rows here as everywhere
-    let (status, resp) = request_as(
-        &app,
-        "POST",
-        &catalogs_uri,
-        Some(&token_for_user("root", Role::Admin)),
-        Some(body.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "admin: {resp}");
-
-    // a tile is a write on the catalog's dataset, resolved through the catalog
-    let tiles_uri = format!("/api/v1/rasters/{catalog_id}/tiles");
-    let tile = json!({"zoom_level": 0, "bounds_wkb_hex": "zz", "rast_hex": "00"});
-    let (status, resp) = request_as(&app, "POST", &tiles_uri, Some(&eve), Some(tile.clone())).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "non-granted editor: {resp}");
-
-    // the owner gets past the ladder and into the handler, which rejects the
-    // deliberately invalid hex
-    let (status, resp) =
-        request_as(&app, "POST", &tiles_uri, Some(&carol), Some(tile.clone())).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "owner: {resp}");
-
-    grant(&app, "datasets", dataset_id, "eve", "write").await;
-    let (status, resp) = request_as(&app, "POST", &catalogs_uri, Some(&eve), Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "granted editor: {resp}");
-    let (status, resp) = request_as(&app, "POST", &tiles_uri, Some(&eve), Some(tile)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "granted editor: {resp}");
-}
-
-/// Same ladder for point clouds.
-#[tokio::test]
-async fn test_pointcloud_writes_need_a_dataset_write_grant() {
-    let app = setup_app_authed().await;
-    let (dataset_id, carol) = seed_owned_public_dataset(&app).await;
-    let eve = token_for_user("eve", Role::Editor);
-    let catalogs_uri = format!("/api/v1/datasets/{dataset_id}/pointclouds");
-    let body = json!({"name": "lidar"});
-
-    let (status, resp) =
-        request_as(&app, "POST", &catalogs_uri, Some(&eve), Some(body.clone())).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "non-granted editor: {resp}");
-
-    let (status, resp) = request_as(&app, "POST", &catalogs_uri, None, Some(body.clone())).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous: {resp}");
-
-    let (status, resp) = request_as(
-        &app,
-        "POST",
-        &catalogs_uri,
-        Some(&carol),
-        Some(body.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "owner: {resp}");
-    let catalog_id = Uuid::parse_str(resp["id"].as_str().unwrap()).unwrap();
-
-    let (status, resp) = request_as(
-        &app,
-        "POST",
-        &catalogs_uri,
-        Some(&token_for_user("root", Role::Admin)),
-        Some(body.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "admin: {resp}");
-
-    let patches_uri = format!("/api/v1/pointclouds/{catalog_id}/patches");
-    let patch = json!({"bounds_wkb_hex": "zz", "num_points": 1, "patch_hex": "00"});
-    let (status, resp) =
-        request_as(&app, "POST", &patches_uri, Some(&eve), Some(patch.clone())).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "non-granted editor: {resp}");
-
-    let (status, resp) = request_as(
-        &app,
-        "POST",
-        &patches_uri,
-        Some(&carol),
-        Some(patch.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "owner: {resp}");
-
-    grant(&app, "datasets", dataset_id, "eve", "write").await;
-    let (status, resp) = request_as(&app, "POST", &catalogs_uri, Some(&eve), Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "granted editor: {resp}");
-    let (status, resp) = request_as(&app, "POST", &patches_uri, Some(&eve), Some(patch)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "granted editor: {resp}");
 }
 
 // ─── Dataset-admin delegation ───────────────────────────────────────
@@ -10569,11 +8856,10 @@ async fn test_auth_disabled_skips_delegation_checks() {
 /// Every listing that names a dataset. Each returns JSON somewhere in which the
 /// dataset's id or name appears, so a substring check over the whole body is the
 /// honest test: it catches a leak in a description as well as in an id field.
-const DATASET_LISTINGS: [&str; 5] = [
+const DATASET_LISTINGS: [&str; 4] = [
     "/api/v1/datasets",
     "/api/v1/catalog/search",
     "/api/v1/ogc/collections",
-    "/api/v1/stac/collections",
     "/api/v1/qgis/datasets",
 ];
 
@@ -11500,50 +9786,6 @@ async fn test_scoped_reads_exclude_deletes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["numberReturned"], 0, "{body}");
-}
-
-/// The 3D endpoints resolved features through the same view, so they are
-/// branch-scoped now too: a feature live only on the fork is not found on main.
-#[tokio::test]
-async fn test_sfcgal_resolves_features_per_branch() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let main = create_branch(&app, ds_id, "main").await;
-    let (status, fork) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/branches"),
-        json!({"name": "fork", "created_by": "test"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{fork}");
-    let fork_id = Uuid::parse_str(fork["id"].as_str().unwrap()).unwrap();
-
-    let fid = Uuid::now_v7();
-    commit_features(
-        &app,
-        main,
-        json!([{
-            "type": "insert",
-            "feature_id": fid,
-            "geometry_wkb_hex": "0101000000000000000000f03f000000000000f03f",
-            "properties": {"name": "main-only"}
-        }]),
-    )
-    .await;
-
-    let body = json!({"feature_id": fid});
-    let (status, resp) = post_json(
-        &app,
-        &format!("/api/v1/branches/{main}/3d/volume"),
-        body.clone(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "on its own branch: {resp}");
-
-    // the fork was created empty, so it never had this feature
-    let (status, resp) =
-        post_json(&app, &format!("/api/v1/branches/{fork_id}/3d/volume"), body).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "on another branch: {resp}");
 }
 
 // ─── External spatial pushdown ──────────────────────────────────────
@@ -12766,31 +11008,13 @@ fn gated_writes(dataset_id: Uuid, branch_id: Uuid) -> Vec<(&'static str, String,
         ),
         (
             "POST",
-            format!("/api/v1/datasets/{dataset_id}/trajectories"),
-            json!({
-                "name": "bus 12",
-                "points": [
-                    {"lng": 1.0, "lat": 2.0, "timestamp": "2024-01-01T00:00:00Z"},
-                    {"lng": 3.0, "lat": 4.0, "timestamp": "2024-01-01T01:00:00Z"},
-                ],
-            }),
-        ),
-        (
-            "POST",
             format!("/api/v1/datasets/{dataset_id}/events"),
             json!({"event_type": "custom", "payload": {}}),
         ),
-        // the two bulk feature writers: these rewrite rows on someone else's
-        // branch, so they are the ones that mattered most
         (
             "POST",
-            format!("/api/v1/branches/{branch_id}/h3/index"),
-            json!({"resolution": 7}),
-        ),
-        (
-            "POST",
-            format!("/api/v1/branches/{branch_id}/similarity/embed"),
-            json!({"fields": ["name"]}),
+            format!("/api/v1/branches/{branch_id}/repair"),
+            json!({}),
         ),
     ]
 }
@@ -12822,16 +11046,6 @@ async fn test_granted_editor_still_writes_through_every_route() {
     for (method, uri, body) in gated_writes(dataset_id, branch_id) {
         let (status, response) =
             request_as(&app, method, &uri, Some(&eve), Some(body.clone())).await;
-        // h3-pg and pgvector are optional, so their handlers may still fail on a
-        // database without them. What matters is that the gate let the call in.
-        if needs_optional_extension(&uri) {
-            assert_ne!(
-                status,
-                StatusCode::FORBIDDEN,
-                "{method} {uri} should clear the write gate: {response}"
-            );
-            continue;
-        }
         assert!(
             status.is_success(),
             "{method} {uri} should succeed for a granted editor: {status} {response}"
@@ -12869,14 +11083,6 @@ async fn test_read_only_caller_can_still_run_compute_posts() {
     grant(&app, "datasets", dataset_id, "vic", "read").await;
 
     let compute: Vec<(String, Value)> = vec![
-        (
-            format!("/api/v1/branches/{branch_id}/geoprocessing/centroid"),
-            json!({}),
-        ),
-        (
-            format!("/api/v1/branches/{branch_id}/geoprocessing/dissolve"),
-            json!({}),
-        ),
         (
             format!("/api/v1/branches/{branch_id}/features/intersects"),
             json!({"geometry": {"type": "Point", "coordinates": [1.0, 1.0]}}),
@@ -13038,72 +11244,6 @@ async fn test_create_relationship_class_checks_both_datasets() {
         StatusCode::CREATED,
         "fully granted class: {response}"
     );
-}
-
-/// A PostGIS topology is a Postgres schema with no dataset behind it, so it has
-/// no owner for the ladder and stays admin-only.
-#[tokio::test]
-async fn test_topology_ddl_is_admin_only() {
-    let app = setup_app_authed().await;
-    let (dataset_id, _, _carol) = owned_dataset(&app).await;
-    let editor = token_for_user("carol", Role::Editor);
-
-    for (uri, body) in [
-        (
-            format!("/api/v1/datasets/{dataset_id}/topologies"),
-            json!({"name": "roads_topo"}),
-        ),
-        (
-            "/api/v1/topologies/roads_topo/add-face".to_string(),
-            json!({"geometry_wkb_hex": "0101000000000000000000f03f000000000000f03f"}),
-        ),
-    ] {
-        let (status, response) = request_as(&app, "POST", &uri, Some(&editor), Some(body)).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "editor {uri}: {response}");
-    }
-
-    // topology reads are admin-only for the same reason: they are keyed by
-    // name, not a dataset the write ladder can own
-    let (status, response) = request_as(
-        &app,
-        "GET",
-        &format!("/api/v1/datasets/{dataset_id}/topologies"),
-        Some(&editor),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "editor GET: {response}");
-}
-
-/// Topology list and name-keyed geometry used to be public GETs because
-/// classify returned Public before the `/topologies` match.
-#[tokio::test]
-async fn test_topology_reads_are_admin_only() {
-    let app = setup_app_authed().await;
-    let admin = token_for(Role::Admin);
-    let dataset_id = create_dataset_authed(&app, &admin).await;
-    assert_read_is_admin_only(
-        &app,
-        &format!("/api/v1/datasets/{dataset_id}/topologies"),
-        &admin,
-    )
-    .await;
-
-    let name = format!("readtopo_{}", Uuid::now_v7().simple());
-    let (status, body) = request_as(
-        &app,
-        "POST",
-        &format!("/api/v1/datasets/{dataset_id}/topologies"),
-        Some(&admin),
-        Some(json!({"name": name, "srid": 4326})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create topology: {body}");
-
-    for suffix in ["faces", "edges", "nodes"] {
-        assert_read_is_admin_only(&app, &format!("/api/v1/topologies/{name}/{suffix}"), &admin)
-            .await;
-    }
 }
 
 // ─── Policy is read off the route template, not the raw path ────────
@@ -13374,7 +11514,7 @@ fn calls(args: &str, name: &str) -> bool {
 /// entry is either a POST that only computes, or grant management, which
 /// rbac.rs gates harder. Adding a route to this list is the only way to opt out,
 /// and it cannot be done from a request.
-const UNGATED_TEMPLATES: [&str; 42] = [
+const UNGATED_TEMPLATES: [&str; 13] = [
     // the FeatureServer's two queries take a POST body only because an object id
     // list is too long for a URL, and extractChanges takes one because the
     // generations it is asked about are JSON. They are the only ungated POSTs on
@@ -13384,44 +11524,15 @@ const UNGATED_TEMPLATES: [&str; 42] = [
     "/arcgis/rest/services/{service}/FeatureServer/{layer}/query",
     "/arcgis/rest/services/{service}/FeatureServer/{layer}/queryAttachments",
     "/api/v1/branches/{branch_id}/permissions/{user_id}",
-    "/api/v1/branches/{id}/3d/extrude",
-    "/api/v1/branches/{id}/3d/intersection",
-    "/api/v1/branches/{id}/3d/minkowski-sum",
-    "/api/v1/branches/{id}/3d/straight-skeleton",
-    "/api/v1/branches/{id}/3d/tesselate",
-    "/api/v1/branches/{id}/3d/visibility",
-    "/api/v1/branches/{id}/3d/volume",
     "/api/v1/branches/{id}/features/filter",
     "/api/v1/branches/{id}/features/intersects",
     "/api/v1/branches/{id}/features/within",
-    "/api/v1/branches/{id}/geoprocessing/centroid",
-    "/api/v1/branches/{id}/geoprocessing/clip",
-    "/api/v1/branches/{id}/geoprocessing/convex-hull",
-    "/api/v1/branches/{id}/geoprocessing/densify",
-    "/api/v1/branches/{id}/geoprocessing/difference",
-    "/api/v1/branches/{id}/geoprocessing/dissolve",
-    "/api/v1/branches/{id}/geoprocessing/distance-matrix",
-    "/api/v1/branches/{id}/geoprocessing/intersect",
-    "/api/v1/branches/{id}/geoprocessing/merge",
-    "/api/v1/branches/{id}/geoprocessing/nearest-neighbor",
-    "/api/v1/branches/{id}/geoprocessing/simplify",
-    "/api/v1/branches/{id}/geoprocessing/spatial-join",
-    "/api/v1/branches/{id}/geoprocessing/split",
-    "/api/v1/branches/{id}/geoprocessing/voronoi",
-    "/api/v1/branches/{id}/h3/compact",
     "/api/v1/branches/{id}/permissions",
-    "/api/v1/branches/{id}/similarity/cluster",
-    "/api/v1/branches/{id}/similarity/search",
     "/api/v1/branches/{id}/transform",
     "/api/v1/coverage/simulate",
     "/api/v1/datasets/{dataset_id}/permissions/{user_id}",
     "/api/v1/datasets/{id}/permissions",
-    "/api/v1/datasets/{id}/trajectories/nearest",
     "/api/v1/incidents/evacuate",
-    "/api/v1/pointclouds/{id}/profile",
-    "/api/v1/pointclouds/{id}/query",
-    "/api/v1/topologies/{name}/validate",
-    "/api/v1/trajectories/{id}/simplify",
 ];
 
 #[test]
@@ -21044,19 +19155,6 @@ async fn unknown_key_refused_on_feature_queries() {
 }
 
 #[tokio::test]
-async fn unknown_key_refused_on_geoprocessing() {
-    let (app, _) = setup_app().await;
-    let (_, branch_id, _) = branch_with_one_point(&app).await;
-    let uri = format!("/api/v1/branches/{branch_id}/geoprocessing/simplify");
-    let valid = json!({"tolerance": 1.0});
-
-    let (status, body) = post_json(&app, &uri, valid.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    assert_body_key_refused(&app, "POST", &uri, NO_AUTH, valid).await;
-}
-
-#[tokio::test]
 async fn unknown_key_refused_on_cql2_filter() {
     let (app, _) = setup_app().await;
     let (_, branch_id, _) = branch_with_one_point(&app).await;
@@ -21266,40 +19364,6 @@ fn assert_near(actual: &Value, expected: f64, tolerance: f64) {
 }
 
 #[tokio::test]
-async fn nearest_neighbor_orders_by_metres() {
-    let (app, _) = setup_app().await;
-    let dataset_id = create_dataset(&app).await;
-    let branch_id = create_branch(&app, dataset_id, "main").await;
-    // Vincenty on WGS84: 0.018 degrees east is 1004.4 m here and 0.017 degrees north is 1894.0 m
-    let (target, east, north) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    commit_features(
-        &app,
-        branch_id,
-        json!([
-            insert_at(target, point_wkb(0.0, 60.0), json!({})),
-            insert_at(north, point_wkb(0.0, 60.017), json!({})),
-            insert_at(east, point_wkb(0.018, 60.0), json!({})),
-        ]),
-    )
-    .await;
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/branches/{branch_id}/geoprocessing/nearest-neighbor"),
-        json!({"feature_id": target, "k": 1}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["neighbors"].as_array().unwrap().len(), 1, "{body}");
-    assert_eq!(
-        body["neighbors"][0]["feature_id"],
-        east.to_string(),
-        "{body}"
-    );
-    assert_near(&body["neighbors"][0]["distance_meters"], 1004.4, 0.1);
-}
-
-#[tokio::test]
 async fn vertical_circles_are_round_away_from_the_equator() {
     let (app, _) = setup_app().await;
     // half width and half height in degrees, on a sphere with a radius of 6,371,000 m
@@ -21468,19 +19532,9 @@ async fn external_datasets_are_analysed_or_refused() {
     let (_, branch_id) = setup_external(&app, &state).await;
     let branch = format!("/api/v1/branches/{branch_id}");
 
-    let (status, body) = get_json(&app, &format!("{branch}/analytics/stats")).await;
+    let (status, body) = get_json(&app, &format!("{branch}/analytics/coverage?distance=10")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["feature_count"], 3, "{body}");
-
-    let (status, body) = post_json(
-        &app,
-        &format!("{branch}/geoprocessing/clip"),
-        json!({"clip_geometry": box_0_10()}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["features"].as_array().unwrap().len(), 1, "{body}");
-    assert_eq!(body["features"][0]["geometry"]["type"], "Polygon", "{body}");
 
     let (status, body) = qgis_pull(&app, branch_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -21493,14 +19547,6 @@ async fn external_datasets_are_analysed_or_refused() {
             &format!("{branch}/features/at?at=2100-01-01T00:00:00Z"),
         )
         .await,
-        get_json(&app, &format!("{branch}/similarity/duplicates")).await,
-        post_json(
-            &app,
-            &format!("{branch}/similarity/search"),
-            json!({"embedding": [0.0]}),
-        )
-        .await,
-        post_json(&app, &format!("{branch}/similarity/cluster"), json!({})).await,
         post_json(&app, &format!("{branch}/repair"), json!({})).await,
     ];
     for (status, body) in refused {

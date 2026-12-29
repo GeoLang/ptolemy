@@ -29,10 +29,8 @@ Every write reaches `feature_versions` through `PgStore::commit_onto`, or
 `CommitParents { expected_head: ExpectedHead::Any, merge_parent: None }`.
 `sync_push`, `qgis_push`, `apply_edits`, `resolve_and_merge`, `PgStore::merge`,
 `split_parcel`, `merge_parcels` and `repair_geometries` call it with an `ExpectedHead::At` head. No other
-code inserts into `feature_versions`:
-`index_branch_features_h3` and `embed_branch_features` in `writes.rs` update
-the `h3_index` and `embedding` columns only, and `compact_versions` deletes
-old versions. The callers:
+code inserts into `feature_versions`, and `compact_versions` deletes old
+versions. The callers:
 
 | Write | Handler | File in `crates/ptolemy-api/src` |
 |---|---|---|

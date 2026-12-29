@@ -25,11 +25,6 @@ async fn count_dataset_rows(conn: &mut PgConnection, dataset_id: Uuid) -> Result
                   WHERE n.dataset_id = $1)
               + (SELECT count(*) FROM route_events e JOIN routes r ON r.id = e.route_id
                   WHERE r.dataset_id = $1)
-              + (SELECT count(*) FROM raster_tiles t JOIN raster_catalogs c ON c.id = t.catalog_id
-                  WHERE c.dataset_id = $1)
-              + (SELECT count(*) FROM pointcloud_patches p
-                  JOIN pointcloud_catalogs c ON c.id = p.catalog_id WHERE c.dataset_id = $1)
-              + (SELECT count(*) FROM trajectories WHERE dataset_id = $1)
               + (SELECT count(*) FROM events WHERE dataset_id = $1)",
     )
     .bind(dataset_id)

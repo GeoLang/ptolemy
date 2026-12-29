@@ -32,6 +32,11 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
+- 2026-12-29: the routes under `/geoprocessing`, `/3d`, `/h3`, `/similarity`,
+  `/topologies`, `/trajectories`, `/pointclouds`, `/rasters` and `/stac`, and all
+  of `/analytics` but `coverage`. No client called them. Migration 056 drops the
+  raster, point cloud and trajectory tables with their rows, and the `embedding`
+  and `h3_index` columns.
 - 2026-12-28: `/trace`, `/shortest-path`, `/astar`, `/isochrone`, `/tsp` and
   `/connectivity` under `/api/v1/networks/{id}`. ViewTopia and the chat compute
   these from the listed junctions and edges, and no route needs pgRouting.

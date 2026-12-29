@@ -270,10 +270,10 @@ Registering needs role `admin` and `PTOLEMY_EXTERNAL_DATABASE_URL`, see below.
 Registration checks the relation exists, that the column is PostGIS geometry
 and that Ptolemy can select from it, then creates the dataset and its `main`
 branch. Feature listing and paging, bbox, CQL2, OGC items, GeoJSON and CSV
-export, vector tiles, analytics, geoprocessing, the quality report and the QGIS
+export, vector tiles, coverage, the quality report and the QGIS
 pull all work. Commits, merges, imports, QGIS push, branch creation and project
-attach answer 409. So do `features/at` and the similarity routes, since Ptolemy
-stores no versions or embeddings of the rows.
+attach answer 409. So does `features/at`, since Ptolemy stores no versions of
+the rows.
 
 Non-geometry columns become `properties`. Each row's id is hashed into a stable
 UUID and the original key stays in `properties`. Geometry is served in
@@ -312,14 +312,13 @@ psql yourdb -c "GRANT SELECT ON public.parcels TO ptolemy_ro"
 With auth on, a request needs:
 
 - no token for `GET`, `HEAD` and `OPTIONS`, and for the query POSTs:
-  `features/intersects`, `features/within`, `features/filter`, the point cloud
-  `query` and `profile`, and the FeatureServer `query`, `queryAttachments` and
+  `features/intersects`, `features/within`, `features/filter`, and the
+  FeatureServer `query`, `queryAttachments` and
   `extractChanges`
 - any valid token for `/permissions`, `/api/v1/workspaces`,
   `/api/v1/projects` and `/api/v1/invitations/accept`
 - role `admin` for webhooks, audit, `/metrics`, a dataset's event history,
-  every PostGIS Topology route except `validate`, and registering an external
-  dataset
+  and registering an external dataset
 - role `editor` or `admin` for everything else
 
 Per-dataset grants and dataset visibility then decide which data a request may
@@ -394,8 +393,7 @@ does `ptolemy dataset create`, to the user id in `--created-by`. A dataset
 created through the API with auth off gets no grant. A dataset with no rows and
 no project is writable by instance admins only, and readable by them only when
 it is private.
-Compute-only POSTs, such as geoprocessing, 3D and similarity
-search, need the `editor` role and no grant.
+Compute-only POSTs, such as `transform`, need the `editor` role and no grant.
 
 ### Dataset visibility
 
@@ -404,20 +402,20 @@ Each dataset is `private` (the default) or `public`. Set it on create or with
 project owner.
 
 A `private` dataset's content and everything derived from it (features,
-queries, OGC items, exports, tiles, history, diff, H3, similarity, QGIS,
-geoprocessing, analytics, sync pull and the vertical listings) needs an
+queries, OGC items, exports, tiles, history, diff, QGIS,
+coverage, sync pull and the vertical listings) needs an
 instance admin token, any grant on the dataset or one of its branches, or any
 role on its project. Otherwise it answers `404`, so ids cannot be probed. An id
 that does not exist answers the same `404`, in the path or in the query parameters
 `dataset_id`, `branch_id`, `branch` and `since_changeset`.
 External datasets are covered the same way. Listings leave it out: `/api/v1/datasets`,
-`/api/v1/catalog/search`, `/api/v1/ogc/collections`, `/api/v1/stac/collections`,
-`/api/v1/stac/search`, `/arcgis/rest/services` and `/api/v1/qgis/datasets`.
+`/api/v1/catalog/search`, `/api/v1/ogc/collections`,
+`/arcgis/rest/services` and `/api/v1/qgis/datasets`.
 
 ### Deleting a dataset
 
 `DELETE /api/v1/datasets/{id}` deletes the dataset with everything in it, in one
-transaction: branches, history, features, networks, roads, rasters, files,
+transaction: branches, history, features, networks, roads, files,
 reviews, rules, checks, webhooks, events and grants, and the relationship
 classes and covering topology rules of other datasets that name it. It needs
 what changing the visibility needs. Anyone else gets `403`, or `404` for a private
@@ -1052,9 +1050,8 @@ before the layers draw.
 ## API Endpoints
 
 A key a route does not declare is refused: `422` in a JSON body, `400` in a
-query string, naming the key. Exempt are
-`/api/v1/ogc/collections/{id}/items` and `/api/v1/stac/search`, whose callers
-are outside this codebase.
+query string, naming the key. Exempt is
+`/api/v1/ogc/collections/{id}/items`, whose callers are outside this codebase.
 
 ### Routes
 
@@ -1132,12 +1129,7 @@ are outside this codebase.
 | DELETE | `/api/v1/webhooks/{id}` | Delete subscription (admin) |
 | GET | `/api/v1/datasets/{id}/events` | List events, `limit` only (admin) |
 | POST | `/api/v1/datasets/{id}/events` | Emit a custom event, delivered like the built-in ones |
-| GET | `/api/v1/branches/{id}/analytics/buffer` | Buffer one `feature_id` by `distance` meters |
-| GET | `/api/v1/branches/{id}/analytics/union` | Union of all features and its area |
 | GET | `/api/v1/branches/{id}/analytics/coverage` | Area covered by the live features buffered by `distance` meters, required, over 0 and at most 100000 |
-| GET | `/api/v1/branches/{id}/analytics/clusters` | `ST_ClusterDBSCAN` clusters |
-| GET | `/api/v1/branches/{id}/analytics/anomalies` | Features over 3 standard deviations from the centroid, and non-simple geometries |
-| GET | `/api/v1/branches/{id}/analytics/stats` | Count, total area and length, extent, centroid |
 | GET | `/api/v1/ogc` | OGC landing page |
 | GET | `/api/v1/ogc/conformance` | OGC conformance |
 | GET | `/api/v1/ogc/collections` | OGC collections |
@@ -1191,14 +1183,6 @@ are outside this codebase.
 | POST | `/api/v1/routes/{id}/events` | Create event (point/linear) |
 | GET | `/api/v1/routes/{id}/locate?lng=&lat=` | Locate point on route (measure) |
 | GET | `/api/v1/routes/{id}/subline?from_measure=&to_measure=` | Extract sub-line |
-| **Raster/Imagery** | | |
-| GET | `/api/v1/datasets/{id}/rasters` | List raster catalogs |
-| POST | `/api/v1/datasets/{id}/rasters` | Create raster catalog |
-| GET | `/api/v1/rasters/{id}` | Get raster catalog |
-| GET | `/api/v1/rasters/{id}/tiles` | List tiles |
-| POST | `/api/v1/rasters/{id}/tiles` | Upload tile |
-| GET | `/api/v1/rasters/{id}/value?lng=&lat=` | Pixel value at point |
-| GET | `/api/v1/rasters/{id}/stats` | Band statistics |
 | **Domains & Rules** | | |
 | GET | `/api/v1/datasets/{id}/domains` | List domains |
 | POST | `/api/v1/datasets/{id}/domains` | Create domain (coded value, numeric range or date range) |
@@ -1234,65 +1218,11 @@ are outside this codebase.
 | GET | `/api/v1/labels/{id}` | Get label rule |
 | PUT | `/api/v1/labels/{id}` | Update label |
 | DELETE | `/api/v1/labels/{id}` | Delete label |
-| **PostGIS Topology**, admin except `validate` | | |
-| GET | `/api/v1/datasets/{id}/topologies` | List topologies |
-| POST | `/api/v1/datasets/{id}/topologies` | Create topology |
-| POST | `/api/v1/topologies/{name}/validate` | Validate topology |
-| GET | `/api/v1/topologies/{name}/faces` | List faces |
-| GET | `/api/v1/topologies/{name}/edges` | List edges |
-| GET | `/api/v1/topologies/{name}/nodes` | List nodes |
-| POST | `/api/v1/topologies/{name}/add-face` | Add face |
-| **SFCGAL 3D**, needs SFCGAL | | |
-| POST | `/api/v1/branches/{id}/3d/extrude` | Extrude 2D to 3D |
-| POST | `/api/v1/branches/{id}/3d/volume` | Compute volume |
-| POST | `/api/v1/branches/{id}/3d/intersection` | 3D intersection |
-| POST | `/api/v1/branches/{id}/3d/straight-skeleton` | Straight skeleton |
-| POST | `/api/v1/branches/{id}/3d/minkowski-sum` | Minkowski sum |
-| POST | `/api/v1/branches/{id}/3d/tesselate` | Tesselation |
-| POST | `/api/v1/branches/{id}/3d/visibility` | 3D distance from an observer point to a feature, and whether the line to its centroid meets it |
-| **H3 Indexing**, needs h3-pg | | |
-| POST | `/api/v1/branches/{id}/h3/index` | Index features with H3 |
-| GET | `/api/v1/branches/{id}/h3/hexagons` | Get covering hexagons |
-| GET | `/api/v1/branches/{id}/h3/aggregate` | Aggregate by hex cell |
-| GET | `/api/v1/branches/{id}/h3/neighbors` | K-ring neighbors |
-| POST | `/api/v1/branches/{id}/h3/compact` | Compact hex set |
-| GET | `/api/v1/h3/cell?lng=&lat=` | Point to H3 cell |
-| GET | `/api/v1/h3/boundary?cell=` | Cell to boundary polygon |
-| **Vector Similarity**, needs pgvector | | |
-| POST | `/api/v1/branches/{id}/similarity/search` | Similarity search |
-| GET | `/api/v1/branches/{id}/similarity/duplicates` | Find duplicates |
-| POST | `/api/v1/branches/{id}/similarity/embed` | Generate embeddings |
-| POST | `/api/v1/branches/{id}/similarity/cluster` | Equal-size buckets by distance to the mean embedding |
-| **Point Cloud** | | |
-| GET | `/api/v1/datasets/{id}/pointclouds` | List point cloud catalogs |
-| POST | `/api/v1/datasets/{id}/pointclouds` | Create catalog |
-| GET | `/api/v1/pointclouds/{id}` | Get catalog |
-| GET | `/api/v1/pointclouds/{id}/patches` | List patches |
-| POST | `/api/v1/pointclouds/{id}/patches` | Add patch, needs pointcloud |
-| POST | `/api/v1/pointclouds/{id}/query` | Spatial query |
-| GET | `/api/v1/pointclouds/{id}/stats` | Catalog stats |
-| POST | `/api/v1/pointclouds/{id}/profile` | Elevation profile, needs pointcloud |
-| **Trajectories** | | |
-| GET | `/api/v1/datasets/{id}/trajectories` | List trajectories |
-| POST | `/api/v1/datasets/{id}/trajectories` | Create trajectory |
-| GET | `/api/v1/trajectories/{id}` | Get trajectory |
-| GET | `/api/v1/trajectories/{id}/at?timestamp=` | Position at time, needs MobilityDB |
-| GET | `/api/v1/trajectories/{id}/speed` | Speed analysis, needs MobilityDB |
-| GET | `/api/v1/trajectories/{id}/distance` | Distance/duration, needs MobilityDB |
-| POST | `/api/v1/trajectories/{id}/simplify` | Simplify trajectory, needs MobilityDB |
-| POST | `/api/v1/datasets/{id}/trajectories/nearest` | Nearest approach, needs MobilityDB |
 | **CQL2 + OGC Tiles** | | |
 | POST | `/api/v1/branches/{id}/features/filter` | CQL2-JSON filter query, `limit` max 10000 |
 | GET | `/api/v1/tiles/tileMatrixSets` | List tile matrix sets |
 | GET | `/api/v1/tiles/tileMatrixSets/{tms}` | Get tile matrix set |
 | GET | `/api/v1/datasets/{id}/tiles/{tms}/{z}/{x}/{y}` | OGC vector tile of the `main` branch, `WebMercatorQuad` only |
-| **STAC** | | |
-| GET | `/api/v1/stac` | STAC root catalog |
-| GET | `/api/v1/stac/collections` | STAC collections |
-| GET | `/api/v1/stac/collections/{id}` | STAC collection |
-| GET | `/api/v1/stac/collections/{id}/items` | STAC items |
-| GET | `/api/v1/stac/collections/{id}/items/{item_id}` | STAC item |
-| GET | `/api/v1/stac/search` | STAC search |
 | **Format & CRS** | | |
 | GET | `/api/v1/branches/{id}/export/geojson` | Export GeoJSON, `limit` up to 10000, `offset` |
 | GET | `/api/v1/branches/{id}/export/csv` | Export CSV, `limit` up to 10000, `offset`. `geometry_wkb_hex` is filled where longitude and latitude are only the centroid |
@@ -1302,21 +1232,6 @@ are outside this codebase.
 | POST | `/api/v1/branches/{id}/import/csv` | Import point rows from CSV, or a file from the CSV export with every geometry type. Features get new ids |
 | GET | `/api/v1/crs/search?q=` | Search coordinate systems |
 | GET | `/api/v1/crs/{srid}` | Get CRS details |
-| **Geoprocessing** | | |
-| POST | `/api/v1/branches/{id}/geoprocessing/clip` | Clip features by a GeoJSON polygon |
-| POST | `/api/v1/branches/{id}/geoprocessing/intersect` | Pairwise intersection |
-| POST | `/api/v1/branches/{id}/geoprocessing/difference` | Difference of two feature sets |
-| POST | `/api/v1/branches/{id}/geoprocessing/dissolve` | Dissolve by an attribute |
-| POST | `/api/v1/branches/{id}/geoprocessing/spatial-join` | Join attributes by spatial relation |
-| POST | `/api/v1/branches/{id}/geoprocessing/voronoi` | Voronoi polygons |
-| POST | `/api/v1/branches/{id}/geoprocessing/convex-hull` | Convex hull |
-| POST | `/api/v1/branches/{id}/geoprocessing/centroid` | Centroids |
-| POST | `/api/v1/branches/{id}/geoprocessing/nearest-neighbor` | Nearest neighbours |
-| POST | `/api/v1/branches/{id}/geoprocessing/distance-matrix` | Pairwise distances |
-| POST | `/api/v1/branches/{id}/geoprocessing/merge` | Union named features into one geometry |
-| POST | `/api/v1/branches/{id}/geoprocessing/split` | Split one feature by a GeoJSON line |
-| POST | `/api/v1/branches/{id}/geoprocessing/simplify` | Simplify geometries |
-| POST | `/api/v1/branches/{id}/geoprocessing/densify` | Add vertices along segments |
 | **QGIS** | | |
 | GET | `/api/v1/qgis/capabilities` | What the QGIS integration offers |
 | GET | `/api/v1/qgis/datasets` | Datasets a QGIS client may load |
@@ -1347,10 +1262,7 @@ are outside this codebase.
 | POST | `/api/v1/branches/{id}/parcels/merge` | Join parcels that share a boundary and commit the result |
 | GET | `/api/v1/comps/search` | Comparable parcels within a radius of a point, nearest first |
 
-A route that needs an extension answers `501` without it.
-
-The geoprocessing routes answer GeoJSON and write no changeset, so commit a
-result yourself to keep it. The vertical routes read conventions over feature
+The vertical routes read conventions over feature
 `properties` on a branch, such as a `sensor_type`, `mean_elevation` or
 `ndvi_mean` property. `POST /api/v1/incidents` and the parcel split and merge
 are the ones that commit.
@@ -1385,20 +1297,9 @@ base64. A dataset attachment upload takes axum's default 2 MB body.
 
 ## Optional PostgreSQL extensions
 
-Migrations create each of these when the server has it and skip it when not.
-Ptolemy ships no database image, so install the ones you need yourself. Tests
-exercise only the `501` branch of the SFCGAL, pgvector, pointcloud
-and MobilityDB routes.
-
-| Extension | Used for |
-|-----------|----------|
-| PostGIS Topology | `/api/v1/topologies` |
-| pg_trgm | Index for the catalog's case-insensitive substring search. No ranking, no typo tolerance |
-| SFCGAL | 3D routes |
-| h3-pg | H3 routes |
-| pgvector | Similarity routes. The embedding is a SHA-256 hash spread over 256 floats, so identical text matches and near-identical text does not |
-| pointcloud | Point cloud patches and profiles |
-| MobilityDB | Trajectory analytics. Without it a trajectory is stored as JSONB |
+pg_trgm has the index for the catalog's case-insensitive substring search, which
+has no ranking and no typo tolerance. Migrations create it when the server has it
+and skip it when not.
 
 ## Standards
 
@@ -1409,7 +1310,6 @@ and MobilityDB routes.
 - **CQL2-JSON**: comparisons, `and`, `or`, `not`, `like`, `between`, `in`,
   `isNull`, `s_intersects`, `s_within`, `s_contains`
 - **OGC Tiles**: WebMercatorQuad
-- **STAC 1.0** over raster catalogs
 - **ArcGIS Geoservices REST** FeatureServer, see above
 
 ## Not built

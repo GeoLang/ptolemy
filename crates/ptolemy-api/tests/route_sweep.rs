@@ -58,14 +58,12 @@ const DATASET_PATH: &str = "/api/v1/datasets/{id}";
 // ═══════════════════════════════════════════════════════════════════════
 
 /// A path parameter is filled from the fixture named by the segment in front of
-/// it, so `/api/v1/rasters/{id}` gets the raster the sweep created. This names
+/// it, so `/api/v1/routes/{id}` gets the route the sweep created. This names
 /// the parameters where that rule does not hold, keyed by the path up to and
 /// including the parameter.
 const PARAM_BY_PATH: &[(&str, &str)] = &[
-    // an ogc collection is a dataset, a stac collection is a raster catalog
+    // an ogc collection is a dataset
     ("/api/v1/ogc/collections/{id}", "datasets"),
-    ("/api/v1/stac/collections/{id}", "rasters"),
-    ("/api/v1/stac/collections/{id}/items/{item_id}", "tiles"),
     // merging a branch into itself is not a merge, so the source is the second one
     (
         "/api/v1/branches/{target_id}/merge/{source_id}",
@@ -83,12 +81,11 @@ const PARAM_BY_NAME: &[(&str, &str)] = &[
     ("source_id", "other_branches"),
     ("feature_id", "features"),
     ("fid", "features"),
-    ("item_id", "tiles"),
 ];
 
 /// A `POST` that creates something registers what it made under the last static
-/// segment of its path, so `POST /api/v1/datasets/{id}/rasters` fills the `{id}`
-/// of `/api/v1/rasters/{id}`. This names the ones read back under another word.
+/// segment of its path, so `POST /api/v1/datasets/{id}/routes` fills the `{id}`
+/// of `/api/v1/routes/{id}`. This names the ones read back under another word.
 const LEARN_AS: &[(&str, &str)] = &[("relationships", "relationship-classes")];
 
 /// Query strings, keyed by `METHOD path`. Only where the handler requires one,
@@ -103,31 +100,13 @@ const QUERY: &[(&str, &str)] = &[
         "at=2020-01-01T00:00:00Z",
     ),
     (
-        "GET /api/v1/branches/{id}/analytics/buffer",
-        "feature_id={{features}}&distance=10",
-    ),
-    (
         "GET /api/v1/branches/{id}/analytics/coverage",
         "distance=10",
     ),
-    ("GET /api/v1/branches/{id}/h3/hexagons", "resolution=7"),
-    ("GET /api/v1/branches/{id}/h3/aggregate", "resolution=7"),
-    (
-        "GET /api/v1/branches/{id}/h3/neighbors",
-        "cell=8928308280fffff",
-    ),
-    ("GET /api/v1/h3/cell", "lat=0&lng=0&resolution=7"),
-    ("GET /api/v1/h3/boundary", "cell=8928308280fffff"),
     (
         "GET /api/v1/features/{id}/related",
         "branch_id={{branches}}",
     ),
-    (
-        "GET /api/v1/trajectories/{id}/at",
-        "timestamp=2020-01-01T00:00:00Z",
-    ),
-    ("GET /api/v1/rasters/{id}/value", "lat=0&lng=0"),
-    ("GET /api/v1/rasters/{id}/tiles", "z=0&x=0&y=0"),
     ("GET /api/v1/routes/{id}/locate", "lat=0&lng=0"),
     (
         "GET /api/v1/routes/{id}/subline",
@@ -145,10 +124,6 @@ const QUERY: &[(&str, &str)] = &[
     (
         "GET /api/v1/parcels/search",
         "branch_id={{branches}}&type=owner&q=sweep",
-    ),
-    (
-        "GET /api/v1/branches/{id}/similarity/duplicates",
-        "threshold=0.9",
     ),
     ("GET /api/v1/fields", "branch_id={{branches}}"),
     (
@@ -187,34 +162,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"name":"sweep","data":"c3dlZXA=","created_by":"sweep"}"#,
     ),
     (
-        "POST /api/v1/branches/{id}/3d/extrude",
-        r#"{"feature_id":"{{features}}","height":1.0}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/3d/intersection",
-        r#"{"feature_a":"{{features}}","feature_b":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/3d/minkowski-sum",
-        r#"{"feature_id":"{{features}}","buffer_geometry_wkb_hex":"0101000000000000000000F03F0000000000000040"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/3d/straight-skeleton",
-        r#"{"feature_id":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/3d/tesselate",
-        r#"{"feature_id":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/3d/visibility",
-        r#"{"observer_x":1.0,"observer_y":1.0,"observer_z":1.0,"feature_id":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/3d/volume",
-        r#"{"feature_id":"{{features}}"}"#,
-    ),
-    (
         "POST /api/v1/branches/{id}/batch",
         r#"{"message":"sweep","author":"sweep","operations":[{"type":"insert","geometry_wkb_hex":"0101000000000000000000F03F0000000000000040","properties":{"name":"sweep"}}]}"#,
     ),
@@ -235,54 +182,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"geometry":{"type":"Polygon","coordinates":[[[0,0],[3,0],[3,3],[0,3],[0,0]]]}}"#,
     ),
     (
-        "POST /api/v1/branches/{id}/geoprocessing/clip",
-        r#"{"clip_geometry":{"type":"Polygon","coordinates":[[[0,0],[3,0],[3,3],[0,3],[0,0]]]}}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/densify",
-        r#"{"max_segment_length":1.0}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/difference",
-        r#"{"subtract_geometry":{"type":"Polygon","coordinates":[[[0,0],[3,0],[3,3],[0,3],[0,0]]]}}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/dissolve",
-        r#"{"group_by":"sweep"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/distance-matrix",
-        r#"{"feature_ids":["{{features}}"]}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/intersect",
-        r#"{"overlay_geometry":{"type":"Polygon","coordinates":[[[0,0],[3,0],[3,3],[0,3],[0,0]]]}}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/merge",
-        r#"{"feature_ids":["{{features}}"]}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/nearest-neighbor",
-        r#"{"feature_id":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/simplify",
-        r#"{"tolerance":1.0}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/spatial-join",
-        r#"{"target_ids":["{{features}}"],"predicate":"sweep","copy_properties":["sweep"]}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/geoprocessing/split",
-        r#"{"feature_id":"{{features}}","split_line":{"type":"LineString","coordinates":[[0,0],[3,3]]}}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/h3/compact",
-        r#"{"cells":["sweep"]}"#,
-    ),
-    (
         "POST /api/v1/branches/{id}/import/csv",
         r#"{"csv":"sweep"}"#,
     ),
@@ -301,14 +200,6 @@ const BODY: &[(&str, &str)] = &[
     (
         "POST /api/v1/branches/{id}/permissions",
         r#"{"user_id":"sweep","permission":"read","granted_by":"sweep"}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/similarity/embed",
-        r#"{"fields":["sweep"]}"#,
-    ),
-    (
-        "POST /api/v1/branches/{id}/similarity/search",
-        r#"{"embedding":[1.0]}"#,
     ),
     (
         "POST /api/v1/branches/{id}/transform",
@@ -388,10 +279,6 @@ const BODY: &[(&str, &str)] = &[
         "POST /api/v1/datasets/{id}/permissions",
         r#"{"user_id":"sweep","permission":"read","granted_by":"sweep"}"#,
     ),
-    (
-        "POST /api/v1/datasets/{id}/pointclouds",
-        r#"{"name":"sweep"}"#,
-    ),
     // creating a project needs a token, and the sweep runs with auth off, so
     // there is no project fixture to name. The attach answers 404 on the project
     // lookup, which still runs both of its queries. The update itself is covered
@@ -400,7 +287,6 @@ const BODY: &[(&str, &str)] = &[
         "PUT /api/v1/datasets/{id}/project",
         r#"{"project_id":"00000000-0000-7000-8000-000000000000"}"#,
     ),
-    ("POST /api/v1/datasets/{id}/rasters", r#"{"name":"sweep"}"#),
     (
         "POST /api/v1/datasets/{id}/relationships",
         r#"{"name":"sweep","origin_dataset_id":"{{datasets}}","destination_dataset_id":"{{datasets}}","origin_primary_key":"sweep","origin_foreign_key":"sweep","mapping":{"dataset_id":"{{datasets}}","destination_foreign_key":"sweep"}}"#,
@@ -422,18 +308,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"name":"sweep","symbol":{}}"#,
     ),
     ("POST /api/v1/datasets/{id}/tags", r#"{"tag":"sweep"}"#),
-    (
-        "POST /api/v1/datasets/{id}/topologies",
-        r#"{"name":"sweep_{{unique}}","srid":4326}"#,
-    ),
-    (
-        "POST /api/v1/datasets/{id}/trajectories",
-        r#"{"name":"sweep","points":[{"lng":1.0,"lat":1.0,"timestamp":"2020-01-01T00:00:00Z"},{"lng":2.0,"lat":2.0,"timestamp":"2020-01-01T01:00:00Z"}]}"#,
-    ),
-    (
-        "POST /api/v1/datasets/{id}/trajectories/nearest",
-        r#"{"trajectory_a":"{{features}}","trajectory_b":"{{features}}"}"#,
-    ),
     // a url the delivery worker could actually post to: anything else is
     // refused before the sweep reaches any sql
     (
@@ -449,18 +323,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"incident_lat":1.0,"incident_lng":1.0,"radius_m":1.0,"assembly_points":[{"id":"sweep","lat":1.0,"lng":1.0,"capacity":1}]}"#,
     ),
     ("POST /api/v1/invitations/accept", r#"{"token":"sweep"}"#),
-    (
-        "POST /api/v1/pointclouds/{id}/patches",
-        r#"{"bounds_wkb_hex":"0101000000000000000000F03F0000000000000040","num_points":1,"patch_hex":"00"}"#,
-    ),
-    (
-        "POST /api/v1/pointclouds/{id}/profile",
-        r#"{"line_wkb_hex":"0101000000000000000000F03F0000000000000040"}"#,
-    ),
-    (
-        "POST /api/v1/pointclouds/{id}/query",
-        r#"{"min_x":1.0,"min_y":1.0,"max_x":1.0,"max_y":1.0}"#,
-    ),
     ("PUT /api/v1/projects/{id}", r#"{"name":"sweep"}"#),
     (
         "POST /api/v1/projects/{project_id}/attachments",
@@ -483,10 +345,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"author":"sweep","operations":[{"action":"insert","geometry_wkb_hex":"0101000000000000000000F03F0000000000000040","properties":{}}]}"#,
     ),
     (
-        "POST /api/v1/rasters/{id}/tiles",
-        r#"{"zoom_level":1,"bounds_wkb_hex":"0101000000000000000000F03F0000000000000040","rast_hex":"00"}"#,
-    ),
-    (
         "POST /api/v1/reviews",
         r#"{"dataset_id":"{{datasets}}","source_branch_id":"{{other_branches}}","target_branch_id":"{{branches}}","title":"sweep","author":"sweep"}"#,
     ),
@@ -502,10 +360,6 @@ const BODY: &[(&str, &str)] = &[
     (
         "POST /api/v1/sync/push",
         r#"{"branch_id":"{{branches}}","message":"sweep","author":"sweep","operations":[{"type":"insert","feature_id":"{{unique}}","geometry_wkb_hex":"0101000000000000000000F03F0000000000000040","properties":{}}]}"#,
-    ),
-    (
-        "POST /api/v1/topologies/{name}/add-face",
-        r#"{"geometry_wkb_hex":"010300000001000000050000000000000000000000000000000000000000000000000008400000000000000000000000000000084000000000000008400000000000000000000000000000084000000000000000000000000000000000"}"#,
     ),
     ("POST /api/v1/workspaces", r#"{"name":"sweep"}"#),
     ("PUT /api/v1/workspaces/{id}", r#"{"name":"sweep"}"#),
@@ -703,19 +557,6 @@ async fn setup() -> (axum::Router, AppState, PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::raw_sql(
-        "DO $$
-         DECLARE t text;
-         BEGIN
-             FOR t IN SELECT name FROM topology.topology WHERE name LIKE 'sweep%' LOOP
-                 PERFORM topology.DropTopology(t);
-             END LOOP;
-         EXCEPTION WHEN OTHERS THEN NULL;
-         END $$;",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
     let store = PgStore::new(pool.clone());
     store.migrate().await.unwrap();
     let state = Arc::new(store);
@@ -742,7 +583,7 @@ struct Sweep {
 }
 
 impl Sweep {
-    async fn seeded(app: axum::Router, errors: SchemaErrors, topology: &str) -> Self {
+    async fn seeded(app: axum::Router, errors: SchemaErrors) -> Self {
         let mut sweep = Self {
             app,
             ids: BTreeMap::new(),
@@ -753,7 +594,7 @@ impl Sweep {
             broken: Vec::new(),
             other_db_errors: Vec::new(),
         };
-        seed(&mut sweep, topology).await;
+        seed(&mut sweep).await;
         sweep
     }
 
@@ -871,10 +712,6 @@ impl Sweep {
     }
 }
 
-/// The topology the sweep creates, since a topology route names a schema and
-/// postgis makes one per topology.
-const TOPOLOGY: &str = "sweep_topology";
-
 /// An id no row has, for a path parameter no fixture covers. The route answers
 /// 404, which is a pass: the query still ran.
 const ABSENT: &str = "00000000-0000-7000-8000-000000000000";
@@ -952,7 +789,7 @@ async fn every_mounted_route_runs_against_the_schema() {
     let (app, _state, _pool) = setup().await;
     let routes = mounted_routes(&app);
 
-    let mut sweep = Sweep::seeded(app, errors, TOPOLOGY).await;
+    let mut sweep = Sweep::seeded(app, errors).await;
 
     // writes first so a read has something to read, deletes last so they do not
     // take it away, and the whole thing twice so a create in the first pass
@@ -1002,9 +839,8 @@ async fn a_private_id_in_a_path_answers_like_an_unknown_one() {
     let (open_app, state, pool) = setup().await;
     let routes = mounted_routes(&open_app);
 
-    let mut private =
-        Sweep::seeded(open_app.clone(), SchemaErrors::default(), "sweep_private").await;
-    let mut shared = Sweep::seeded(open_app, SchemaErrors::default(), "sweep_shared").await;
+    let mut private = Sweep::seeded(open_app.clone(), SchemaErrors::default()).await;
+    let mut shared = Sweep::seeded(open_app, SchemaErrors::default()).await;
     for sweep in [&mut private, &mut shared] {
         for _pass in 0..2 {
             for (method, path) in routes.iter().filter(|(method, path)| {
@@ -1120,7 +956,7 @@ async fn masked_answer(
 
 /// The objects most routes hang off: everything else the sweep learns as it
 /// goes, from the create routes it calls.
-async fn seed(sweep: &mut Sweep, topology: &str) {
+async fn seed(sweep: &mut Sweep) {
     for (key, value) in [
         ("z", "0"),
         ("x", "0"),
@@ -1132,7 +968,6 @@ async fn seed(sweep: &mut Sweep, topology: &str) {
         ("oid", "1"),
         ("attachmentId", "1"),
         ("user_id", "sweep-user"),
-        ("name", topology),
         ("jobId", ABSENT),
     ] {
         sweep.ids.insert(key.to_string(), value.to_string());
@@ -1184,15 +1019,6 @@ async fn seed(sweep: &mut Sweep, topology: &str) {
     )
     .await;
     sweep.ids.insert("features".into(), feature.to_string());
-
-    // the topology routes take a schema name, and the postgis topology tables
-    // only exist once something has created one
-    post(
-        &sweep.app,
-        &format!("/api/v1/datasets/{}/topologies", sweep.ids["datasets"]),
-        &serde_json::json!({"name": topology, "srid": 4326}),
-    )
-    .await;
 
     // a create route registers what it made under the same word, and the seeded
     // objects are the ones every other route hangs off: keep them
