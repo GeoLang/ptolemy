@@ -32,6 +32,11 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
+- 2026-12-28: `/trace`, `/shortest-path`, `/astar`, `/isochrone`, `/tsp` and
+  `/connectivity` under `/api/v1/networks/{id}`. ViewTopia and the chat compute
+  these from the listed junctions and edges, and no route needs pgRouting.
+- 2026-12-28: the single `POST` requests for a network, a junction and an edge.
+  `POST /api/v1/datasets/network` saves them together.
 - 2026-12-28: the unused table `conflicts`, by migration 055.
 - 2026-12-27: `POST /api/v1/surveys/compare` is gone. Its cut and fill were both
   the difference of two mean elevations. tiletopia computes them from two

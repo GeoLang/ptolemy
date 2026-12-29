@@ -265,7 +265,7 @@ fn query_token(uri: &Uri) -> Option<&str> {
 /// raw request path.** A route whose template ends in a free-text parameter
 /// (`{tag}`, `{user_id}`, `{name}`) lets the caller put any single segment they
 /// like exactly where a raw-path match would look. Keying on the raw path made
-/// `DELETE /api/v1/datasets/{id}/tags/trace` read as the compute-only `/trace`
+/// `DELETE /api/v1/datasets/{id}/tags/transform` read as the compute-only `/transform`
 /// endpoint and skip the write ladder, and `.../tags/permissions` read as grant
 /// management and drop the required role from editor to any. A template comes
 /// from the route tables in this crate, so nothing in it is caller-controlled.
@@ -293,13 +293,7 @@ const COMPUTE_ONLY_SEGMENTS: [&str; 2] = ["/geoprocessing/", "/3d/"];
 
 /// The rest of the endpoints that take a POST body because the request is too
 /// big for a query string but write nothing. See [`needs_write_grant`].
-const COMPUTE_ONLY_SUFFIXES: [&str; 14] = [
-    // network analysis over an existing graph
-    "/trace",
-    "/shortest-path",
-    "/astar",
-    "/isochrone",
-    "/tsp",
+const COMPUTE_ONLY_SUFFIXES: [&str; 9] = [
     // point cloud
     "/query",
     "/profile",

@@ -2380,99 +2380,6 @@ async fn test_a_feature_id_of_another_dataset_is_refused() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
-fn sorted_ids(ids: &Value) -> Vec<Uuid> {
-    let mut ids: Vec<Uuid> = ids
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|id| Uuid::parse_str(id.as_str().unwrap()).unwrap())
-        .collect();
-    ids.sort();
-    ids
-}
-
-#[tokio::test]
-async fn test_network_trace_follows_the_direction_it_was_given() {
-    let (app, _) = setup_app().await;
-    let dataset_id = create_dataset(&app).await;
-    let (status, network) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{dataset_id}/networks"),
-        json!({"name": "river"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{network}");
-    let network_uri = format!("/api/v1/networks/{}", network["id"].as_str().unwrap());
-    let mut junctions = Vec::new();
-    for longitude in 0..4 {
-        let (status, junction) = post_json(
-            &app,
-            &format!("{network_uri}/junctions"),
-            json!({"lng": longitude, "lat": 0}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{junction}");
-        junctions.push(Uuid::parse_str(junction["id"].as_str().unwrap()).unwrap());
-    }
-    // the last edge runs to an outfall that has no junction
-    for (index, junction) in junctions.iter().enumerate() {
-        let (status, body) = post_json(
-            &app,
-            &format!("{network_uri}/edges"),
-            json!({
-                "feature_id": Uuid::now_v7(),
-                "from_junction": junction,
-                "to_junction": junctions.get(index + 1),
-                "cost": 2.0
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-    }
-
-    for (direction, mut reached, edge_count, total_cost) in [
-        ("upstream", vec![junctions[0], junctions[1]], 2, 4.0),
-        ("downstream", vec![junctions[3]], 2, 4.0),
-        (
-            "both",
-            vec![junctions[0], junctions[1], junctions[3]],
-            4,
-            4.0,
-        ),
-    ] {
-        let (status, body) = post_json(
-            &app,
-            &format!("{network_uri}/trace"),
-            json!({"start_junction": junctions[2], "direction": direction}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{direction}: {body}");
-        reached.sort();
-        assert_eq!(
-            sorted_ids(&body["junctions_reached"]),
-            reached,
-            "{direction}"
-        );
-        assert_eq!(
-            body["edges_traversed"].as_array().unwrap().len(),
-            edge_count,
-            "{direction}"
-        );
-        assert_eq!(body["total_cost"], total_cost, "{direction}");
-    }
-
-    let (status, body) = send_text(
-        &app,
-        "POST",
-        &format!("{network_uri}/trace"),
-        NO_AUTH,
-        Some(json!({"start_junction": junctions[2], "direction": "upstrem"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(body.contains("upstrem"), "{body}");
-}
-
 #[tokio::test]
 async fn test_vertical_routes_find_a_feature_past_the_first_ten_thousand() {
     let (app, state) = setup_app().await;
@@ -3611,194 +3518,6 @@ async fn test_vector_routes_report_missing_pgvector() {
                 "{uri}: {body}"
             );
         }
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Network / pgRouting Tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_network_shortest_path() {
-    let (app, _) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let _branch_id = create_branch(&app, ds_id, "main").await;
-
-    // Network routes need a network ID, not branch ID
-    // Just verify the route group exists
-    let (status, _body) = get_json(&app, &format!("/api/v1/datasets/{ds_id}/networks")).await;
-    assert!(
-        status == StatusCode::OK || status == StatusCode::INTERNAL_SERVER_ERROR,
-        "network list: {status}"
-    );
-}
-
-/// Dijkstra, A*, driving distance, TSP and connected components are pgRouting
-/// or nothing, so without the extension they answer 501 naming it. The junction
-/// ids are deliberately absent rows: the guard runs before the query, so what
-/// the network holds does not change the answer.
-#[tokio::test]
-async fn test_pgrouting_routes_report_missing_pgrouting() {
-    let (app, state) = setup_app().await;
-    let ds_id = create_dataset(&app).await;
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/networks"),
-        json!({"name": "water_mains"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create network: {body}");
-    let net_id = body["id"].as_str().unwrap().to_string();
-    let installed = has_extension(&state, "pgrouting").await;
-    let junction = Uuid::now_v7();
-
-    let uri = format!("/api/v1/networks/{net_id}/connectivity");
-    let (status, body) = get_json(&app, &uri).await;
-    assert_pgrouting_answer(installed, status, &body, &uri);
-
-    let posts = [
-        (
-            format!("/api/v1/networks/{net_id}/shortest-path"),
-            json!({"from_junction": junction, "to_junction": junction}),
-        ),
-        (
-            format!("/api/v1/networks/{net_id}/astar"),
-            json!({"from_junction": junction, "to_junction": junction}),
-        ),
-        (
-            format!("/api/v1/networks/{net_id}/isochrone"),
-            json!({"start_junction": junction, "max_cost": 10.0}),
-        ),
-        (
-            format!("/api/v1/networks/{net_id}/tsp"),
-            json!({"junction_ids": [junction]}),
-        ),
-    ];
-    for (uri, request) in &posts {
-        let (status, body) = post_json(&app, uri, request.clone()).await;
-        assert_pgrouting_answer(installed, status, &body, uri);
-    }
-}
-
-/// A three-stop line a-b-c with unit edge costs, exercised end to end where
-/// pgRouting is installed. The routes rank junction uuids to bigints inside
-/// each statement and rank the results back, so every id below round-trips.
-#[tokio::test]
-async fn test_pgrouting_routes_round_trip_junction_uuids() {
-    let (app, state) = setup_app().await;
-    if !has_extension(&state, "pgrouting").await {
-        return;
-    }
-    let ds_id = create_dataset(&app).await;
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/datasets/{ds_id}/networks"),
-        json!({"name": "mains"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create network: {body}");
-    let net_id = body["id"].as_str().unwrap().to_string();
-
-    let mut junctions = Vec::new();
-    for lng in [0.0, 1.0, 2.0] {
-        let (status, body) = post_json(
-            &app,
-            &format!("/api/v1/networks/{net_id}/junctions"),
-            json!({"lng": lng, "lat": 0.0}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "junction: {body}");
-        junctions.push(body["id"].as_str().unwrap().to_string());
-    }
-    let (a, b, c) = (&junctions[0], &junctions[1], &junctions[2]);
-    for (from, to) in [(a, b), (b, c)] {
-        let (status, body) = post_json(
-            &app,
-            &format!("/api/v1/networks/{net_id}/edges"),
-            json!({"feature_id": Uuid::now_v7(), "from_junction": from, "to_junction": to, "cost": 1.0}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "edge: {body}");
-    }
-
-    for route in ["shortest-path", "astar"] {
-        let (status, body) = post_json(
-            &app,
-            &format!("/api/v1/networks/{net_id}/{route}"),
-            json!({"from_junction": a, "to_junction": c}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{route}: {body}");
-        assert_eq!(body["found"], true, "{route}: {body}");
-        assert_eq!(body["path_junctions"], json!([a, b, c]), "{route}: {body}");
-        assert_eq!(
-            body["path_edges"].as_array().unwrap().len(),
-            2,
-            "{route}: {body}"
-        );
-        assert_eq!(body["total_cost"], 2.0, "{route}: {body}");
-    }
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/networks/{net_id}/isochrone"),
-        json!({"start_junction": a, "max_cost": 1.5}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "isochrone: {body}");
-    let reached: Vec<&str> = body["reachable_nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["node"].as_str().unwrap())
-        .collect();
-    assert!(reached.contains(&a.as_str()), "isochrone: {body}");
-    assert!(reached.contains(&b.as_str()), "isochrone: {body}");
-    assert!(!reached.contains(&c.as_str()), "isochrone: {body}");
-
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/networks/{net_id}/tsp"),
-        json!({"junction_ids": [a, b, c], "start_junction": a}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "tsp: {body}");
-    let tour = body["ordered_junctions"].as_array().unwrap();
-    for j in [a, b, c] {
-        assert!(tour.contains(&json!(j)), "tsp misses {j}: {body}");
-    }
-
-    let (status, body) = get_json(&app, &format!("/api/v1/networks/{net_id}/connectivity")).await;
-    assert_eq!(status, StatusCode::OK, "connectivity: {body}");
-    assert_eq!(body["total_junctions"], 3, "connectivity: {body}");
-    assert_eq!(body["total_edges"], 2, "connectivity: {body}");
-    assert_eq!(body["connected_components"], 1, "connectivity: {body}");
-    assert_eq!(
-        body["isolated_junctions"],
-        json!([]),
-        "connectivity: {body}"
-    );
-
-    // an unknown junction ranks to nothing and the path is not found, not a 500
-    let (status, body) = post_json(
-        &app,
-        &format!("/api/v1/networks/{net_id}/shortest-path"),
-        json!({"from_junction": Uuid::now_v7(), "to_junction": c}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "absent junction: {body}");
-    assert_eq!(body["found"], false, "absent junction: {body}");
-}
-
-fn assert_pgrouting_answer(installed: bool, status: StatusCode, body: &Value, uri: &str) {
-    if installed {
-        assert_ne!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-    } else {
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
-        assert!(
-            body["error"].as_str().unwrap().contains("pgRouting"),
-            "{uri}: {body}"
-        );
     }
 }
 
@@ -13047,11 +12766,6 @@ fn gated_writes(dataset_id: Uuid, branch_id: Uuid) -> Vec<(&'static str, String,
         ),
         (
             "POST",
-            format!("/api/v1/datasets/{dataset_id}/networks"),
-            json!({"name": "mains"}),
-        ),
-        (
-            "POST",
             format!("/api/v1/datasets/{dataset_id}/trajectories"),
             json!({
                 "name": "bus 12",
@@ -13398,16 +13112,11 @@ async fn test_topology_reads_are_admin_only() {
 /// rule in `classify` or `needs_write_grant`. Every one of these turned
 /// `DELETE /api/v1/datasets/{id}/tags/{tag}` into some other endpoint's policy
 /// while the exemption lists were matched against the raw request path.
-const POLICY_KEYWORDS: [&str; 14] = [
-    "trace",
-    "astar",
+const POLICY_KEYWORDS: [&str; 9] = [
     "transform",
     "validate",
     "query",
     "profile",
-    "tsp",
-    "isochrone",
-    "shortest-path",
     "permissions",
     "topologies",
     "add-face",
@@ -13665,7 +13374,7 @@ fn calls(args: &str, name: &str) -> bool {
 /// entry is either a POST that only computes, or grant management, which
 /// rbac.rs gates harder. Adding a route to this list is the only way to opt out,
 /// and it cannot be done from a request.
-const UNGATED_TEMPLATES: [&str; 47] = [
+const UNGATED_TEMPLATES: [&str; 42] = [
     // the FeatureServer's two queries take a POST body only because an object id
     // list is too long for a URL, and extractChanges takes one because the
     // generations it is asked about are JSON. They are the only ungated POSTs on
@@ -13709,11 +13418,6 @@ const UNGATED_TEMPLATES: [&str; 47] = [
     "/api/v1/datasets/{id}/permissions",
     "/api/v1/datasets/{id}/trajectories/nearest",
     "/api/v1/incidents/evacuate",
-    "/api/v1/networks/{id}/astar",
-    "/api/v1/networks/{id}/isochrone",
-    "/api/v1/networks/{id}/shortest-path",
-    "/api/v1/networks/{id}/trace",
-    "/api/v1/networks/{id}/tsp",
     "/api/v1/pointclouds/{id}/profile",
     "/api/v1/pointclouds/{id}/query",
     "/api/v1/topologies/{name}/validate",

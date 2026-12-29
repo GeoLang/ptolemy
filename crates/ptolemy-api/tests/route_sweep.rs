@@ -146,7 +146,6 @@ const QUERY: &[(&str, &str)] = &[
         "GET /api/v1/parcels/search",
         "branch_id={{branches}}&type=owner&q=sweep",
     ),
-    ("GET /api/v1/networks/{id}/connectivity", "source=1"),
     (
         "GET /api/v1/branches/{id}/similarity/duplicates",
         "threshold=0.9",
@@ -377,7 +376,6 @@ const BODY: &[(&str, &str)] = &[
         "POST /api/v1/datasets/{id}/listing",
         r#"{"version":"sweep"}"#,
     ),
-    ("POST /api/v1/datasets/{id}/networks", r#"{"name":"sweep"}"#),
     (
         "POST /api/v1/datasets/network",
         r#"{"dataset":{"name":"sweep_{{unique}}","created_by":"sweep"},"junctions":[[1,2],[1,3]],"edges":[{"from":0,"to":1,"cost":1.0,"geometry_wkb_hex":"010200000002000000000000000000F03F0000000000000040000000000000F03F0000000000000840","properties":{}}]}"#,
@@ -451,34 +449,6 @@ const BODY: &[(&str, &str)] = &[
         r#"{"incident_lat":1.0,"incident_lng":1.0,"radius_m":1.0,"assembly_points":[{"id":"sweep","lat":1.0,"lng":1.0,"capacity":1}]}"#,
     ),
     ("POST /api/v1/invitations/accept", r#"{"token":"sweep"}"#),
-    (
-        "POST /api/v1/networks/{id}/astar",
-        r#"{"from_junction":"{{features}}","to_junction":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/networks/{id}/edges",
-        r#"{"feature_id":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/networks/{id}/isochrone",
-        r#"{"start_junction":"{{features}}","max_cost":1.0}"#,
-    ),
-    (
-        "POST /api/v1/networks/{id}/junctions",
-        r#"{"lng":1.0,"lat":1.0}"#,
-    ),
-    (
-        "POST /api/v1/networks/{id}/shortest-path",
-        r#"{"from_junction":"{{features}}","to_junction":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/networks/{id}/trace",
-        r#"{"start_junction":"{{features}}"}"#,
-    ),
-    (
-        "POST /api/v1/networks/{id}/tsp",
-        r#"{"junction_ids":["{{features}}"]}"#,
-    ),
     (
         "POST /api/v1/pointclouds/{id}/patches",
         r#"{"bounds_wkb_hex":"0101000000000000000000F03F0000000000000040","num_points":1,"patch_hex":"00"}"#,

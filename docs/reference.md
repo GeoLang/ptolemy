@@ -394,7 +394,7 @@ does `ptolemy dataset create`, to the user id in `--created-by`. A dataset
 created through the API with auth off gets no grant. A dataset with no rows and
 no project is writable by instance admins only, and readable by them only when
 it is private.
-Compute-only POSTs, such as geoprocessing, 3D, network analysis and similarity
+Compute-only POSTs, such as geoprocessing, 3D and similarity
 search, need the `editor` role and no grant.
 
 ### Dataset visibility
@@ -1180,18 +1180,9 @@ are outside this codebase.
 | POST | `/api/v1/branches/{target}/merge/{source}/resolve` | Resolve conflicts and create the merge commit |
 | **Networks** | | |
 | GET | `/api/v1/datasets/{id}/networks` | List geometric networks |
-| POST | `/api/v1/datasets/{id}/networks` | Create network |
 | GET | `/api/v1/networks/{id}` | Get network |
 | GET | `/api/v1/networks/{id}/junctions` | List junctions |
-| POST | `/api/v1/networks/{id}/junctions` | Add junction |
 | GET | `/api/v1/networks/{id}/edges` | List edges |
-| POST | `/api/v1/networks/{id}/edges` | Add edge |
-| POST | `/api/v1/networks/{id}/trace` | Junctions and edges reached from `start_junction`. `direction` is `upstream`, `downstream` or `both`, and `total_cost` is the cheapest cost to the farthest one |
-| POST | `/api/v1/networks/{id}/shortest-path` | Dijkstra shortest path, needs pgRouting |
-| POST | `/api/v1/networks/{id}/astar` | A* shortest path, needs pgRouting |
-| POST | `/api/v1/networks/{id}/isochrone` | Driving distance from a junction, needs pgRouting |
-| POST | `/api/v1/networks/{id}/tsp` | Traveling-salesman tour, needs pgRouting |
-| GET | `/api/v1/networks/{id}/connectivity` | Connected components report, needs pgRouting |
 | **Linear Referencing** | | |
 | GET | `/api/v1/datasets/{id}/routes` | List LRS routes |
 | POST | `/api/v1/datasets/{id}/routes` | Create route |
@@ -1396,14 +1387,13 @@ base64. A dataset attachment upload takes axum's default 2 MB body.
 
 Migrations create each of these when the server has it and skip it when not.
 Ptolemy ships no database image, so install the ones you need yourself. Tests
-exercise only the `501` branch of the pgRouting, SFCGAL, pgvector, pointcloud
+exercise only the `501` branch of the SFCGAL, pgvector, pointcloud
 and MobilityDB routes.
 
 | Extension | Used for |
 |-----------|----------|
 | PostGIS Topology | `/api/v1/topologies` |
 | pg_trgm | Index for the catalog's case-insensitive substring search. No ranking, no typo tolerance |
-| pgRouting | Dijkstra, A*, TSP, connected components, isochrones |
 | SFCGAL | 3D routes |
 | h3-pg | H3 routes |
 | pgvector | Similarity routes. The embedding is a SHA-256 hash spread over 256 floats, so identical text matches and near-identical text does not |

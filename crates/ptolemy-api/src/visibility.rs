@@ -496,7 +496,6 @@ mod tests {
             ("DELETE", "/api/v1/labels/{id}"),
             ("DELETE", "/api/v1/domains/{id}"),
             ("PUT", "/api/v1/attribute-rules/{id}"),
-            ("POST", "/api/v1/networks/{id}/edges"),
             ("POST", "/api/v1/routes/{id}/events"),
             ("POST", "/api/v1/datasets/{id}/events"),
             ("POST", "/api/v1/branches/{id}/h3/index"),
@@ -514,11 +513,6 @@ mod tests {
             "/api/v1/branches/{id}/geoprocessing/voronoi",
             "/api/v1/branches/{id}/3d/extrude",
             "/api/v1/branches/{id}/3d/minkowski-sum",
-            "/api/v1/networks/{id}/trace",
-            "/api/v1/networks/{id}/shortest-path",
-            "/api/v1/networks/{id}/astar",
-            "/api/v1/networks/{id}/isochrone",
-            "/api/v1/networks/{id}/tsp",
             "/api/v1/pointclouds/{id}/query",
             "/api/v1/pointclouds/{id}/profile",
             "/api/v1/topologies/{name}/validate",
@@ -549,7 +543,7 @@ mod tests {
 
     /// A caller can put any single segment in `{tag}`, including the name of a
     /// policy rule. The refuted version matched its lists against the raw path,
-    /// so `.../tags/trace` read as the compute-only `/trace` endpoint and
+    /// so `.../tags/transform` read as the compute-only `/transform` endpoint and
     /// `.../tags/permissions` dropped the required role to any. On a template
     /// those strings are inert: they can only ever appear as a parameter name,
     /// and no policy entry is one. The live exploit runs in

@@ -71,8 +71,8 @@
 <tr><td>Topology rules (32 rule types)</td><td class="yes">✓</td><td class="no">✗ <span class="note">No rule engine</span></td></tr>
 <tr><td>Topology validation</td><td class="yes">✓</td><td class="partial">~ <span class="note">PostGIS Topology primitives: faces, edges, nodes, ValidateTopology. Admin token only</span></td></tr>
 <tr><td>Auto-repair invalid geometry</td><td class="yes">✓</td><td class="yes">✓ <span class="note">ST_MakeValid auto-repair</span></td></tr>
-<tr><td>Geometric networks</td><td class="yes">✓</td><td class="yes">✓ <span class="note">Junction/edge graph with upstream and downstream trace</span></td></tr>
-<tr><td>Utility networks</td><td class="yes">✓</td><td class="partial">~ <span class="note">Routing over the junction and edge graph: Dijkstra, A*, TSP, isochrones. No asset model, no rules. Needs pgRouting, 501 without it</span></td></tr>
+<tr><td>Geometric networks</td><td class="yes">✓</td><td class="yes">✓ <span class="note">Junction/edge graph, saved with its lines in one request</span></td></tr>
+<tr><td>Utility networks</td><td class="yes">✓</td><td class="no">✗ <span class="note">The junction and edge graph only. No asset model, no rules</span></td></tr>
 <tr><td>Linear referencing (routes)</td><td class="yes">✓</td><td class="yes">✓ <span class="note">Measured routes, point/linear events, ST_LocateAlong</span></td></tr>
 <tr><td>3D geometry operations</td><td class="yes">✓</td><td class="partial">~ <span class="note">SFCGAL: extrusion, volume, 3D intersection, visibility. Needs SFCGAL, 501 without it</span></td></tr>
 </table></div>
@@ -112,7 +112,7 @@
 <div aria-label="Advanced Analytics and Extensions" class="table-scroll" role="region" tabindex="0"><table>
 <tr><th>Capability</th><th>Esri Enterprise GDB</th><th>Ptolemy</th></tr>
 <tr><td>Spatial statistics</td><td class="yes">✓</td><td class="yes">✓ <span class="note">Buffer, union, coverage, DBSCAN clustering, outliers by distance from the centroid</span></td></tr>
-<tr><td>Network analysis (routing)</td><td class="yes">✓ <span class="note">Network Analyst</span></td><td class="partial">~ <span class="note">pgRouting: Dijkstra, A*, TSP, isochrones. 501 without it</span></td></tr>
+<tr><td>Network analysis (routing)</td><td class="yes">✓ <span class="note">Network Analyst</span></td><td class="no">✗ <span class="note">ViewTopia traces stored networks and itinera routes on roads</span></td></tr>
 <tr><td>Point cloud / LiDAR</td><td class="yes">✓</td><td class="partial">~ <span class="note">pointcloud extension (pcpatch) with elevation profiles. 501 without it</span></td></tr>
 <tr><td>Trajectory / moving objects</td><td class="partial">~ <span class="note">Via Tracker</span></td><td class="partial">~ <span class="note">MobilityDB (tgeompoint, speed, distance). Without it a trajectory is stored as JSONB and the analytics answer 501</span></td></tr>
 <tr><td>Vector similarity search</td><td class="no">✗</td><td class="partial">~ <span class="note">SHA-256 hash spread over 256 floats. Identical text matches. Near-identical does not. 501 without pgvector</span></td></tr>
@@ -140,7 +140,7 @@
 <tr><th>Difference</th><th>Details</th></tr>
 <tr><td><strong>Open Source (AGPL-3.0)</strong></td><td>No per-user licensing fees. Full source access.</td></tr>
 <tr><td><strong>Git-like versioning</strong></td><td>Branches, commits, three-way merge and merge requests, rather than Esri's parent and child versions.</td></tr>
-<tr><td><strong>PostgreSQL ecosystem</strong></td><td>Routes call pgRouting, pgvector, MobilityDB, h3-pg, SFCGAL and pointcloud, which you install yourself, and answer 501 until you do. PostGIS Topology and pg_trgm are used where the server has them.</td></tr>
+<tr><td><strong>PostgreSQL ecosystem</strong></td><td>Routes call pgvector, MobilityDB, h3-pg, SFCGAL and pointcloud, which you install yourself, and answer 501 until you do. PostGIS Topology and pg_trgm are used where the server has them.</td></tr>
 <tr><td><strong>API</strong></td><td>REST, an ArcGIS FeatureServer facade and signed webhooks.</td></tr>
 <tr><td><strong>Standards-first</strong></td><td>OGC API Features Part 1 and Part 2, CQL2-JSON, STAC 1.0 and OGC Tiles are served directly, with no proprietary protocol in between.</td></tr>
 <tr><td><strong>Deployment</strong></td><td>Single Rust binary and a public container image.</td></tr>
