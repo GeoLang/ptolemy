@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-31: a project owner publishes the project's catalogue as a public page
+  with `PUT /api/v1/projects/{id}/twin-page`. `GET /api/v1/twin-pages/{address}`
+  answers without an account and leaves out datasets that are private or deleted.
+  `ptolemy twin-page remove <address>` takes a page down. Migration 057 adds the
+  table.
+- 2026-12-31: `GET /api/v1/datasets/{id}/contents` counts the branches, versions,
+  attachments and columns of a dataset, for its administrators.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
