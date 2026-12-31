@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
 ### Added
 
 - 2026-12-28: a topology rule sent with a check takes `branch_id` and checks
