@@ -489,6 +489,36 @@ ViewTopia keeps its map under `map` and its dashboards under `dashboards`.
 32 MiB per upload. Viewers read, editors write. `/api/v1/attachments/{id}`
 refuses a project attachment.
 
+### Public pages
+
+A project has at most one public page. ViewTopia keeps the draft under the
+project state key `twin` and draws the published copy at `/twin/{address}`.
+
+| Request | Who | What |
+|---|---|---|
+| `GET /api/v1/projects/{id}/twin-page` | project editors | `{address, published_at}`, with `published_at` null while the page is taken down |
+| `PUT /api/v1/projects/{id}/twin-page` | project owners | `{address, draft_updated_at}` checks the draft and publishes a copy of it |
+| `DELETE /api/v1/projects/{id}/twin-page` | project owners | takes the page down |
+| `GET /api/v1/twin-pages/{address}` | everyone | the published copy |
+| `GET /api/v1/twin-pages/{address}/files/{file_id}` | everyone | a file that the published copy names, which is the logo |
+
+- An address has 3 to 40 lowercase letters, digits or hyphens. It stays with its
+  project, also while the page is taken down, and cannot be changed. Deleting the
+  project deletes the page.
+- `PUT` answers `409` when the draft was changed after `draft_updated_at`, or when
+  another project has the address, and `400` when the draft has an unknown field,
+  a private or deleted dataset, a logo that is not a PNG, JPEG or WebP file of the
+  project of up to 1 MB, over 500 entries, 5 levels of folders or 1 MB, or a
+  service address that is not `https`, has a password or is on the host of the
+  request. A text with a parameter whose name ends in `key` or `token` is refused
+  too. With auth off it answers `401`.
+- `GET` leaves out the entries of datasets that are private or deleted now. Both
+  open answers are cached for 60 seconds.
+- `GET /api/v1/datasets/{id}/contents` counts the branches, versions, attachments
+  and columns that a public dataset opens, for administrators of the dataset.
+- `ptolemy twin-page remove <address>` takes a page down from the server's command
+  line. An owner of the project can publish it again.
+
 ### Datasets in projects
 
 `PUT /api/v1/datasets/{id}/project` with `{"project_id": "..."}` attaches a
@@ -1325,7 +1355,7 @@ and skip it when not.
 
 `serve`, `migrate`, `dataset` (`create`, `list`, `show`), `branch` (`create`,
 `list`, `show`), `commit`, `merge`, `log`, `features`, `diff`, `import`,
-`export`, `gpkg-export`, `backup`, `restore` and `api-key` (`create`, `list`,
+`export`, `gpkg-export`, `backup`, `restore`, `twin-page` (`remove`) and `api-key` (`create`, `list`,
 `revoke`). `--database-url`, `--db-max-connections` and `--db-min-connections`
 go before the subcommand and default to their environment variables.
 

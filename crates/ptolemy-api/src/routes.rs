@@ -14,7 +14,8 @@ use ptolemy_core::dataset::{Dataset, GeometryType, Visibility};
 use ptolemy_core::diff::{DiffOp, NativeGeometry};
 use ptolemy_core::external::ExternalTable;
 use ptolemy_storage::{
-    BranchCommit, CalculationRules, CommitOptions, ExpectedHead, StoreError, WriteGrant,
+    BranchCommit, CalculationRules, CommitOptions, DatasetContents, ExpectedHead, StoreError,
+    WriteGrant,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -37,6 +38,7 @@ pub fn v1_routes() -> Router<AppState> {
                 .delete(delete_dataset),
         )
         // Branches
+        .route("/datasets/{id}/contents", get(get_dataset_contents))
         .route(
             "/datasets/{dataset_id}/branches",
             get(list_branches).post(create_branch),
@@ -250,10 +252,14 @@ async fn ensure_dataset_admin(
     id: Uuid,
     action: &str,
 ) -> Result<(), AppError> {
-    if let Some(user_id) = actor.enforced_id()
-        && !actor.is_instance_admin()
-        && !store.is_dataset_admin(id, user_id).await?
-    {
+    if !actor.enforces() || actor.is_instance_admin() {
+        return Ok(());
+    }
+    let is_admin = match actor.id() {
+        Some(user_id) => store.is_dataset_admin(id, user_id).await?,
+        None => false,
+    };
+    if !is_admin {
         return Err(AppError::Store(StoreError::Forbidden(format!(
             "{action} dataset {id} needs an admin grant on it"
         ))));
@@ -274,6 +280,15 @@ async fn update_dataset_visibility(
     ensure_dataset_admin(&store, &actor, id, "changing visibility of").await?;
     let ds = store.set_dataset_visibility(id, visibility).await?;
     Ok(Json(ds))
+}
+
+async fn get_dataset_contents(
+    State(store): State<AppState>,
+    Path(id): Path<Uuid>,
+    actor: Actor,
+) -> Result<Json<DatasetContents>, AppError> {
+    ensure_dataset_admin(&store, &actor, id, "counting the contents of").await?;
+    Ok(Json(store.dataset_contents(id).await?))
 }
 
 async fn delete_dataset(

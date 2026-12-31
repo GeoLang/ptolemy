@@ -17968,6 +17968,502 @@ async fn test_project_attachment_is_scoped_to_its_own_project() {
     );
 }
 
+// ─── Public pages ───────────────────────────────────────────────────
+
+const OWN_HOST: &str = "maps.example.org";
+
+struct Answer {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+async fn answer_to(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", OWN_HOST)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let body = body.map_or(Body::empty(), |body| Body::from(body.to_string()));
+    let response = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    Answer {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    }
+}
+
+fn twin_page_with(sources: &[Value]) -> Value {
+    let entries: Vec<Value> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            json!({"id": Uuid::now_v7(), "name": format!("Entry {index}"), "description": "",
+                "credit": "", "licence": "", "source": source})
+        })
+        .collect();
+    json!({"organisation": "City", "title": "Harbour", "introduction": "", "catalogue": [
+        {"id": Uuid::now_v7(), "name": "Plans", "description": "", "children": entries}]})
+}
+
+struct TwinProject {
+    id: Uuid,
+    owner: String,
+    address: String,
+}
+
+impl TwinProject {
+    async fn seeded(app: &axum::Router) -> Self {
+        let owner = token_for_user("carol", Role::Editor);
+        let id = seed_project_with_members(app, &owner).await;
+        Self {
+            id,
+            owner,
+            address: format!("a{}", &id.simple().to_string()[..30]),
+        }
+    }
+
+    fn page_path(&self) -> String {
+        format!("/api/v1/projects/{}/twin-page", self.id)
+    }
+
+    fn public_path(&self) -> String {
+        format!("/api/v1/twin-pages/{}", self.address)
+    }
+
+    fn file_path(&self, file_id: &Value) -> String {
+        format!("{}/files/{}", self.public_path(), file_id.as_str().unwrap())
+    }
+
+    async fn save_draft(&self, app: &axum::Router, draft: &Value) -> Value {
+        let (status, saved) = request_as(
+            app,
+            "PUT",
+            &state_path(self.id, "twin"),
+            Some(&self.owner),
+            Some(draft.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        saved["updated_at"].clone()
+    }
+
+    async fn publish(&self, app: &axum::Router, draft: &Value) -> Answer {
+        let draft_updated_at = self.save_draft(app, draft).await;
+        let request = json!({"address": self.address, "draft_updated_at": draft_updated_at});
+        answer_to(
+            app,
+            "PUT",
+            &self.page_path(),
+            Some(&self.owner),
+            Some(request),
+        )
+        .await
+    }
+
+    async fn upload(&self, app: &axum::Router, name: &str, bytes: &[u8]) -> Value {
+        use base64::Engine;
+        let body = json!({"name": name, "content_type": "image/png", "created_by": "carol",
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes)});
+        let (status, uploaded) = request_as(
+            app,
+            "POST",
+            &format!("/api/v1/projects/{}/attachments", self.id),
+            Some(&self.owner),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+        uploaded["id"].clone()
+    }
+}
+
+async fn dataset_of_carol(app: &axum::Router, visibility: &str) -> Uuid {
+    let body = json!({"name": format!("parcels_{}", Uuid::now_v7()), "geometry_type": "point",
+        "created_by": "carol", "visibility": visibility});
+    let carol = token_for_user("carol", Role::Editor);
+    let (status, dataset) =
+        request_as(app, "POST", "/api/v1/datasets", Some(&carol), Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{dataset}");
+    Uuid::parse_str(dataset["id"].as_str().unwrap()).unwrap()
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and the rest";
+
+#[tokio::test]
+async fn test_published_page_is_read_without_an_account() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let dataset = dataset_of_carol(&app, "public").await;
+    let mut draft = twin_page_with(&[json!({"kind": "dataset", "dataset_id": dataset})]);
+    draft["logo"] = project.upload(&app, "logo.png", PNG).await;
+
+    let before = answer_to(&app, "GET", &project.public_path(), None, None).await;
+    assert_eq!(before.status, StatusCode::NOT_FOUND);
+
+    let published = project.publish(&app, &draft).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+
+    let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    assert_eq!(page.json(), draft);
+    assert_eq!(page.headers["cache-control"], "public, max-age=60");
+
+    let logo = answer_to(&app, "GET", &project.file_path(&draft["logo"]), None, None).await;
+    assert_eq!(logo.status, StatusCode::OK);
+    assert_eq!(logo.body, PNG);
+    assert_eq!(logo.headers["content-type"], "image/png");
+    assert_eq!(logo.headers["x-content-type-options"], "nosniff");
+
+    let mut changed = draft.clone();
+    changed["title"] = json!("Not published yet");
+    project.save_draft(&app, &changed).await;
+    let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
+    assert_eq!(page.json(), draft);
+}
+
+#[tokio::test]
+async fn test_only_a_project_owner_publishes_or_takes_down() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let draft_updated_at = project.save_draft(&app, &twin_page_with(&[])).await;
+    let request = json!({"address": project.address, "draft_updated_at": draft_updated_at});
+    let editor = token_for_user("project-editor", Role::Editor);
+    let viewer = token_for_user("project-viewer", Role::Editor);
+    let stranger = token_for_user("stranger", Role::Admin);
+    let callers = [
+        (Some(&editor), StatusCode::FORBIDDEN),
+        (Some(&viewer), StatusCode::FORBIDDEN),
+        (Some(&stranger), StatusCode::NOT_FOUND),
+        (None, StatusCode::UNAUTHORIZED),
+    ];
+    let path = project.page_path();
+    for (token, expected) in callers {
+        let token = token.map(String::as_str);
+        let refused = answer_to(&app, "PUT", &path, token, Some(request.clone())).await;
+        assert_eq!(refused.status, expected, "{}", refused.text());
+    }
+    assert_eq!(
+        answer_to(&app, "GET", &project.public_path(), None, None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    let owner = Some(project.owner.as_str());
+    let published = answer_to(&app, "PUT", &path, owner, Some(request)).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+    for (token, expected) in callers {
+        let refused = answer_to(&app, "DELETE", &path, token.map(String::as_str), None).await;
+        assert_eq!(refused.status, expected, "{}", refused.text());
+    }
+    for (token, expected) in [
+        (Some(editor.as_str()), StatusCode::OK),
+        (Some(viewer.as_str()), StatusCode::FORBIDDEN),
+        (Some(stranger.as_str()), StatusCode::NOT_FOUND),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let status = answer_to(&app, "GET", &path, token, None).await;
+        assert_eq!(status.status, expected, "{}", status.text());
+    }
+}
+
+#[tokio::test]
+async fn test_publishing_without_auth_is_refused() {
+    let (app, _) = setup_app().await;
+    let request = json!({"address": "harbour", "draft_updated_at": "2026-12-31T00:00:00Z"});
+    let path = format!("/api/v1/projects/{}/twin-page", Uuid::now_v7());
+    let refused = answer_to(&app, "PUT", &path, None, Some(request)).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_publishing_refuses_what_a_visitor_may_not_have() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let other_project = TwinProject::seeded(&app).await;
+    let private = dataset_of_carol(&app, "private").await;
+    let service = |url: &str| json!({"kind": "service", "type": "xyz", "url": url});
+    let with_logo = |logo: Value| {
+        let mut draft = twin_page_with(&[]);
+        draft["logo"] = logo;
+        draft
+    };
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    let large = [PNG, &vec![0; 1024 * 1024]].concat();
+    let refused_drafts = [
+        (
+            twin_page_with(&[json!({"kind": "dataset", "dataset_id": private})]),
+            "private or deleted: Entry 0",
+        ),
+        (
+            twin_page_with(&[json!({"kind": "dataset", "dataset_id": Uuid::now_v7()})]),
+            "private or deleted: Entry 0",
+        ),
+        (
+            twin_page_with(&[service(
+                "https://tiles.example.com/{z}/{x}/{y}?tile_key=abc",
+            )]),
+            "access key",
+        ),
+        (
+            twin_page_with(&[service("https://tiles.example.com/{z}/{x}/{y}?key=abc")]),
+            "access key",
+        ),
+        (
+            twin_page_with(&[service("https://tiles.example.com/{z}/{x}/{y}?apikey=abc")]),
+            "access key",
+        ),
+        (
+            twin_page_with(&[service(&format!("https://{OWN_HOST}/{{z}}/{{x}}/{{y}}"))]),
+            "this server",
+        ),
+        (
+            with_logo(project.upload(&app, "logo.svg", svg).await),
+            "PNG, JPEG or WebP",
+        ),
+        (
+            with_logo(project.upload(&app, "logo.png", &large).await),
+            "1 MB",
+        ),
+        (
+            with_logo(other_project.upload(&app, "logo.png", PNG).await),
+            "not a file of this project",
+        ),
+    ];
+    for (draft, reason) in refused_drafts {
+        let refused = project.publish(&app, &draft).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{draft}");
+        assert!(refused.text().contains(reason), "{}", refused.text());
+        let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
+        assert_eq!(page.status, StatusCode::NOT_FOUND, "{draft}");
+    }
+}
+
+#[tokio::test]
+async fn test_publishing_refuses_a_draft_changed_after_the_check() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let checked = project.save_draft(&app, &twin_page_with(&[])).await;
+    project.save_draft(&app, &twin_page_with(&[])).await;
+    let request = json!({"address": project.address, "draft_updated_at": checked});
+    let refused = answer_to(
+        &app,
+        "PUT",
+        &project.page_path(),
+        Some(&project.owner),
+        Some(request),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text());
+}
+
+#[tokio::test]
+async fn test_an_address_stays_with_its_project() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let mut other_project = TwinProject::seeded(&app).await;
+    other_project.address = project.address.clone();
+    let draft = twin_page_with(&[]);
+    assert_eq!(project.publish(&app, &draft).await.status, StatusCode::OK);
+    let taken = other_project.publish(&app, &draft).await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.text());
+
+    let owner = Some(project.owner.as_str());
+    let down = answer_to(&app, "DELETE", &project.page_path(), owner, None).await;
+    assert_eq!(down.status, StatusCode::NO_CONTENT);
+    let taken = other_project.publish(&app, &draft).await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.text());
+
+    let draft_updated_at = project.save_draft(&app, &draft).await;
+    for (address, expected) in [
+        ("another-address", StatusCode::CONFLICT),
+        ("ab", StatusCode::BAD_REQUEST),
+        ("Harbour", StatusCode::BAD_REQUEST),
+        ("har/bour", StatusCode::BAD_REQUEST),
+    ] {
+        let request = json!({"address": address, "draft_updated_at": draft_updated_at});
+        let refused = answer_to(&app, "PUT", &project.page_path(), owner, Some(request)).await;
+        assert_eq!(refused.status, expected, "{address}: {}", refused.text());
+    }
+
+    let status = answer_to(&app, "GET", &project.page_path(), owner, None).await;
+    assert_eq!(
+        status.json(),
+        json!({"address": project.address, "published_at": null})
+    );
+    assert_eq!(project.publish(&app, &draft).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_private_and_deleted_datasets_leave_a_published_page() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let open = dataset_of_carol(&app, "public").await;
+    let deleted = dataset_of_carol(&app, "public").await;
+    let mut draft = twin_page_with(&[
+        json!({"kind": "dataset", "dataset_id": open}),
+        json!({"kind": "dataset", "dataset_id": deleted}),
+    ]);
+    let entry_ids: Vec<Value> = draft["catalogue"][0]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].clone())
+        .collect();
+    draft["start"] = json!({"renderer": "maplibre", "basemap": "liberty", "entries": entry_ids,
+        "camera": {"lng": 1.0, "lat": 2.0, "height": 3.0, "heading": 0.0, "pitch": -90.0, "roll": 0.0}});
+    let published = project.publish(&app, &draft).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+
+    let owner = Some(project.owner.as_str());
+    let path = format!("/api/v1/datasets/{deleted}");
+    let gone = answer_to(&app, "DELETE", &path, owner, None).await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.text());
+    let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
+    assert_eq!(page.json()["start"]["entries"], json!([entry_ids[0]]));
+
+    let body = json!({"visibility": "private"});
+    let path = format!("/api/v1/datasets/{open}");
+    let hidden = answer_to(&app, "PATCH", &path, owner, Some(body)).await;
+    assert_eq!(hidden.status, StatusCode::OK, "{}", hidden.text());
+    for token in [None, owner] {
+        let page = answer_to(&app, "GET", &project.public_path(), token, None).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(!page.text().contains("Entry"), "{}", page.text());
+        assert!(!page.text().contains(&open.to_string()), "{}", page.text());
+        assert_eq!(page.json()["start"]["entries"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn test_only_files_named_in_a_published_page_are_open() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let other_project = TwinProject::seeded(&app).await;
+    let mut draft = twin_page_with(&[]);
+    draft["logo"] = project.upload(&app, "logo.png", PNG).await;
+    let unnamed = project.upload(&app, "plan.png", PNG).await;
+    let of_other_project = other_project.upload(&app, "logo.png", PNG).await;
+    assert_eq!(project.publish(&app, &draft).await.status, StatusCode::OK);
+
+    for file in [&unnamed, &of_other_project] {
+        let answer = answer_to(&app, "GET", &project.file_path(file), None, None).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text());
+    }
+
+    let owner = Some(project.owner.as_str());
+    let down = answer_to(&app, "DELETE", &project.page_path(), owner, None).await;
+    assert_eq!(down.status, StatusCode::NO_CONTENT);
+    for path in [project.public_path(), project.file_path(&draft["logo"])] {
+        let answer = answer_to(&app, "GET", &path, None, None).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text());
+    }
+}
+
+#[tokio::test]
+async fn test_a_deleted_project_has_no_public_page() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let published = project.publish(&app, &twin_page_with(&[])).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+    let path = format!("/api/v1/projects/{}", project.id);
+    let deleted = answer_to(&app, "DELETE", &path, Some(&project.owner), None).await;
+    assert!(deleted.status.is_success(), "{}", deleted.text());
+    let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_dataset_contents_are_counted_for_its_admin_only() {
+    let app = setup_app_authed().await;
+    let carol = token_for_user("carol", Role::Editor);
+    let dataset = dataset_of_carol(&app, "public").await;
+    let mut branch_ids = Vec::new();
+    for name in ["main", "draft"] {
+        let (status, branch) = request_as(
+            &app,
+            "POST",
+            &format!("/api/v1/datasets/{dataset}/branches"),
+            Some(&carol),
+            Some(json!({"name": name, "created_by": "carol"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{branch}");
+        branch_ids.push(branch["id"].as_str().unwrap().to_string());
+    }
+    let feature_id = Uuid::now_v7();
+    for (branch_id, properties) in branch_ids
+        .iter()
+        .zip([json!({"owner": "a"}), json!({"owner": "b", "price": 1})])
+    {
+        let operation = json!({"type": "insert", "feature_id": feature_id,
+            "geometry_wkb_hex": point_wkb(1.0, 1.0), "properties": properties});
+        let (status, body) = request_as(
+            &app,
+            "POST",
+            &format!("/api/v1/branches/{branch_id}/commit"),
+            Some(&carol),
+            Some(json!({"message": "m", "author": "carol", "operations": [operation]})),
+        )
+        .await;
+        assert!(status.is_success(), "{body}");
+    }
+    let uploads = [
+        format!("/api/v1/datasets/{dataset}/attachments"),
+        format!(
+            "/api/v1/branches/{}/features/{feature_id}/attachments",
+            branch_ids[0]
+        ),
+    ];
+    for path in uploads {
+        let body = Some(upload_body("a.txt", "a"));
+        let (status, uploaded) = request_as(&app, "POST", &path, Some(&carol), body).await;
+        assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    }
+
+    let path = format!("/api/v1/datasets/{dataset}/contents");
+    let counted = answer_to(&app, "GET", &path, Some(&carol), None).await;
+    assert_eq!(
+        counted.json(),
+        json!({"branches": 2, "versions": 2, "attachments": 2, "columns": 2})
+    );
+    let stranger = token_for_user("stranger", Role::Editor);
+    for token in [None, Some(stranger.as_str())] {
+        let refused = answer_to(&app, "GET", &path, token, None).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    }
+}
+
 // ─── Invitation email ───────────────────────────────────────────────
 
 /// A one-message SMTP server, speaking the least of the protocol lettre needs.

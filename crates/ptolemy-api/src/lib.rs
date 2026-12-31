@@ -32,6 +32,7 @@ pub mod review;
 pub mod routes;
 pub mod sync;
 pub mod topology_rules;
+pub mod twin_page;
 pub mod verticals;
 pub mod visibility;
 pub mod webhook;
@@ -148,6 +149,7 @@ pub fn app_with_config(
         .nest("/api/v1", rbac::rbac_routes())
         .nest("/api/v1", workspace::workspace_routes())
         .nest("/api/v1", project_state::project_state_routes())
+        .nest("/api/v1", twin_page::twin_page_routes())
         .nest("/api/v1", real_estate::real_estate_routes())
         .nest("/api/v1", verticals::vertical_routes())
         .nest("/api/v1", compaction::compaction_routes())

@@ -188,6 +188,21 @@ enum Commands {
         #[command(subcommand)]
         cmd: ApiKeyCmd,
     },
+
+    #[command(about = "Public pages of projects")]
+    TwinPage {
+        #[command(subcommand)]
+        cmd: TwinPageCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TwinPageCmd {
+    #[command(about = "Take a public page down")]
+    Remove {
+        #[arg(help = "The part of the page's address after /twin/")]
+        address: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -316,6 +331,13 @@ async fn main() -> anyhow::Result<()> {
         Commands::Migrate => {
             store.migrate().await?;
             println!("Migrations applied successfully.");
+        }
+
+        Commands::TwinPage {
+            cmd: TwinPageCmd::Remove { address },
+        } => {
+            store.remove_twin_page(&address).await?;
+            println!("The page {address} was taken down.");
         }
 
         Commands::Dataset { cmd } => match cmd {

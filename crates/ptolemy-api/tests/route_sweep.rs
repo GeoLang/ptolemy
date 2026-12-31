@@ -333,6 +333,10 @@ const BODY: &[(&str, &str)] = &[
         r#"{"role":"editor","expires_at":"2100-01-01T00:00:00Z"}"#,
     ),
     (
+        "PUT /api/v1/projects/{project_id}/twin-page",
+        r#"{"address":"sweep","draft_updated_at":"2100-01-01T00:00:00Z"}"#,
+    ),
+    (
         "PUT /api/v1/projects/{project_id}/members/{user_id}",
         r#"{"role":"editor"}"#,
     ),

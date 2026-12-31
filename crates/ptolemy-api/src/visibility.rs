@@ -61,13 +61,14 @@ const CHECKED_QUERY_PARAMETERS: [&str; 4] =
     ["branch", "branch_id", "dataset_id", "since_changeset"];
 
 /// Routes whose ids name no dataset content, or whose handler checks access.
-const UNCHECKED_ROUTES: [&str; 7] = [
+const UNCHECKED_ROUTES: [&str; 8] = [
     "/arcgis/rest/services/",
     "/api/v1/checks/",
     "/api/v1/crs/",
     "/api/v1/projects/",
     "/api/v1/tiles/tileMatrixSets/",
     "/api/v1/topology-rules/",
+    "/api/v1/twin-pages/",
     "/api/v1/workspaces/",
 ];
 
