@@ -510,8 +510,8 @@ project state key `twin` and draws the published copy at `/twin/{address}`.
   a private or deleted dataset, a logo that is not a PNG, JPEG or WebP file of the
   project of up to 1 MB, over 500 entries, 5 levels of folders or 1 MB, or a
   service address that is not `https`, has a password or is on the host of the
-  request. A text with a parameter whose name ends in `key` or `token` is refused
-  too. With auth off it answers `401`.
+  request. A text with a parameter whose name ends in `key`, `token`, `sig`,
+  `signature`, `secret` or `password` is refused too. With auth off it answers `401`.
 - `GET` leaves out the entries of datasets that are private or deleted now. Both
   open answers are cached for 60 seconds.
 - `GET /api/v1/datasets/{id}/contents` counts the branches, versions, attachments

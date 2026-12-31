@@ -11,6 +11,8 @@ use uuid::Uuid;
 const MOST_CONTENT_BYTES: usize = 1024 * 1024;
 const MOST_ENTRIES: usize = 500;
 const MOST_FOLDER_LEVELS: usize = 5;
+// azure signs addresses with sig, amazon and google with a parameter that ends in signature
+const KEY_ENDINGS: [&str; 6] = ["key", "token", "sig", "signature", "secret", "password"];
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -430,7 +432,7 @@ fn has_key_parameter(text: &str) -> bool {
         .filter_map(|parameter| parameter.split_once('='))
         .any(|(name, _)| {
             !name.contains(char::is_whitespace)
-                && (name.ends_with("key") || name.ends_with("token"))
+                && KEY_ENDINGS.iter().any(|ending| name.ends_with(ending))
         })
 }
 
@@ -681,6 +683,10 @@ mod tests {
             "https://a.example.com/{z}?%74oken=1",
             "https://a.example.com/{z}?map=a;token=1",
             "https://a.example.com/{z}#token=1",
+            "https://a.example.com/a.pmtiles?sv=2024&sig=1",
+            "https://a.example.com/a.pmtiles?X-Amz-Signature=1",
+            "https://a.example.com/{z}?client_secret=1",
+            "https://a.example.com/{z}?password=1",
         ] {
             assert!(service_problem(address).contains("access key"), "{address}");
         }
