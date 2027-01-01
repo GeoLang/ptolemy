@@ -513,6 +513,10 @@ project state key `twin` and draws the published copy at `/twin/{address}`.
   service or portal address that is not `https`, has a password or is on the host of the
   request. A text with a parameter whose name ends in `key`, `token`, `sig`,
   `signature`, `secret` or `password` is refused too. With auth off it answers `401`.
+- `stories` is a list of `{id, title, steps}`, and a step has `id`, `title`, `text`,
+  `renderer`, `camera`, `entries` and optional `notes`. `PUT` answers `400` for a story or
+  step without a title, a story without steps, and a step whose `entries` name an unknown
+  entry, a portal or a PDF file. The `notes` are left out of the published copy.
 - The format of a file is read from its first 1,024 bytes, never from its name or the
   type it was uploaded with. Text that starts with `<`, such as HTML or SVG, and text
   with null bytes, such as UTF-16, is no CSV. The type and the extension of a download
@@ -520,7 +524,8 @@ project state key `twin` and draws the published copy at `/twin/{address}`.
 - `PUT` deletes the project's attachments with `"twin_page": true` in their `metadata`
   that the page does not name, bytes included. Those uploaded less than ten minutes
   before the draft was saved are kept until the next publishing.
-- `GET` leaves out the entries of datasets that are private or deleted now. Both
+- `GET` leaves out the entries of datasets that are private or deleted now, in the
+  catalogue, the start view and the stories. Both
   open answers are cached for 60 seconds.
 - `GET /api/v1/datasets/{id}/contents` counts the branches, versions, attachments
   and columns that a public dataset opens, for administrators of the dataset.

@@ -21,6 +21,8 @@ All notable changes to this project will be documented in this file.
 - 2026-12-31: public pages accept entries of the kind `file`, a GeoJSON, CSV or PDF
   attachment of the project. Everyone downloads it from
   `GET /api/v1/twin-pages/{address}/files/{file_id}` while the published page names it.
+- 2026-12-31: public pages accept `stories`. Each step has a title, a text, a view and the
+  catalogue entries that are on. Speaker notes of the draft are left out of the published copy.
 
 ## [0.6.0] - 2026-12-30
 

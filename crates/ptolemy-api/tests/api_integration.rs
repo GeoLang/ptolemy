@@ -18035,6 +18035,12 @@ fn twin_page_with(sources: &[Value]) -> Value {
         {"id": Uuid::now_v7(), "name": "Plans", "description": "", "children": entries}]})
 }
 
+fn story_with(entries: &[Value]) -> Value {
+    json!({"id": Uuid::now_v7(), "title": "The harbour", "steps": [
+        {"id": Uuid::now_v7(), "title": "The quay", "text": "Built in 1900", "renderer": "maplibre", "entries": entries,
+            "camera": {"lng": 1.0, "lat": 2.0, "height": 3.0, "heading": 0.0, "pitch": -90.0, "roll": 0.0}}]})
+}
+
 struct TwinProject {
     id: Uuid,
     owner: String,
@@ -18168,6 +18174,25 @@ async fn test_published_page_is_read_without_an_account() {
 }
 
 #[tokio::test]
+async fn test_speaker_notes_stay_in_the_draft() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let mut without_notes = twin_page_with(&[json!({"kind": "live_raster", "layer": "relief"})]);
+    let entry_id = without_notes["catalogue"][0]["children"][0]["id"].clone();
+    without_notes["stories"] = json!([story_with(&[entry_id])]);
+    let mut draft = without_notes.clone();
+    draft["stories"][0]["steps"][0]["notes"] = json!("Greet the mayor");
+    let published = project.publish(&app, &draft).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+
+    let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
+    assert_eq!(page.json(), without_notes);
+    let path = state_path(project.id, "twin");
+    let (_, saved) = request_as(&app, "GET", &path, Some(&project.owner), None).await;
+    assert_eq!(saved["value"], draft);
+}
+
+#[tokio::test]
 async fn test_only_a_project_owner_publishes_or_takes_down() {
     let app = setup_app_authed().await;
     let project = TwinProject::seeded(&app).await;
@@ -18234,6 +18259,11 @@ async fn test_publishing_refuses_what_a_visitor_may_not_have() {
         draft["logo"] = logo;
         draft
     };
+    let with_step_entry = |id: Uuid| {
+        let mut draft = twin_page_with(&[]);
+        draft["stories"] = json!([story_with(&[json!(id)])]);
+        draft
+    };
     let with_file = |id: Value, format: &str| twin_page_with(&[file_source(&id, format)]);
     let html = b"<!doctype html><script>alert(1)</script>";
     let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
@@ -18296,6 +18326,10 @@ async fn test_publishing_refuses_what_a_visitor_may_not_have() {
         (
             with_file(project.upload(&app, "trees.geojson", html).await, "geojson"),
             "not a GeoJSON file",
+        ),
+        (
+            with_step_entry(Uuid::now_v7()),
+            "The harbour, The quay: The step has an entry that is not a layer of the catalogue",
         ),
     ];
     for (draft, reason) in refused_drafts {
@@ -18380,6 +18414,7 @@ async fn test_private_and_deleted_datasets_leave_a_published_page() {
         .collect();
     draft["start"] = json!({"renderer": "maplibre", "basemap": "liberty", "entries": entry_ids,
         "camera": {"lng": 1.0, "lat": 2.0, "height": 3.0, "heading": 0.0, "pitch": -90.0, "roll": 0.0}});
+    draft["stories"] = json!([story_with(&entry_ids)]);
     let published = project.publish(&app, &draft).await;
     assert_eq!(published.status, StatusCode::OK, "{}", published.text());
 
@@ -18389,6 +18424,8 @@ async fn test_private_and_deleted_datasets_leave_a_published_page() {
     assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.text());
     let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
     assert_eq!(page.json()["start"]["entries"], json!([entry_ids[0]]));
+    let step = "/stories/0/steps/0/entries";
+    assert_eq!(page.json().pointer(step), Some(&json!([entry_ids[0]])));
 
     let body = json!({"visibility": "private"});
     let path = format!("/api/v1/datasets/{open}");
@@ -18400,6 +18437,7 @@ async fn test_private_and_deleted_datasets_leave_a_published_page() {
         assert!(!page.text().contains("Entry"), "{}", page.text());
         assert!(!page.text().contains(&open.to_string()), "{}", page.text());
         assert_eq!(page.json()["start"]["entries"], json!([]));
+        assert_eq!(page.json().pointer(step), Some(&json!([])));
     }
 }
 

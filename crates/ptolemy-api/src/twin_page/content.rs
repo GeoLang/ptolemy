@@ -27,6 +27,8 @@ pub struct TwinPageContent {
     #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<StartView>,
     catalogue: Vec<CatalogueItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stories: Vec<Story>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +68,27 @@ struct Camera {
     heading: f64,
     pitch: f64,
     roll: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Story {
+    id: Uuid,
+    title: String,
+    steps: Vec<StoryStep>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoryStep {
+    id: Uuid,
+    title: String,
+    text: String,
+    #[serde(rename = "notes", default, skip_serializing)]
+    _speaker_notes: String,
+    renderer: Renderer,
+    camera: Camera,
+    entries: Vec<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -439,7 +462,40 @@ pub fn checked_content(draft: Value, own_host: &str) -> Result<TwinPageContent, 
     {
         return Err("The start view has an entry that is not in the catalogue.".into());
     }
+    let layer_ids: HashSet<Uuid> = entries
+        .iter()
+        .filter(|entry| entry.is_layer())
+        .map(|entry| entry.id)
+        .collect();
+    check_stories(&content.stories, &layer_ids)?;
     Ok(content)
+}
+
+fn check_stories(stories: &[Story], layer_ids: &HashSet<Uuid>) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for story in stories {
+        if story.title.trim().is_empty() {
+            return Err("A story has no title.".into());
+        }
+        if story.steps.is_empty() {
+            return Err(format!("{}: The story has no steps.", story.title));
+        }
+        if !ids.insert(story.id) || story.steps.iter().any(|step| !ids.insert(step.id)) {
+            return Err("Two stories or steps have the same id.".into());
+        }
+        for step in &story.steps {
+            if step.title.trim().is_empty() {
+                return Err(format!("{}: A step has no title.", story.title));
+            }
+            if step.entries.iter().any(|id| !layer_ids.contains(id)) {
+                return Err(format!(
+                    "{}, {}: The step has an entry that is not a layer of the catalogue.",
+                    story.title, step.title
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn text_with_key(value: &Value) -> Option<&str> {
@@ -542,6 +598,9 @@ impl TwinPageContent {
         if let Some(start) = &mut self.start {
             start.entries.retain(|id| remaining.contains(id));
         }
+        for step in self.stories.iter_mut().flat_map(|story| &mut story.steps) {
+            step.entries.retain(|id| remaining.contains(id));
+        }
         self
     }
 }
@@ -566,6 +625,17 @@ impl Entry {
             | Source::Portal(_)
             | Source::File(_) => None,
         }
+    }
+
+    fn is_layer(&self) -> bool {
+        !matches!(
+            self.source,
+            Source::Portal(_)
+                | Source::File(FileSource {
+                    format: FileFormat::Pdf,
+                    ..
+                })
+        )
     }
 
     fn is_open(&self, public: &HashSet<Uuid>) -> bool {
@@ -654,6 +724,11 @@ mod tests {
         json!({"organisation": "City", "title": "Twin", "introduction": "", "catalogue": catalogue})
     }
 
+    fn story(entries: Value) -> Value {
+        json!({"id": Uuid::now_v7(), "title": "Harbour", "steps": [{"id": Uuid::now_v7(), "title": "The quay", "text": "**Built** in 1900", "renderer": "cesium",
+            "camera": {"lng": 1.0, "lat": 2.0, "height": 3.0, "heading": 0.0, "pitch": -90.0, "roll": 0.0}, "entries": entries}]})
+    }
+
     fn address_problems(address: &str) -> [String; 2] {
         [
             json!({"kind": "service", "type": "xyz", "url": address}),
@@ -704,6 +779,7 @@ mod tests {
             {"id": Uuid::now_v7(), "name": "More", "description": "", "children": others},
         ]));
         draft["logo"] = json!(DATASET);
+        draft["stories"] = json!([story(json!([ENTRY]))]);
         draft["start"] = json!({"renderer": "maplibre", "basemap": "liberty", "entries": [ENTRY],
             "camera": {"lng": 1.0, "lat": 2.0, "height": 3.0, "heading": 0.0, "pitch": -90.0, "roll": 0.0}});
 
@@ -835,12 +911,79 @@ mod tests {
     }
 
     #[test]
-    fn closed_datasets_leave_the_catalogue_and_the_start_view() {
+    fn speaker_notes_are_not_published() {
+        let mut draft = page(json!([]));
+        draft["stories"] = json!([story(json!([]))]);
+        let without_notes = draft.clone();
+        draft["stories"][0]["steps"][0]["notes"] = json!("Pause here");
+        let content = checked_content(draft, OWN_HOST).unwrap();
+        assert_eq!(serde_json::to_value(content).unwrap(), without_notes);
+    }
+
+    #[test]
+    fn stories_are_checked() {
+        let portal =
+            json!({"kind": "portal", "type": "ckan", "url": "https://a.example.com", "query": ""});
+        let file = |format: &str| json!({"kind": "file", "file_id": DATASET, "format": format});
+        type Change = fn(&mut Value);
+        let problem = |source: Value, change: Change| {
+            let mut draft = page(json!([entry(source)]));
+            draft["stories"] = json!([story(json!([ENTRY]))]);
+            change(&mut draft["stories"]);
+            checked_content(draft, OWN_HOST).err()
+        };
+        assert_eq!(problem(file("csv"), |_| ()), None);
+        for source in [portal, file("pdf")] {
+            let found = problem(source, |_| ()).unwrap();
+            assert!(found.contains("not a layer of the catalogue"), "{found}");
+        }
+
+        let changes: [(Change, &str); 9] = [
+            (
+                |stories| stories[0]["steps"][0]["entries"] = json!([ENTRY, Uuid::now_v7()]),
+                "Harbour, The quay: The step has an entry that is not a layer",
+            ),
+            (
+                |stories| stories[0]["title"] = json!(" "),
+                "story has no title",
+            ),
+            (
+                |stories| stories[0]["steps"][0]["title"] = json!(""),
+                "step has no title",
+            ),
+            (|stories| stories[0]["steps"] = json!([]), "has no steps"),
+            (
+                |stories| stories[0]["steps"][0]["id"] = stories[0]["id"].clone(),
+                "same id",
+            ),
+            (|stories| stories[0]["notes"] = json!("a"), "`notes`"),
+            (
+                |stories| stories[0]["steps"][0]["speaker_notes"] = json!("a"),
+                "`speaker_notes`",
+            ),
+            (
+                |stories| stories[0]["steps"][0]["camera"]["zoom"] = json!(1),
+                "`zoom`",
+            ),
+            (
+                |stories| stories[0]["steps"][0]["text"] = json!("https://a.example.com/?token=1"),
+                "access key",
+            ),
+        ];
+        for (change, expected) in changes {
+            let found = problem(file("csv"), change).unwrap();
+            assert!(found.contains(expected), "{expected}: {found}");
+        }
+    }
+
+    #[test]
+    fn closed_datasets_leave_the_catalogue_the_start_view_and_the_stories() {
         let mut draft = page(json!([
             {"id": Uuid::now_v7(), "name": "Plans", "description": "", "children": [entry(json!({"kind": "dataset", "dataset_id": DATASET}))]},
         ]));
         draft["start"] = json!({"renderer": "maplibre", "basemap": "liberty", "entries": [ENTRY],
             "camera": {"lng": 1, "lat": 2, "height": 3, "heading": 0, "pitch": -90, "roll": 0}});
+        draft["stories"] = json!([story(json!([ENTRY]))]);
         let content = checked_content(draft, OWN_HOST).unwrap();
         assert_eq!(
             content.names_of_closed_datasets(&HashSet::new()),
@@ -850,6 +993,8 @@ mod tests {
         let left = serde_json::to_value(content.without_closed_datasets(&HashSet::new())).unwrap();
         assert_eq!(left["catalogue"][0]["children"], json!([]));
         assert_eq!(left["start"]["entries"], json!([]));
+        assert_eq!(left["stories"][0]["steps"][0]["entries"], json!([]));
+        assert!(!left.to_string().contains(ENTRY));
         assert!(!left.to_string().contains("Parcels"));
     }
 }
