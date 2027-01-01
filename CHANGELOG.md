@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
   table.
 - 2026-12-31: `GET /api/v1/datasets/{id}/contents` counts the branches, versions,
   attachments and columns of a dataset, for its administrators.
+- 2026-12-31: public pages accept entries of the kind `portal`, with the address
+  rules of services.
 
 ## [0.6.0] - 2026-12-30
 

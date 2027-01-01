@@ -114,6 +114,7 @@ enum Source {
     Asset(AssetSource),
     LiveRaster(LiveRasterSource),
     Service(ServiceSource),
+    Portal(PortalSource),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -151,6 +152,24 @@ enum ServiceSource {
     Xyz(ServiceAddress),
     Pmtiles(ServiceAddress),
     Arcgis(ServiceAddress),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortalSource {
+    r#type: PortalType,
+    url: String,
+    query: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PortalType {
+    Ckan,
+    Socrata,
+    Csw,
+    Arcgis,
+    MapService,
 }
 
 type Bounds = [f64; 4];
@@ -521,7 +540,9 @@ impl Entry {
     fn dataset_id(&self) -> Option<Uuid> {
         match &self.source {
             Source::Dataset(source) => Some(source.dataset_id),
-            Source::Asset(_) | Source::LiveRaster(_) | Source::Service(_) => None,
+            Source::Asset(_) | Source::LiveRaster(_) | Source::Service(_) | Source::Portal(_) => {
+                None
+            }
         }
     }
 
@@ -541,6 +562,7 @@ impl Entry {
         match &self.source {
             Source::Dataset(_) | Source::Asset(_) => Ok(()),
             Source::LiveRaster(LiveRasterSource { layer }) => check_layer_name(layer),
+            Source::Portal(source) => check_service_address(&source.url, own_host),
             Source::Service(ServiceSource::Wms(source) | ServiceSource::Wfs(source)) => {
                 check_layer_name(&source.layer)?;
                 check_service_address(&source.url, own_host)
@@ -610,9 +632,12 @@ mod tests {
         json!({"organisation": "City", "title": "Twin", "introduction": "", "catalogue": catalogue})
     }
 
-    fn service_problem(address: &str) -> String {
-        let source = json!({"kind": "service", "type": "xyz", "url": address});
-        checked_content(page(json!([entry(source)])), OWN_HOST).unwrap_err()
+    fn address_problems(address: &str) -> [String; 2] {
+        [
+            json!({"kind": "service", "type": "xyz", "url": address}),
+            json!({"kind": "portal", "type": "ckan", "url": address, "query": ""}),
+        ]
+        .map(|source| checked_content(page(json!([entry(source)])), OWN_HOST).unwrap_err())
     }
 
     #[test]
@@ -635,6 +660,11 @@ mod tests {
             json!({"kind": "service", "type": "wmts", "url": "https://a.example.com/{z}/{x}/{y}.png", "tile_zooms": {"lowest": 0.0, "highest": 18.0}}),
             json!({"kind": "asset", "asset_id": DATASET, "form": "tiles3d"}),
             json!({"kind": "live_raster", "layer": "hillshade"}),
+            json!({"kind": "portal", "type": "ckan", "url": "https://data.example.com", "query": "trees"}),
+            json!({"kind": "portal", "type": "socrata", "url": "https://data.example.com", "query": ""}),
+            json!({"kind": "portal", "type": "csw", "url": "https://a.example.com/csw", "query": ""}),
+            json!({"kind": "portal", "type": "arcgis", "url": "https://city.example.com/portal", "query": "owner:city"}),
+            json!({"kind": "portal", "type": "map_service", "url": "https://a.example.com/wms?map=1", "query": ""}),
         ];
         let others: Vec<Value> = services
             .into_iter()
@@ -688,18 +718,22 @@ mod tests {
             "https://a.example.com/{z}?client_secret=1",
             "https://a.example.com/{z}?password=1",
         ] {
-            assert!(service_problem(address).contains("access key"), "{address}");
+            for problem in address_problems(address) {
+                assert!(problem.contains("access key"), "{address}: {problem}");
+            }
         }
         let mut draft = page(json!([entry(json!({"kind": "live_raster", "layer": "x"}))]));
         draft["catalogue"][0]["description"] = json!("see https://a.example.com/?tile_key=1");
         assert!(checked_content(draft, OWN_HOST).is_err());
+        let portal = json!({"kind": "portal", "type": "ckan", "url": "https://a.example.com", "query": "?apikey=1"});
+        assert!(checked_content(page(json!([entry(portal)])), OWN_HOST).is_err());
         assert!(!has_key_parameter(
             "Is it open? Yes, the token = free & keyless=1"
         ));
     }
 
     #[test]
-    fn service_addresses_are_checked() {
+    fn service_and_portal_addresses_are_checked() {
         for (address, problem) in [
             ("http://a.example.com/{z}", "https"),
             ("https://me:secret@a.example.com/{z}", "user name"),
@@ -707,8 +741,9 @@ mod tests {
             ("https://maps.example.org.:8443/{z}", "this server"),
             ("/api/v1/datasets", "web address"),
         ] {
-            let found = service_problem(address);
-            assert!(found.contains(problem), "{address}: {found}");
+            for found in address_problems(address) {
+                assert!(found.contains(problem), "{address}: {found}");
+            }
         }
     }
 
@@ -718,6 +753,8 @@ mod tests {
             json!({"kind": "dataset", "dataset_id": DATASET, "url": "x"}),
             json!({"kind": "service", "type": "wms", "url": "https://a.example.com", "layer": "a", "tile_key": "x"}),
             json!({"kind": "file", "file_id": DATASET}),
+            json!({"kind": "portal", "type": "opendatasoft", "url": "https://a.example.com", "query": ""}),
+            json!({"kind": "portal", "type": "ckan", "url": "https://a.example.com", "query": "", "token": "x"}),
         ];
         for source in sources {
             assert!(checked_content(page(json!([entry(source)])), OWN_HOST).is_err());
