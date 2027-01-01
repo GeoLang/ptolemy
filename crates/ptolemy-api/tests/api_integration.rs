@@ -18118,6 +18118,12 @@ async fn dataset_of_carol(app: &axum::Router, visibility: &str) -> Uuid {
 }
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and the rest";
+const CSV: &[u8] = b"name,longitude,latitude\noak,-79.4,43.6\n";
+const PDF: &[u8] = b"%PDF-1.7\n\0 and the rest";
+
+fn file_source(id: &Value, format: &str) -> Value {
+    json!({"kind": "file", "file_id": id, "format": format})
+}
 
 #[tokio::test]
 async fn test_published_page_is_read_without_an_account() {
@@ -18218,6 +18224,8 @@ async fn test_publishing_refuses_what_a_visitor_may_not_have() {
         draft["logo"] = logo;
         draft
     };
+    let with_file = |id: Value, format: &str| twin_page_with(&[file_source(&id, format)]);
+    let html = b"<!doctype html><script>alert(1)</script>";
     let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
     let large = [PNG, &vec![0; 1024 * 1024]].concat();
     let refused_drafts = [
@@ -18258,6 +18266,26 @@ async fn test_publishing_refuses_what_a_visitor_may_not_have() {
         (
             with_logo(other_project.upload(&app, "logo.png", PNG).await),
             "not a file of this project",
+        ),
+        (
+            with_file(other_project.upload(&app, "trees.csv", CSV).await, "csv"),
+            "Entry 0: The file is not a file of this project",
+        ),
+        (
+            with_file(project.upload(&app, "trees.csv", svg).await, "csv"),
+            "Entry 0: The file is not a CSV file",
+        ),
+        (
+            with_file(project.upload(&app, "plan.pdf", html).await, "pdf"),
+            "not a PDF file",
+        ),
+        (
+            with_file(project.upload(&app, "plan.pdf", CSV).await, "pdf"),
+            "not a PDF file",
+        ),
+        (
+            with_file(project.upload(&app, "trees.geojson", html).await, "geojson"),
+            "not a GeoJSON file",
         ),
     ];
     for (draft, reason) in refused_drafts {
@@ -18388,6 +18416,83 @@ async fn test_only_files_named_in_a_published_page_are_open() {
         let answer = answer_to(&app, "GET", &path, None, None).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text());
     }
+}
+
+#[tokio::test]
+async fn test_files_of_entries_are_downloads_with_the_type_of_their_bytes() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let geojson = br#"{"type": "FeatureCollection", "features": []}"#;
+    let files = [
+        ("trees.html", CSV, "csv", "text/csv", "trees.csv"),
+        ("plan", PDF, "pdf", "application/pdf", "plan.pdf"),
+        (
+            "drawing.geojson",
+            geojson,
+            "geojson",
+            "application/geo+json",
+            "drawing.geojson",
+        ),
+    ];
+    let mut sources = Vec::new();
+    for (name, bytes, format, ..) in files {
+        sources.push(file_source(
+            &project.upload(&app, name, bytes).await,
+            format,
+        ));
+    }
+    let draft = twin_page_with(&sources);
+    let published = project.publish(&app, &draft).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+    let page = answer_to(&app, "GET", &project.public_path(), None, None).await;
+    assert_eq!(page.json(), draft);
+
+    for (source, (_, bytes, _, content_type, download_name)) in sources.iter().zip(files) {
+        let path = project.file_path(&source["file_id"]);
+        let file = answer_to(&app, "GET", &path, None, None).await;
+        assert_eq!(file.status, StatusCode::OK, "{}", file.text());
+        assert_eq!(file.body, bytes);
+        assert_eq!(file.headers["content-type"], content_type);
+        assert_eq!(file.headers["x-content-type-options"], "nosniff");
+        assert_eq!(file.headers["cache-control"], "public, max-age=60");
+        assert_eq!(
+            file.headers["content-disposition"],
+            format!("attachment; filename*=UTF-8''{download_name}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_a_file_is_open_while_the_published_page_names_it() {
+    let app = setup_app_authed().await;
+    let project = TwinProject::seeded(&app).await;
+    let first = project.upload(&app, "trees.csv", CSV).await;
+    let second = project.upload(&app, "trees.csv", CSV).await;
+    let status_of = async |file: &Value| {
+        answer_to(&app, "GET", &project.file_path(file), None, None)
+            .await
+            .status
+    };
+
+    let draft = twin_page_with(&[file_source(&first, "csv")]);
+    project.save_draft(&app, &draft).await;
+    assert_eq!(status_of(&first).await, StatusCode::NOT_FOUND);
+    assert_eq!(project.publish(&app, &draft).await.status, StatusCode::OK);
+    assert_eq!(status_of(&first).await, StatusCode::OK);
+
+    let replaced = twin_page_with(&[file_source(&second, "csv")]);
+    project.save_draft(&app, &replaced).await;
+    assert_eq!(status_of(&first).await, StatusCode::OK);
+    assert_eq!(status_of(&second).await, StatusCode::NOT_FOUND);
+    let published = project.publish(&app, &replaced).await;
+    assert_eq!(published.status, StatusCode::OK);
+    assert_eq!(status_of(&first).await, StatusCode::NOT_FOUND);
+    assert_eq!(status_of(&second).await, StatusCode::OK);
+
+    let owner = Some(project.owner.as_str());
+    let down = answer_to(&app, "DELETE", &project.page_path(), owner, None).await;
+    assert_eq!(down.status, StatusCode::NO_CONTENT);
+    assert_eq!(status_of(&second).await, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

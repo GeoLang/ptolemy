@@ -8,6 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::file_format::FileFormat;
+
 const MOST_CONTENT_BYTES: usize = 1024 * 1024;
 const MOST_ENTRIES: usize = 500;
 const MOST_FOLDER_LEVELS: usize = 5;
@@ -115,6 +117,7 @@ enum Source {
     LiveRaster(LiveRasterSource),
     Service(ServiceSource),
     Portal(PortalSource),
+    File(FileSource),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -170,6 +173,13 @@ enum PortalType {
     Csw,
     Arcgis,
     MapService,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSource {
+    pub file_id: Uuid,
+    pub format: FileFormat,
 }
 
 type Bounds = [f64; 4];
@@ -508,6 +518,16 @@ impl TwinPageContent {
             .collect()
     }
 
+    pub fn files(&self) -> Vec<(&str, FileSource)> {
+        self.entries()
+            .into_iter()
+            .filter_map(|entry| match entry.source {
+                Source::File(source) => Some((entry.name.as_str(), source)),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn names_of_closed_datasets(&self, public: &HashSet<Uuid>) -> Vec<&str> {
         self.entries()
             .into_iter()
@@ -540,9 +560,11 @@ impl Entry {
     fn dataset_id(&self) -> Option<Uuid> {
         match &self.source {
             Source::Dataset(source) => Some(source.dataset_id),
-            Source::Asset(_) | Source::LiveRaster(_) | Source::Service(_) | Source::Portal(_) => {
-                None
-            }
+            Source::Asset(_)
+            | Source::LiveRaster(_)
+            | Source::Service(_)
+            | Source::Portal(_)
+            | Source::File(_) => None,
         }
     }
 
@@ -560,7 +582,7 @@ impl Entry {
             return Err("The opacity is not between 0 and 1.".into());
         }
         match &self.source {
-            Source::Dataset(_) | Source::Asset(_) => Ok(()),
+            Source::Dataset(_) | Source::Asset(_) | Source::File(_) => Ok(()),
             Source::LiveRaster(LiveRasterSource { layer }) => check_layer_name(layer),
             Source::Portal(source) => check_service_address(&source.url, own_host),
             Source::Service(ServiceSource::Wms(source) | ServiceSource::Wfs(source)) => {
@@ -665,6 +687,9 @@ mod tests {
             json!({"kind": "portal", "type": "csw", "url": "https://a.example.com/csw", "query": ""}),
             json!({"kind": "portal", "type": "arcgis", "url": "https://city.example.com/portal", "query": "owner:city"}),
             json!({"kind": "portal", "type": "map_service", "url": "https://a.example.com/wms?map=1", "query": ""}),
+            json!({"kind": "file", "file_id": DATASET, "format": "geojson"}),
+            json!({"kind": "file", "file_id": DATASET, "format": "csv"}),
+            json!({"kind": "file", "file_id": DATASET, "format": "pdf"}),
         ];
         let others: Vec<Value> = services
             .into_iter()
@@ -753,6 +778,8 @@ mod tests {
             json!({"kind": "dataset", "dataset_id": DATASET, "url": "x"}),
             json!({"kind": "service", "type": "wms", "url": "https://a.example.com", "layer": "a", "tile_key": "x"}),
             json!({"kind": "file", "file_id": DATASET}),
+            json!({"kind": "file", "file_id": DATASET, "format": "html"}),
+            json!({"kind": "file", "file_id": DATASET, "format": "pdf", "url": "https://a.example.com"}),
             json!({"kind": "portal", "type": "opendatasoft", "url": "https://a.example.com", "query": ""}),
             json!({"kind": "portal", "type": "ckan", "url": "https://a.example.com", "query": "", "token": "x"}),
         ];

@@ -2,7 +2,7 @@
 // License, v. 3.0. If a copy of the AGPL was not distributed with this
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -134,6 +134,24 @@ impl PgStore {
             0 => Err(page_not_found()),
             _ => Ok(()),
         }
+    }
+
+    pub async fn project_attachment_starts(
+        &self,
+        project_id: Uuid,
+        ids: &[Uuid],
+        most_bytes: usize,
+    ) -> Result<HashMap<Uuid, Vec<u8>>, StoreError> {
+        let starts: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, substring(data FROM 1 FOR $3) FROM attachments
+             WHERE project_id = $1 AND id = ANY($2) AND deleted_at IS NULL",
+        )
+        .bind(project_id)
+        .bind(ids)
+        .bind(most_bytes as i32)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(starts.into_iter().collect())
     }
 
     pub async fn public_datasets(&self, ids: &[Uuid]) -> Result<HashSet<Uuid>, StoreError> {

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://gnu.org/licenses/agpl-3.0.html.
 
 mod content;
+mod file_format;
 
 use axum::{
     Json, Router,
@@ -18,7 +19,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{AppState, auth::Actor, workspace::require_project_role};
-use content::{TwinPageContent, checked_content};
+use content::{FileSource, TwinPageContent, checked_content};
+use file_format::{FORMAT_BYTES, FileFormat};
 
 const DRAFT_STATE_KEY: &str = "twin";
 const MOST_LOGO_BYTES: usize = 1024 * 1024;
@@ -92,6 +94,7 @@ async fn publish(
     if let Some(logo) = content.logo {
         check_logo(&store, project_id, logo).await?;
     }
+    check_files(&store, project_id, &content).await?;
 
     let content = serde_json::to_value(content)
         .map_err(|error| StoreError::Invalid(format!("the page is not JSON: {error}")))?;
@@ -157,6 +160,30 @@ fn logo_type(file: &Attachment) -> Option<&'static str> {
     }
 }
 
+async fn check_files(
+    store: &AppState,
+    project_id: Uuid,
+    content: &TwinPageContent,
+) -> Result<(), StoreError> {
+    let files = content.files();
+    let ids: Vec<Uuid> = files.iter().map(|(_, file)| file.file_id).collect();
+    let starts = store
+        .project_attachment_starts(project_id, &ids, FORMAT_BYTES)
+        .await?;
+    for (name, FileSource { file_id, format }) in files {
+        let start = starts.get(&file_id).ok_or_else(|| {
+            StoreError::Invalid(format!("{name}: The file is not a file of this project."))
+        })?;
+        if FileFormat::of(start) != Some(format) {
+            return Err(StoreError::Invalid(format!(
+                "{name}: The file is not a {} file.",
+                format.label()
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn take_down(
     State(store): State<AppState>,
     Path(project_id): Path<Uuid>,
@@ -195,17 +222,30 @@ async fn get_file(
     Path((address, file_id)): Path<(String, Uuid)>,
 ) -> Result<Response, TwinPageError> {
     let page = store.published_twin_page(&address).await?;
+    let content = stored_content(page.content)?;
+    let is_logo = content.logo == Some(file_id);
+    let is_entry = content
+        .files()
+        .iter()
+        .any(|(_, file)| file.file_id == file_id);
     let no_such_file = || StoreError::NotFound("file not found".into());
-    if stored_content(page.content)?.logo != Some(file_id) {
+    if !is_logo && !is_entry {
         return Err(no_such_file().into());
     }
     let file = store
         .get_project_attachment(page.project_id, file_id)
         .await?;
-    let content_type = logo_type(&file).ok_or_else(no_such_file)?;
+    let (content_type, disposition) = if is_logo {
+        let content_type = logo_type(&file).ok_or_else(no_such_file)?;
+        (content_type, "inline".into())
+    } else {
+        let format = FileFormat::of(&file.data).ok_or_else(no_such_file)?;
+        (format.content_type(), format.download_as(&file.name))
+    };
     Ok((
         [
             (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disposition.as_str()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, CACHE_CONTROL),
         ],

@@ -500,7 +500,7 @@ project state key `twin` and draws the published copy at `/twin/{address}`.
 | `PUT /api/v1/projects/{id}/twin-page` | project owners | `{address, draft_updated_at}` checks the draft and publishes a copy of it |
 | `DELETE /api/v1/projects/{id}/twin-page` | project owners | takes the page down |
 | `GET /api/v1/twin-pages/{address}` | everyone | the published copy |
-| `GET /api/v1/twin-pages/{address}/files/{file_id}` | everyone | a file that the published copy names, which is the logo |
+| `GET /api/v1/twin-pages/{address}/files/{file_id}` | everyone | a file that the published copy names: the logo, or the GeoJSON, CSV or PDF file of an entry as a download |
 
 - An address has 3 to 40 lowercase letters, digits or hyphens. It stays with its
   project, also while the page is taken down, and cannot be changed. Deleting the
@@ -508,10 +508,15 @@ project state key `twin` and draws the published copy at `/twin/{address}`.
 - `PUT` answers `409` when the draft was changed after `draft_updated_at`, or when
   another project has the address, and `400` when the draft has an unknown field,
   a private or deleted dataset, a logo that is not a PNG, JPEG or WebP file of the
-  project of up to 1 MB, over 500 entries, 5 levels of folders or 1 MB, or a
+  project of up to 1 MB, an entry whose file is not in the project or has another
+  `format` than `geojson`, `csv` or `pdf` says, over 500 entries, 5 levels of folders or 1 MB, or a
   service or portal address that is not `https`, has a password or is on the host of the
   request. A text with a parameter whose name ends in `key`, `token`, `sig`,
   `signature`, `secret` or `password` is refused too. With auth off it answers `401`.
+- The format of a file is read from its first 1,024 bytes, never from its name or the
+  type it was uploaded with. Text that starts with `<`, such as HTML or SVG, and text
+  with null bytes, such as UTF-16, is no CSV. The type and the extension of a download
+  come from the format.
 - `GET` leaves out the entries of datasets that are private or deleted now. Both
   open answers are cached for 60 seconds.
 - `GET /api/v1/datasets/{id}/contents` counts the branches, versions, attachments
