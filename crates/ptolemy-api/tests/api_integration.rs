@@ -18091,9 +18091,19 @@ impl TwinProject {
     }
 
     async fn upload(&self, app: &axum::Router, name: &str, bytes: &[u8]) -> Value {
+        self.upload_with(app, name, bytes, json!({})).await
+    }
+
+    async fn upload_with(
+        &self,
+        app: &axum::Router,
+        name: &str,
+        bytes: &[u8],
+        metadata: Value,
+    ) -> Value {
         use base64::Engine;
         let body = json!({"name": name, "content_type": "image/png", "created_by": "carol",
-            "data": base64::engine::general_purpose::STANDARD.encode(bytes)});
+            "metadata": metadata, "data": base64::engine::general_purpose::STANDARD.encode(bytes)});
         let (status, uploaded) = request_as(
             app,
             "POST",
@@ -18493,6 +18503,47 @@ async fn test_a_file_is_open_while_the_published_page_names_it() {
     let down = answer_to(&app, "DELETE", &project.page_path(), owner, None).await;
     assert_eq!(down.status, StatusCode::NO_CONTENT);
     assert_eq!(status_of(&second).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_publishing_deletes_page_files_that_the_page_does_not_name() {
+    let (app, state) = setup_app_authed_with_state().await;
+    let project = TwinProject::seeded(&app).await;
+    let other_project = TwinProject::seeded(&app).await;
+    let page_file = json!({"twin_page": true});
+    let upload = async |project: &TwinProject, name: &str, bytes: &[u8], metadata: &Value| {
+        let id = project
+            .upload_with(&app, name, bytes, metadata.clone())
+            .await;
+        Uuid::parse_str(id.as_str().unwrap()).unwrap()
+    };
+    let named = upload(&project, "trees.csv", CSV, &page_file).await;
+    let logo = upload(&project, "logo.png", PNG, &page_file).await;
+    let replaced = upload(&project, "trees.csv", CSV, &page_file).await;
+    let map_picture = upload(&project, "overlay.png", PNG, &json!({})).await;
+    let of_other_project = upload(&other_project, "trees.csv", CSV, &page_file).await;
+    let pool = state.unguarded_pool();
+    sqlx::query("UPDATE attachments SET created_at = now() - interval '1 hour'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let just_uploaded = upload(&project, "new.csv", CSV, &page_file).await;
+
+    let mut draft = twin_page_with(&[file_source(&json!(named), "csv")]);
+    draft["logo"] = json!(logo);
+    let published = project.publish(&app, &draft).await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.text());
+
+    let kept: std::collections::HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM attachments")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert!(!kept.contains(&replaced));
+    for id in [named, logo, map_picture, of_other_project, just_uploaded] {
+        assert!(kept.contains(&id));
+    }
 }
 
 #[tokio::test]

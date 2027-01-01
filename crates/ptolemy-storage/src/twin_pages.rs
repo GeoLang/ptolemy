@@ -154,6 +154,25 @@ impl PgStore {
         Ok(starts.into_iter().collect())
     }
 
+    pub async fn delete_unused_page_files(
+        &self,
+        project_id: Uuid,
+        used: &[Uuid],
+        uploaded_before: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "DELETE FROM attachments
+             WHERE project_id = $1 AND metadata @> '{\"twin_page\": true}'
+                 AND id <> ALL($2) AND created_at < $3",
+        )
+        .bind(project_id)
+        .bind(used)
+        .bind(uploaded_before)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn public_datasets(&self, ids: &[Uuid]) -> Result<HashSet<Uuid>, StoreError> {
         let public: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM datasets WHERE id = ANY($1) AND visibility = 'public'",

@@ -59,6 +59,9 @@ struct PublishRequest {
     draft_updated_at: OffsetDateTime,
 }
 
+// ViewTopia uploads a file before it saves the draft that names it
+const TIME_TO_SAVE_AN_UPLOAD: time::Duration = time::Duration::minutes(10);
+
 async fn publish(
     State(store): State<AppState>,
     Path(project_id): Path<Uuid>,
@@ -95,14 +98,26 @@ async fn publish(
         check_logo(&store, project_id, logo).await?;
     }
     check_files(&store, project_id, &content).await?;
+    let used_files: Vec<Uuid> = content
+        .files()
+        .iter()
+        .map(|(_, file)| file.file_id)
+        .chain(content.logo)
+        .collect();
 
     let content = serde_json::to_value(content)
         .map_err(|error| StoreError::Invalid(format!("the page is not JSON: {error}")))?;
-    Ok(Json(
-        store
-            .publish_twin_page(project_id, &request.address, &content, user_id)
-            .await?,
-    ))
+    let status = store
+        .publish_twin_page(project_id, &request.address, &content, user_id)
+        .await?;
+    store
+        .delete_unused_page_files(
+            project_id,
+            &used_files,
+            request.draft_updated_at - TIME_TO_SAVE_AN_UPLOAD,
+        )
+        .await?;
+    Ok(Json(status))
 }
 
 fn check_address(address: &str) -> Result<(), StoreError> {

@@ -517,6 +517,9 @@ project state key `twin` and draws the published copy at `/twin/{address}`.
   type it was uploaded with. Text that starts with `<`, such as HTML or SVG, and text
   with null bytes, such as UTF-16, is no CSV. The type and the extension of a download
   come from the format.
+- `PUT` deletes the project's attachments with `"twin_page": true` in their `metadata`
+  that the page does not name, bytes included. Those uploaded less than ten minutes
+  before the draft was saved are kept until the next publishing.
 - `GET` leaves out the entries of datasets that are private or deleted now. Both
   open answers are cached for 60 seconds.
 - `GET /api/v1/datasets/{id}/contents` counts the branches, versions, attachments

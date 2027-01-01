@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
   attachments and columns of a dataset, for its administrators.
 - 2026-12-31: public pages accept entries of the kind `portal`, with the address
   rules of services.
+- 2026-12-31: publishing a public page deletes the project's attachments with
+  `"twin_page": true` in their metadata that the page does not name. Those uploaded
+  less than ten minutes before the draft was saved are kept until the next publishing.
 - 2026-12-31: public pages accept entries of the kind `file`, a GeoJSON, CSV or PDF
   attachment of the project. Everyone downloads it from
   `GET /api/v1/twin-pages/{address}/files/{file_id}` while the published page names it.
