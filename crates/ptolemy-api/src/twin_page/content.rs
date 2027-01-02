@@ -224,6 +224,15 @@ struct ServiceAddress {
     bounds: Option<Bounds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tile_zooms: Option<TileZooms>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<WmtsDescription>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WmtsDescription {
+    url: String,
+    layer: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -672,6 +681,10 @@ impl Entry {
                 {
                     return Err("A tile zoom is not between 0 and 30.".into());
                 }
+                if let Some(WmtsDescription { url, layer }) = &source.capabilities {
+                    check_layer_name(layer)?;
+                    check_service_address(url, own_host)?;
+                }
                 check_service_address(&source.url, own_host)
             }
         }
@@ -729,10 +742,12 @@ mod tests {
             "camera": {"lng": 1.0, "lat": 2.0, "height": 3.0, "heading": 0.0, "pitch": -90.0, "roll": 0.0}, "entries": entries}]})
     }
 
-    fn address_problems(address: &str) -> [String; 2] {
+    fn address_problems(address: &str) -> [String; 3] {
         [
             json!({"kind": "service", "type": "xyz", "url": address}),
             json!({"kind": "portal", "type": "ckan", "url": address, "query": ""}),
+            json!({"kind": "service", "type": "wmts", "url": "https://a.example.com/{z}/{x}/{y}.png",
+                "capabilities": {"url": address, "layer": "ice"}}),
         ]
         .map(|source| checked_content(page(json!([entry(source)])), OWN_HOST).unwrap_err())
     }
@@ -754,7 +769,8 @@ mod tests {
         });
         let services = [
             json!({"kind": "service", "type": "wms", "url": "https://a.example.com/wms?map=1", "layer": "x", "bounds": [1.0, 2.0, 3.0, 4.0]}),
-            json!({"kind": "service", "type": "wmts", "url": "https://a.example.com/{z}/{x}/{y}.png", "tile_zooms": {"lowest": 0.0, "highest": 18.0}}),
+            json!({"kind": "service", "type": "wmts", "url": "https://a.example.com/{z}/{x}/{y}.png", "tile_zooms": {"lowest": 0.0, "highest": 18.0},
+                "capabilities": {"url": "https://a.example.com/wmts", "layer": "ice"}}),
             json!({"kind": "asset", "asset_id": DATASET, "form": "tiles3d"}),
             json!({"kind": "live_raster", "layer": "hillshade"}),
             json!({"kind": "portal", "type": "ckan", "url": "https://data.example.com", "query": "trees"}),
