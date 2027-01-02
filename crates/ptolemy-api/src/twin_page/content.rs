@@ -54,6 +54,7 @@ enum Basemap {
     Bright,
     Positron,
     Dark,
+    Outdoor,
     Osm,
     Satellite,
     Topo,
@@ -804,6 +805,31 @@ mod tests {
 
         let content = checked_content(draft.clone(), OWN_HOST).unwrap();
         assert_eq!(serde_json::to_value(content).unwrap(), draft);
+    }
+
+    #[test]
+    fn the_start_map_is_a_built_in_basemap() {
+        let with_basemap = |basemap: &str| {
+            let mut draft = page(json!([]));
+            draft["start"] = json!({"renderer": "maplibre", "basemap": basemap, "entries": [],
+                "camera": {"lng": 1.0, "lat": 2.0, "height": 3.0, "heading": 0.0, "pitch": -90.0, "roll": 0.0}});
+            draft
+        };
+        for basemap in [
+            "liberty",
+            "bright",
+            "positron",
+            "dark",
+            "outdoor",
+            "osm",
+            "satellite",
+            "topo",
+        ] {
+            let draft = with_basemap(basemap);
+            let content = checked_content(draft.clone(), OWN_HOST).unwrap();
+            assert_eq!(serde_json::to_value(content).unwrap(), draft);
+        }
+        assert!(checked_content(with_basemap("selfhosted"), OWN_HOST).is_err());
     }
 
     #[test]

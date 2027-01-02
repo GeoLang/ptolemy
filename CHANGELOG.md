@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2027-01-02: a public page can start with the viewer's `outdoor` basemap.
 - 2026-12-31: a project owner publishes the project's catalogue as a public page
   with `PUT /api/v1/projects/{id}/twin-page`. `GET /api/v1/twin-pages/{address}`
   answers without an account and leaves out datasets that are private or deleted.
