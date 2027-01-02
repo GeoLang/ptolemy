@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-02
+
 ### Added
 
 - 2027-01-02: a public page can start with the viewer's `outdoor` basemap.
