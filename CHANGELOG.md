@@ -25,6 +25,8 @@ All notable changes to this project will be documented in this file.
   catalogue entries that are on. Speaker notes of the draft are left out of the published copy.
 - 2027-01-02: a WMTS entry of a public page can have `capabilities`, the address of the service's
   description and the name of the layer in it, with the address rules of services.
+- 2027-01-02: an entry of a public page can have `click_text`, the Markdown text shown after a click
+  on its layer.
 
 ## [0.6.0] - 2026-12-30
 

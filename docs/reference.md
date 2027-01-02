@@ -517,6 +517,8 @@ project state key `twin` and draws the published copy at `/twin/{address}`.
   `renderer`, `camera`, `entries` and optional `notes`. `PUT` answers `400` for a story or
   step without a title, a story without steps, and a step whose `entries` name an unknown
   entry, a portal or a PDF file. The `notes` are left out of the published copy.
+- An entry can have `click_text`, a Markdown text shown after a click on its layer. `{{column}}` in it
+  stands for a value of the clicked feature. ptolemy does not check the column names.
 - The format of a file is read from its first 1,024 bytes, never from its name or the
   type it was uploaded with. Text that starts with `<`, such as HTML or SVG, and text
   with null bytes, such as UTF-16, is no CSV. The type and the extension of a download

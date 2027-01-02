@@ -128,6 +128,8 @@ struct Entry {
     credit: String,
     licence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    click_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     style: Option<Style>,
     source: Source,
 }
@@ -755,6 +757,7 @@ mod tests {
     #[test]
     fn a_full_page_is_the_same_after_the_check() {
         let mut styled = entry(json!({"kind": "dataset", "dataset_id": DATASET}));
+        styled["click_text"] = json!("**{{name}}** has {{units}} homes");
         styled["style"] = json!({
             "color": "#ff0000",
             "style": {"radius": 4.0, "lineWidth": 1.5, "opacity": 0.5, "filled": true, "stroked": false,
